@@ -434,6 +434,55 @@ RSpec.describe Vm do
         host.update(location_id: Location::HETZNER_FSN1_ID)
         expect(egress_nat4("public", key: "byoh_host")).to eq :absent
       end
+
+      it "routes the host's ULA network back from the VM's namespace on a BYOH ULA host only" do
+        location.update(byoh_network: {"cp_reach" => "public", "underlay_cidrs" => ["10.98.0.0/16"], "ula48" => "fd00:feed::/48"})
+        expect(egress_nat4(key: "byoh_ula_route")).to eq "fd00:feed::/48"
+        host.update(net6: "2001:db8:1:2::/64")
+        expect(egress_nat4(key: "byoh_ula_route")).to eq :absent
+        host.update(net6: "fd00:feed::/64", location_id: Location::HETZNER_FSN1_ID)
+        expect(egress_nat4(key: "byoh_ula_route")).to eq :absent
+      end
+    end
+
+    describe "#byoh_ula_route" do
+      let(:vm) { create_vm(vm_host_id: host.id, location_id: location.id) }
+
+      def with_ula48(ula48)
+        location.update(byoh_network: {"cp_reach" => "public", "ula48" => ula48})
+        vm.reload
+      end
+
+      it "is the location's ula48 when the host's ULA network lies in it" do
+        expect(with_ula48("fd00:feed::/48").byoh_ula_route.to_s).to eq "fd00:feed::/48"
+      end
+
+      it "is the host's own network when it lies outside the location's ula48" do
+        expect(with_ula48("fd99:1:2::/48").byoh_ula_route.to_s).to eq "fd00:feed::/64"
+      end
+
+      it "is the host's own network when the location has no ula48" do
+        expect(vm.byoh_ula_route.to_s).to eq "fd00:feed::/64"
+      end
+
+      it "is nil on a BYOH host with a global IPv6 network" do
+        host.update(net6: "2001:db8:1:2::/64")
+        expect(with_ula48("fd00:feed::/48").byoh_ula_route).to be_nil
+      end
+
+      it "is nil on a BYOH host without an IPv6 network" do
+        host.update(net6: nil)
+        expect(vm.reload.byoh_ula_route).to be_nil
+      end
+
+      it "is nil on a host outside a BYOH location" do
+        host.update(location_id: Location::HETZNER_FSN1_ID)
+        expect(vm.reload.byoh_ula_route).to be_nil
+      end
+
+      it "is nil for a VM without a host" do
+        expect(create_vm(location_id: location.id).byoh_ula_route).to be_nil
+      end
     end
 
     describe ".from_ips" do
@@ -846,7 +895,7 @@ RSpec.describe Vm do
 
     it "leaves out the BYOH-only keys on a non-BYOH host" do
       json = JSON.parse(vm.params_json)
-      expect(json.keys).not_to include("byoh_host", "egress_nat4")
+      expect(json.keys).not_to include("byoh_host", "egress_nat4", "byoh_ula_route")
     end
 
     it "includes the gpu partition id" do

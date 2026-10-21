@@ -221,10 +221,9 @@ IPv6 uses the same order with the `*6` sets. The exact hook and priority are UNV
 
 - Inner traffic is customer private-to-private. The outer header is IPv6 ESP `clover_A → clover_B`, carved from `vm_host.net6` (`rekey_nic_tunnel.rb:74-75`).
 - The netns routes the outer packet only via `2000::/3` (`vm_setup.rb:289`).
-- With a ULA net6 there is no route, even on the same host. CLAUDE.md §10 #7 records this as likely broken.
-- [PLANNED P4]:
-  - add `route <location ula48> via vetho_ll` in the netns for `ula` hosts;
-  - for cross-host traffic, the ULA /64s must be routed between hosts (§7.3).
+- With a ULA net6 there was no route, even on the same host (CLAUDE.md §10 #7).
+- [BUILT on `k8s-byoh`, UNVERIFIED live] the netns of a VM created on a BYOH ULA host also routes the location's `ula48` (or the host's own /64) back via `vetho_ll` (§7.4).
+- For cross-host traffic the ULA /64s must still be routed between hosts (§7.3).
 
 ### 4.5 Control plane to host and to VM
 
@@ -503,7 +502,7 @@ Postgres and k8s internal firewalls allow `Config.control_plane_outbound_cidrs` 
 | `ipv6_mode` | When | Customer sees | Private networking |
 |---|---|---|---|
 | `gua` | A real routed GUA /64 (or AWS /80, GCP /96 after their spikes) satisfying C7. `ndp: true` for on-link prefixes uses upstream `Prog::SetupNdpProxy` (`origin/main:prog/setup_ndp_proxy.rb`, `origin/main:doc/ndp_proxy.md`). | real IPv6, AAAA records | cross-host over the underlay, as upstream |
-| `ula` | No routable IPv6 | **No IPv6.** `public_ip6` is nil, no AAAA records, and the guest gets no IPv6, via a **new host-gated parameter** (below). Clover addresses still exist. | same host after the netns ULA route; cross-host per §7.3 |
+| `ula` | No routable IPv6 | **No IPv6.** `public_ip6` is nil, no AAAA records, and the guest gets no IPv6, via a **new host-gated parameter** (below). Clover addresses still exist. | same host with the netns ULA route (§7.4); cross-host per §7.3 |
 
 **Why not reuse upstream `ipv6_disabled`.** It does not work for this:
 
@@ -551,6 +550,27 @@ Postgres and k8s internal firewalls allow `Config.control_plane_outbound_cidrs` 
 Rule: compute the value, confirm with `tracepath` in preflight, and pass it via DHCP option 26 (`vm_setup.rb:545`). Start at 1320 until measured. Over the AWS VPC (MTU 9001) the guest stays at 1400.
 
 **AWS preference:** GUA via ENI /80 (P4 spike). The mesh is the fallback.
+
+### 7.4 Namespace ULA return route [BUILT on `k8s-byoh`; UNVERIFIED live]
+
+Every VM namespace routes `2000::/3` back to the host (`setup_veths_6`). On a host whose `net6` is a ULA, nothing routed a ULA source back, so the host and the site's other VMs got "No route to host" from a VM's ephemeral IPv6 (CLAUDE.md §10 #7, verified on AWS 2026-10-13).
+
+What is built:
+
+- `Vm#byoh_ula_route` (`model/metal/vm.rb`) picks the route for a VM on a BYOH host (`vm_host.byoh?`) whose `net6` lies in `fc00::/7`:
+  - the location's `ula48` when the host's `net6` lies in it (every host registered since M2);
+  - otherwise the host's own `net6` (a ULA /64 declared outside `ula48`).
+- `params_json` carries it as `byoh_ula_route` only then. Rhizome's `VmSetup#setup_veths_6` adds `ip -n <ns> route replace <cidr> via <vetho link-local> dev vethi<ns>` after the `2000::/3` route.
+- The route is never `fc00::/7`: private subnet ULAs (`fd..` from `private_subnet.net6`) keep their current routing.
+- Non-BYOH hosts, BYOH GUA hosts and hosts without `net6` get no key, so their `prep.json` and the U1 goldens are unchanged.
+
+**Isolation change (site-wide).** Every VM created on a BYOH ULA host after this change, not only Kubernetes nodes, answers on its ephemeral ULA to the host and to the location's other VMs whose traffic reaches it (same host always; other hosts only with `ula_underlay: operator` or `mesh`). Before, the missing return route isolated those VMs by accident. Access is now governed only by the VM's firewall rules, which is upstream's model on GUA hosts. The address is still not shown to customers (`public_ip6` is nil in `ula` mode).
+
+**Existing VMs** keep their old `prep.json` and pick the route up only on recreate (a host reboot replays the old `prep.json`).
+
+**Why Kubernetes needs it.** ubicni gives each node's pods half of the node VM's `ephemeral_net6`, so pod IPv6 between nodes and node-to-node IPv6 depend on this route.
+
+**Live checks (UNVERIFIED, AWS k8s-e2e):** from the host, `ping -6 <vm ephemeral ULA>::2` answers; from a second VM on the same host, the same; `ip -n <ns> -6 route` shows the `ula48` route.
 
 ---
 
@@ -840,7 +860,7 @@ Phase tags here are **[PLANNED Cn]** (§12.7). Upstream work is **[UPSTREAM]**.
 | V4 | `byoh-driver` has none of V3. A cherry-pick is not clean (it touches `model/gcp/vm.rb`, absent here). | `routes/project/location/vm.rb:53` |
 | V5 | No websocket support exists in the app. `websocket-driver 0.8.0` is locked only through `ferrum` (via `cuprite`, Gemfile `:development` group). Puma runs 15 threads. | `Gemfile.lock`; `puma_config.rb` |
 | V6 | Host SSH uses `verify_host_key: :accept_new` with empty known_hosts, so no host key is pinned. `sshable.host` is UNIQUE. | `model/sshable.rb:193-196,202-245,293` |
-| V7 | **The host's root namespace has no route to a VM's private IPv4.** It routes only the pool IP P via `vetho` (`ip route replace #{vm} dev vetho`). Private subnet routes exist only inside the netns. Host → netns IPv6 is routed, but the netns returns only `2000::/3`, so a ULA host source gets no reply (inferred; UNVERIFIED live). | `vm_setup.rb:330-352`, `:268-290` |
+| V7 | **The host's root namespace has no route to a VM's private IPv4.** It routes only the pool IP P via `vetho` (`ip route replace #{vm} dev vetho`). Private subnet routes exist only inside the netns. Host → netns IPv6 is routed, but the netns returned only `2000::/3`, so a ULA host source got no reply (verified on AWS 2026-10-13; VMs created after §7.4 also route `ula48`). | `vm_setup.rb:330-352`, `:268-290` |
 | V8 | Guest user-data sets no password and `ssh_pwauth: false`, so a serial login has no usable credential by default. | `vm_setup.rb:582-591` |
 | V9 | CH versions 35.1 and 46.0. Whether `--serial socket=` behaves as needed on both is UNVERIFIED. | `rhizome/host/lib/cloud_hypervisor.rb:113-124` |
 

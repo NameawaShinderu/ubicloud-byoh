@@ -39,7 +39,11 @@ class VmSetup
   # 6.7): {"kernel_sha256", "root"}, the guest kernel (PvmGuestKernel)
   # cloud-hypervisor boots directly instead of firmware, and the boot
   # image's root device.
-  def initialize(vm_name, hugepages: true, hypervisor: "ch", ch_version: nil, firmware_version: nil, append_serial_console: false, egress_nat4: nil, byoh_host: false, accel: nil, container: nil, pvm: nil)
+  #
+  # byoh_ula_route is set only for VMs on BYOH hosts with a ULA IPv6
+  # network (docs/byoh/NETWORKING.md section 7): the ULA CIDR the VM's
+  # namespace routes back to the host, besides 2000::/3.
+  def initialize(vm_name, hugepages: true, hypervisor: "ch", ch_version: nil, firmware_version: nil, append_serial_console: false, egress_nat4: nil, byoh_host: false, accel: nil, container: nil, pvm: nil, byoh_ula_route: nil)
     fail "unsupported accel #{accel.inspect}" unless ACCELS.include?(accel)
     fail "accel tcg needs hypervisor qemu, not #{hypervisor}" if accel == "tcg" && hypervisor != "qemu"
     fail "container VMs need hypervisor lxc, not #{hypervisor}" if container && hypervisor != "lxc"
@@ -56,6 +60,7 @@ class VmSetup
     @accel = accel
     @container = container
     @pvm = pvm
+    @byoh_ula_route = byoh_ula_route && NetAddr::IPv6Net.parse(byoh_ula_route).to_s
   end
 
   # Whether the host masquerades the VM's IPv4 egress (ByohEgressNat). Only
@@ -84,7 +89,8 @@ class VmSetup
       byoh_host: params.fetch("byoh_host", false),
       accel: params["accel"],
       container: params["container"],
-      pvm: params["pvm"])
+      pvm: params["pvm"],
+      byoh_ula_route: params["byoh_ula_route"])
   end
 
   # Whether the VM runs under QEMU's software translator (an emulated host).
@@ -615,6 +621,7 @@ add element inet drop_unused_ip_packets allowed_ipv4_addresses { #{ip_net} }
     vetho_ll = mac_to_ipv6_link_local(File.read("/sys/class/net/vetho#{@vm_name}/address").chomp)
     r "ip", "-n", @vm_name, "link", "set", "dev", "vethi#{@vm_name}", "up"
     r "ip", "-n", @vm_name, "route", "replace", "2000::/3", "via", vetho_ll, "dev", "vethi#{@vm_name}"
+    r "ip", "-n", @vm_name, "route", "replace", @byoh_ula_route, "via", vetho_ll, "dev", "vethi#{@vm_name}" if @byoh_ula_route
   end
 
   # cert_address: whether the guest gets the load balancer cert server's

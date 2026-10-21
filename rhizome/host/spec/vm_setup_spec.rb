@@ -1180,6 +1180,23 @@ NFTABLES_CONF
       expect(vs).to receive(:_run_command).with("ip", "route", "replace", "fddf:53d2:4c89:2305:46a0::/79", "via", "fe80::3cbd:a5ff:fe96:f7b9", "dev", "vethotest")
       vs.setup_veths_6(guest_ephemeral, clover_ephemeral, gua, true)
     end
+
+    it "routes the BYOH ULA network back to the host when given one" do
+      ula_vs = described_class.new("test", byoh_ula_route: "fddf:53d2:4c89::/48")
+      expect(ula_vs).to receive(:_run_command).with("ip", "netns", "exec", "test", "cat", "/sys/class/net/vethitest/address").and_return("3e:bd:a5:96:f7:b9\n")
+      expect(File).to receive(:read).with("/sys/class/net/vethotest/address").and_return("3e:bd:a5:96:f7:b9\n")
+      expect(ula_vs).to receive(:_run_command).with("ip", "link", "set", "dev", "vethotest", "up")
+      expect(ula_vs).to receive(:_run_command).with("ip", "route", "replace", "fddf:53d2:4c89:2305:46a0::/79", "via", "fe80::3cbd:a5ff:fe96:f7b9", "dev", "vethotest")
+      expect(ula_vs).to receive(:_run_command).with("ip", "-n", "test", "addr", "replace", "fddf:53d2:4c89:2305:8000::/65", "dev", "vethitest")
+      expect(ula_vs).to receive(:_run_command).with("ip", "-n", "test", "link", "set", "dev", "vethitest", "up")
+      expect(ula_vs).to receive(:_run_command).with("ip", "-n", "test", "route", "replace", "2000::/3", "via", "fe80::3cbd:a5ff:fe96:f7b9", "dev", "vethitest").ordered
+      expect(ula_vs).to receive(:_run_command).with("ip", "-n", "test", "route", "replace", "fddf:53d2:4c89::/48", "via", "fe80::3cbd:a5ff:fe96:f7b9", "dev", "vethitest").ordered
+      ula_vs.setup_veths_6(guest_ephemeral, clover_ephemeral, gua, false)
+    end
+
+    it "refuses a BYOH ULA route that is not an IPv6 network" do
+      expect { described_class.new("test", byoh_ula_route: "10.0.0.0/8") }.to raise_error(NetAddr::ValidationError)
+    end
   end
 
   describe "#setup_taps_6" do
@@ -1519,16 +1536,18 @@ NFTABLES_CONF
 
     it "builds a cloud-hypervisor VmSetup from empty params" do
       expect(described_class).to receive(:new).with("test", hugepages: true, hypervisor: "ch", ch_version: nil,
-        firmware_version: nil, append_serial_console: false, egress_nat4: nil, byoh_host: false, accel: nil, container: nil, pvm: nil).and_call_original
+        firmware_version: nil, append_serial_console: false, egress_nat4: nil, byoh_host: false, accel: nil, container: nil, pvm: nil, byoh_ula_route: nil).and_call_original
       vm_setup = described_class.from_params("test", {})
       expect(vm_setup.emulated?).to be false
     end
 
     it "passes every prep.json key through, accel included" do
       params = {"hugepages" => false, "hypervisor" => "qemu", "ch_version" => "46.0", "firmware_version" => "202311",
-                "append_serial_console" => true, "egress_nat4" => {"a" => 1}, "byoh_host" => true, "accel" => "tcg"}
+                "append_serial_console" => true, "egress_nat4" => {"a" => 1}, "byoh_host" => true, "accel" => "tcg",
+                "byoh_ula_route" => "fd10::/48"}
       expect(described_class).to receive(:new).with("test", hugepages: false, hypervisor: "qemu", ch_version: "46.0",
-        firmware_version: "202311", append_serial_console: true, egress_nat4: {"a" => 1}, byoh_host: true, accel: "tcg", container: nil, pvm: nil).and_call_original
+        firmware_version: "202311", append_serial_console: true, egress_nat4: {"a" => 1}, byoh_host: true, accel: "tcg", container: nil, pvm: nil,
+        byoh_ula_route: "fd10::/48").and_call_original
       expect(described_class.from_params("test", params).emulated?).to be true
     end
   end

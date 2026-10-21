@@ -519,7 +519,7 @@ Code:
 4. The BMC password can be stored in plaintext despite the comment in `byoh_registration.rb`.
 5. Hardware Reset without a BMC wedges the strand (`CapabilityMissing` retried forever), and admin "Power On" without a BMC returns a 500. Still open after M1.
 6. ~~The leaseweb `setup_ssh_keys` behaviour changed~~: fixed in M1 (only generic hosts skip the root-key bootstrap).
-7. Default ULA net6 plus the in-netns `2000::/3` route. **Verified (live, 2026-10-13):** the host cannot reach a VM over IPv6 on a ULA host ("No route to host"), because the VM namespace routes only `2000::/3` back. Reach VMs with `ip netns exec <inhost> nc` instead (VERIFY.md §1.4). Private IPsec between VMs on ULA hosts is likely broken for the same reason (UNVERIFIED).
+7. Default ULA net6 plus the in-netns `2000::/3` route. **Verified (live, 2026-10-13):** the host cannot reach a VM over IPv6 on a ULA host ("No route to host"), because the VM namespace routes only `2000::/3` back. Reach VMs with `ip netns exec <inhost> nc` instead (VERIFY.md §1.4). Private IPsec between VMs on ULA hosts is likely broken for the same reason (UNVERIFIED). On `k8s-byoh` (WP2) VMs created on a BYOH ULA host also route the location's `ula48` (or the host's /64) back (`byoh_ula_route` in `params_json`, NETWORKING §7.4): a site-wide isolation change, firewall rules only; existing VMs need a recreate; UNVERIFIED live.
 8. Validation gaps:
    - No IPv4 size/overlap check (more than /24 fails late in `Address#validate`).
    - Host-bit CIDRs are probably silently normalized by NetAddr (UNVERIFIED).

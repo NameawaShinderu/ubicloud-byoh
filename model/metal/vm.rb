@@ -147,7 +147,27 @@ class Vm < Sequel::Model
         params[:pvm] = {kernel_sha256: kernel.sha256, root: ByohVirtTiers.pvm_root(boot_image)}
       end
       params[:egress_nat4] = vm_host.location.byoh_profile.egress_nat4_params if byoh_egress_nat4?
+      if (ula_route = byoh_ula_route)
+        params[:byoh_ula_route] = ula_route.to_s
+      end
       JSON.pretty_generate(params)
+    end
+
+    # The ULA network the VM's namespace routes back to the host, besides
+    # the global 2000::/3 every namespace routes (docs/byoh/NETWORKING.md
+    # section 7): the location's ula48 when the host's IPv6 network lies
+    # in it, else the host's own network. Without it a VM on a BYOH host
+    # with only a ULA prefix cannot answer the host or the site's other
+    # VMs over IPv6. nil on every other host, so private subnet ULAs keep
+    # their routing.
+    def byoh_ula_route
+      return unless byoh_host?
+
+      net6 = vm_host.net6
+      return unless net6 && ByohNetworkProfile.covers?(ByohNetworkProfile::ULA, net6)
+
+      ula48 = vm_host.location.byoh_profile.ula48
+      (ula48 && ByohNetworkProfile.covers?(ula48, net6)) ? ula48 : net6
     end
 
     def storage_volumes

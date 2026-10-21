@@ -90,7 +90,7 @@ ssh -n -o "ProxyCommand=ssh -i <host key> root@<main IP> ip netns exec <inhost> 
 
 `<inhost>` is the VM's namespace name, from the first 8 characters of its ubid. This needs no route from the control plane or the host to the VM, works for VMs without IPv4, and works on any platform. It needs `nc` on the host; `bootstrap-data-plane.sh` installs `netcat-openbsd`. Every ssh the script runs passes `-n`; without it, the first ssh in a heredoc-driven run swallows the rest of the script.
 
-Jumping to the VM's IPv6 through the host, which earlier versions did, **fails on ULA hosts** with "No route to host" (verified on the live AWS host, 2026-10-13). The VM namespace routes only `2000::/3` back to the host, so it cannot answer a ULA source (CLAUDE.md §10 #7).
+Jumping to the VM's IPv6 through the host, which earlier versions did, **fails on ULA hosts** with "No route to host" (verified on the live AWS host, 2026-10-13). The VM namespace routed only `2000::/3` back to the host, so it could not answer a ULA source (CLAUDE.md §10 #7). VMs created after NETWORKING §7.4 (branch `k8s-byoh`) also route the location's `ula48`, which is UNVERIFIED live; the gate keeps the netns proxy, which works for every VM.
 
 ---
 

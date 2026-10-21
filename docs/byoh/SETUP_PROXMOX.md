@@ -475,7 +475,7 @@ bundle exec scripts/byoh/verify/m2-checks info --vm vm...      # prints private_
 ssh -o "ProxyCommand=ssh -i ~/.ssh/byoh_data root@10.80.0.20 ip netns exec <inhost> nc %h %p" ubi@<private_ip4>
 ```
 
-Do not jump to the VM's IPv6 through the host. On a `ula` host it fails with "No route to host": the VM's namespace routes only `2000::/3` back to the host (CLAUDE.md §10 #7, verified on AWS).
+Do not jump to the VM's IPv6 through the host. On a `ula` host it fails with "No route to host": the VM's namespace routes only `2000::/3` back to the host (CLAUDE.md §10 #7, verified on AWS). VMs created after NETWORKING §7.4 also route the location's `ula48` (UNVERIFIED live); the netns proxy works either way.
 
 ---
 
