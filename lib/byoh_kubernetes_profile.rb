@@ -75,6 +75,27 @@ class ByohKubernetesProfile
     errors
   end
 
+  # The site networks the service network overlaps, as [what, cidr]
+  # pairs: a Service address there would hide that address from every
+  # pod. network_profile is the location's ByohNetworkProfile, or the one
+  # a pending change would store.
+  def site_overlaps(location, network_profile = location.byoh_profile)
+    service = service_cidr4
+    pools = Address.where(routed_to_host_id: VmHost.where(location_id: location.id).select(:id)).select_map(:cidr)
+    {
+      "underlay_cidrs" => network_profile.underlay_cidrs, "overlay_ipv4_cidrs" => network_profile.overlay_ipv4_cidrs,
+      "cp_source_cidrs" => network_profile.cp_source_cidrs, "an IPv4 pool" => pools,
+    }.flat_map { |what, nets| nets.select { ByohNetworkProfile.overlap?(it, service) }.map { [what, it] } }
+  end
+
+  # Whether some host of the location has an unreserved public or nat
+  # IPv4 pool address, which every cluster node needs.
+  def self.internet_pool?(location)
+    !DB[:ipv4_address].join(:address, [:cidr]).join(:vm_host, id: :routed_to_host_id)
+      .where(Sequel[:vm_host][:location_id] => location.id, Sequel[:ipv4_address][:reserved] => false, Sequel[:address][:exposure] => VmHost::IP4_EXPOSURE_POOLS["internet"])
+      .empty?
+  end
+
   # One line for bin/byoh-location show.
   def summary
     return "off" unless enabled?

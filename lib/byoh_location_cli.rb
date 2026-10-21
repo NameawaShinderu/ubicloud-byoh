@@ -443,23 +443,15 @@ class ByohLocationCli
     policy = new_virt || ByohVirtTiers.policy(location)
     raise Error, "location #{location.name} offers Kubernetes, whose nodes need the kvm tier, but its tiers are #{policy["tiers"].join(", ")}" unless policy["tiers"].include?("kvm")
 
-    if enabling && DB[:ipv4_address].join(:address, [:cidr]).join(:vm_host, id: :routed_to_host_id)
-        .where(Sequel[:vm_host][:location_id] => location.id, Sequel[:ipv4_address][:reserved] => false, Sequel[:address][:exposure] => VmHost::IP4_EXPOSURE_POOLS["internet"]).empty?
+    if enabling && !ByohKubernetesProfile.internet_pool?(location)
       raise Error, "cannot turn Kubernetes on: no host of location #{location.name} has a public or nat IPv4 pool, and every node needs one; add one with bin/byoh-pool add"
     end
 
-    service = new.service_cidr4
-    profile = ByohNetworkProfile.new(new_profile)
-    pools = Address.where(routed_to_host_id: VmHost.where(location_id: location.id).select(:id)).select_map(:cidr)
-    {
-      "underlay_cidrs" => profile.underlay_cidrs, "overlay_ipv4_cidrs" => profile.overlay_ipv4_cidrs,
-      "cp_source_cidrs" => profile.cp_source_cidrs, "an IPv4 pool" => pools,
-    }.each do |what, nets|
-      clash = nets.find { ByohNetworkProfile.overlap?(it, service) }
-      next unless clash
-
+    overlap = new.site_overlaps(location, ByohNetworkProfile.new(new_profile)).first
+    if overlap
+      what, clash = overlap
       hint = new.service_cidr4_default? ? "; pick another with --k8s-service-cidr" : ""
-      raise Error, "the Kubernetes service network #{service}#{" (the default)" if new.service_cidr4_default?} overlaps #{what} #{clash}#{hint}"
+      raise Error, "the Kubernetes service network #{new.service_cidr4}#{" (the default)" if new.service_cidr4_default?} overlaps #{what} #{clash}#{hint}"
     end
 
     open = Config.control_plane_outbound_cidrs & ByohPreflightWarnings::OPEN_CIDRS

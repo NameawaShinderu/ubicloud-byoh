@@ -93,6 +93,12 @@ module ByohPreflightWarnings
     if missing.any?
       warnings << "location #{location.name} offers Kubernetes, but has no billing rate for #{missing.map { it.join("/") }.join(", ")}"
     end
+    unless ByohKubernetesProfile.internet_pool?(location)
+      warnings << "location #{location.name} offers Kubernetes, but no host there has an unreserved public or nat IPv4 pool address, which every cluster node needs"
+    end
+    location.byoh_kubernetes_profile.site_overlaps(location).each do |what, cidr|
+      warnings << "location #{location.name} offers Kubernetes, but its service network #{location.byoh_kubernetes_profile.service_cidr4} overlaps #{what} #{cidr}"
+    end
     if Option.selectable_kubernetes_versions_for(location).empty?
       warnings << "location #{location.name} offers Kubernetes, but no version in #{Option.selectable_kubernetes_versions.join(", ")} has pinned node packages (lib/byoh_k8s_pins.rb), so no cluster can be created there yet"
     end

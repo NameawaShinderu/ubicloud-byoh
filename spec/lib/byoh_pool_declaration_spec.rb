@@ -431,6 +431,14 @@ RSpec.describe ByohPoolDeclaration do
       ].join("\n")
     end
 
+    it "keeps pools off the service network of a location that offers Kubernetes" do
+      location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+      expect(validate_error(["10.98.2.0/30,exposure=internal", "2001:db8::/64"])).to eq "10.98.2.0/30 overlaps the Kubernetes service network 10.96.0.0/12 of this location"
+      expect(validate(["172.31.0.0/30,exposure=internal"])).to eq []
+      location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => false}))
+      expect(validate(["10.98.2.0/30,exposure=internal"])).to eq []
+    end
+
     it "works in a location without a BYOH profile" do
       entries = [parse("172.21.0.0/29,exposure=internal")]
       expect(described_class.validate_set!(entries, main_ip: "1.1.1.1", location: Location[Location::HETZNER_FSN1_ID])).to eq []

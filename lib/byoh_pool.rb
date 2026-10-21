@@ -239,7 +239,7 @@ class ByohPool
       notes = validate([], remaining.map(&:last))
       write_config(locked, remaining.map(&:first))
       rebuild_firewall(locked)
-      notes
+      notes + kubernetes_pool_notes(locked)
     end
   end
 
@@ -321,7 +321,7 @@ class ByohPool
       list = current.map { |raw, entry| replacements.delete(entry.cidr.to_s) || raw } + replacements.values
       write_config(locked, list, uplink ? {"uplink" => uplink} : {})
       refresh_vms(pool_vms(address_ids))
-      notes
+      notes + kubernetes_pool_notes(locked)
     end
   end
 
@@ -442,6 +442,16 @@ class ByohPool
     end
     host.refresh
     notes
+  end
+
+  # Removing or reserving pool addresses may leave a location that offers
+  # Kubernetes without the public or nat address every cluster node needs.
+  # Existing nodes keep theirs, so this is a note, not a refusal.
+  def kubernetes_pool_notes(locked)
+    location = locked.location
+    return [] unless location.byoh_kubernetes? && !ByohKubernetesProfile.internet_pool?(location)
+
+    ["location #{location.name} offers Kubernetes, but no host there has an unreserved public or nat IPv4 pool address left, so no new cluster node can start; add a pool with bin/byoh-pool add, or turn Kubernetes off with bin/byoh-location set --no-kubernetes"]
   end
 
   def parse(input)

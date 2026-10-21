@@ -423,6 +423,13 @@ class ByohPoolDeclaration
     DB[:private_subnet].where(location_id: location.id).where(Sequel.lit("net4 && ?::cidr", entry.cidr.to_s))
       .select_order_map(:net4).each { errors << "#{entry.cidr} overlaps the private subnet #{it} in this location" }
 
+    # bin/byoh-location set --kubernetes checks the pools it finds; this
+    # keeps later ones off the service network too.
+    if location.byoh_kubernetes?
+      service = location.byoh_kubernetes_profile.service_cidr4
+      errors << "#{entry.cidr} overlaps the Kubernetes service network #{service} of this location" if ByohNetworkProfile.overlap?(service, entry.cidr)
+    end
+
     errors
   end
 

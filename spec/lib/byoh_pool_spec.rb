@@ -337,6 +337,41 @@ RSpec.describe ByohPool do
     end
   end
 
+  describe "on a location that offers Kubernetes" do
+    before do
+      host
+      location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true, "service_cidr4" => "172.31.0.0/16"}))
+    end
+
+    def k8s_note
+      "location byoh-pool offers Kubernetes, but no host there has an unreserved public or nat IPv4 pool address left, so no new cluster node can start; " \
+        "add a pool with bin/byoh-pool add, or turn Kubernetes off with bin/byoh-location set --no-kubernetes"
+    end
+
+    it "refuses a pool added later inside the service network" do
+      expect { pool.add([ByohPoolDeclaration.parse("172.31.4.0/30,exposure=internal")]) }
+        .to raise_error(described_class::Error, "172.31.4.0/30 overlaps the Kubernetes service network 172.31.0.0/16 of this location")
+      expect(DB[:address].where(cidr: "172.31.4.0/30").count).to eq 0
+      location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => false, "service_cidr4" => "172.31.0.0/16"}))
+      expect(described_class.new(host.reload).add([ByohPoolDeclaration.parse("172.31.4.0/30,exposure=internal")])).to eq []
+    end
+
+    it "notes when removing or reserving pools leaves no public or nat address for nodes" do
+      expect(pool.remove("5.9.10.0/29")).to eq []
+      expect(pool.remove("10.98.1.128/32")).to eq []
+      expect(pool.remove("10.98.1.129/32")).to eq [k8s_note]
+      expect(pool.annotate([ByohPoolDeclaration.parse("10.98.2.0/30,exposure=internal")])).to eq [k8s_note]
+    end
+
+    it "notes nothing while another host of the location has one" do
+      other = register(["5.9.20.0/30"], main_ip: "10.98.1.11")
+      expect(pool.remove("5.9.10.0/29")).to eq []
+      expect(pool.remove("10.98.1.128/32")).to eq []
+      expect(pool.remove("10.98.1.129/32")).to eq []
+      expect(described_class.new(other).remove("5.9.20.0/30")).to eq [k8s_note]
+    end
+  end
+
   describe "#remap" do
     let(:profile) { {"ula48" => "fd00:1:2::/48", "cp_reach" => "public"} }
 

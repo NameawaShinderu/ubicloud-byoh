@@ -84,9 +84,15 @@ RSpec.describe ByohPreflightWarnings do
     describe "for a location that offers Kubernetes" do
       let(:k8s_rates) { described_class::KUBERNETES_RATES.map { |type, family| rate("byoh-1", type, family) } }
 
+      let(:location) { byoh_location("byoh-1", {"cp_source_cidrs" => ["198.51.100.7/32"]}) }
+
       before do
-        location = byoh_location("byoh-1", {"cp_source_cidrs" => ["198.51.100.7/32"]})
         location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+      end
+
+      def add_pool(cidr, exposure)
+        host = create_vm_host(location_id: location.id)
+        Address.create(cidr:, routed_to_host_id: host.id, exposure:).populate_ipv4_addresses
       end
 
       def warnings_with(rates)
@@ -102,14 +108,28 @@ RSpec.describe ByohPreflightWarnings do
         expect(warnings_with(full_rates)).to eq [
           "location byoh-1 offers Kubernetes, but KUBERNETES_SERVICE_PROJECT_ID is unset",
           "location byoh-1 offers Kubernetes, but has no billing rate for KubernetesControlPlaneVCpu/standard, KubernetesControlPlaneVCpu/burstable, KubernetesWorkerVCpu/standard, KubernetesWorkerStorage/standard",
+          "location byoh-1 offers Kubernetes, but no host there has an unreserved public or nat IPv4 pool address, which every cluster node needs",
           "location byoh-1 offers Kubernetes, but no version in #{Option.selectable_kubernetes_versions.join(", ")} has pinned node packages (lib/byoh_k8s_pins.rb), so no cluster can be created there yet",
         ]
         allow(Config).to receive(:kubernetes_service_project_id).and_return("8dc4ea56-cf1f-4d8b-8b70-37b7d3a6e5d0")
         expect(warnings_with(full_rates).first).to eq "location byoh-1 offers Kubernetes, but KUBERNETES_SERVICE_PROJECT_ID names no project"
       end
 
+      it "warns about pools and site networks that came after the opt-in" do
+        allow(Config).to receive(:kubernetes_service_project_id).and_return(Project.create(name: "k8s-service").id)
+        allow(ByohK8sPins).to receive(:pinned_versions).and_return([Option.selectable_kubernetes_versions.first])
+        add_pool("10.98.2.0/30", "internal")
+        location.update(byoh_network: Sequel.pg_jsonb(location.byoh_network.to_h.merge("underlay_cidrs" => ["10.98.0.0/16"])))
+        expect(warnings_with(full_rates + k8s_rates)).to eq [
+          "location byoh-1 offers Kubernetes, but no host there has an unreserved public or nat IPv4 pool address, which every cluster node needs",
+          "location byoh-1 offers Kubernetes, but its service network 10.96.0.0/12 overlaps underlay_cidrs 10.98.0.0/16",
+          "location byoh-1 offers Kubernetes, but its service network 10.96.0.0/12 overlaps an IPv4 pool 10.98.2.0/30",
+        ]
+      end
+
       it "is quiet with the service project, the rates and a pinned version" do
         allow(Config).to receive(:kubernetes_service_project_id).and_return(Project.create(name: "k8s-service").id)
+        add_pool("5.9.10.0/30", "public")
         allow(ByohK8sPins).to receive(:pinned_versions).and_return([Option.selectable_kubernetes_versions.first])
         expect(warnings_with(full_rates + k8s_rates)).to eq []
       end
