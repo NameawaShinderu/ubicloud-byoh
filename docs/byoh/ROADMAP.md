@@ -345,7 +345,7 @@ Tags in this section: **[UPSTREAM]**, **[PLANNED Cn]** (console phase *n*, §4.9
 | V11 | `audit_log` accepts only `SUPPORTED_ACTIONS`. | `helpers/general.rb:104,153` |
 | V12 | Host SSH uses `verify_host_key: :accept_new` with empty known_hosts: no host key is pinned on this branch. `sshable.host` is UNIQUE. | `model/sshable.rb:193-245,293` |
 | V13 | `rhizome` has `NOPASSWD:ALL`; bootstrap writes `/etc/ssh/sshd_config.d/10-clover.conf`. | `prog/bootstrap_rhizome.rb:76-82` |
-| V14 | **The host root namespace has no route to a VM's private IPv4.** It routes only the pool IP P via `vetho`. IPv6 return path only covered `2000::/3` (verified live 2026-10-13); VMs created after NETWORKING §7.4 also route `ula48`. | `vm_setup.rb:330-352`, `:268-290` |
+| V14 | **The host root namespace has no route to a VM's private IPv4.** It routes only the pool IP P via `vetho`. Host → VM IPv6 fails on ULA hosts (verified live 2026-10-13): the return path covered only `2000::/3`, and the host sources from link-local (inferred). NETWORKING §7.4's `ula48` route fixes same-host VM-to-VM only. | `vm_setup.rb:330-352`, `:268-290` |
 | V15 | Guest user-data sets no password and `ssh_pwauth: false`, so a ttyS0 getty has no usable login by default. | `vm_setup.rb:582-591` |
 | V16 | CH 35.1 (old VMs) and 46.0 (default). `--serial socket=` behaviour on both is UNVERIFIED. | `rhizome/host/lib/cloud_hypervisor.rb:113-124` |
 

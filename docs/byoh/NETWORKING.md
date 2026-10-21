@@ -553,7 +553,7 @@ Rule: compute the value, confirm with `tracepath` in preflight, and pass it via 
 
 ### 7.4 Namespace ULA return route [BUILT on `k8s-byoh`; UNVERIFIED live]
 
-Every VM namespace routes `2000::/3` back to the host (`setup_veths_6`). On a host whose `net6` is a ULA, nothing routed a ULA source back, so the host and the site's other VMs got "No route to host" from a VM's ephemeral IPv6 (CLAUDE.md §10 #7, verified on AWS 2026-10-13).
+Every VM namespace routes `2000::/3` back to the host (`setup_veths_6`). On a host whose `net6` is a ULA, a VM's namespace had no route for a ULA destination or a ULA source, so two VMs on the same host could not reach each other's ephemeral or clover ULAs (and same-host IPsec between them, which uses the clover addresses, had no path).
 
 What is built:
 
@@ -564,13 +564,15 @@ What is built:
 - The route is never `fc00::/7`: private subnet ULAs (`fd..` from `private_subnet.net6`) keep their current routing.
 - Non-BYOH hosts, BYOH GUA hosts and hosts without `net6` get no key, so their `prep.json` and the U1 goldens are unchanged.
 
-**Isolation change (site-wide).** Every VM created on a BYOH ULA host after this change, not only Kubernetes nodes, answers on its ephemeral ULA to the host and to the location's other VMs whose traffic reaches it (same host always; other hosts only with `ula_underlay: operator` or `mesh`). Before, the missing return route isolated those VMs by accident. Access is now governed only by the VM's firewall rules, which is upstream's model on GUA hosts. The address is still not shown to customers (`public_ip6` is nil in `ula` mode).
+**What it does not fix: host to VM over IPv6.** The host's root namespace has no address in `net6`: `vm_host.ip6` stays NULL on BYOH, `LearnNetwork` is skipped, and `setup_veths_6` puts the clover address only on `vethi` inside the netns, so `vetho` keeps just its link-local address. On an IPv6-less host (AWS) a packet the host sends to a VM's ULA leaves from an `fe80::` source, and the netns refuses to forward a link-local source to the tap (ICMPv6 "beyond scope of source", shown as "No route to host"). That is probably also what the 2026-10-13 live failure was, not only the missing return route (inferred from the code and the kernel's forwarding rules, UNVERIFIED). A host with a GUA (for example SLAAC on a LAN) sources from `2000::/3`, which already had a return route. Either way this route does not change host-to-VM reachability; the documented host-to-VM path stays the netns proxy (`ip netns exec <inhost> nc`, VERIFY.md §1.4). Giving the host a ULA address (for example `net6::1` on `lo` or a dummy device) would be a separate, gated change, not built.
+
+**Isolation change (site-wide).** Every VM created on a BYOH ULA host after this change, not only Kubernetes nodes, answers on its ephemeral ULA to the location's other VMs whose traffic reaches it (same host always; other hosts only with `ula_underlay: operator` or `mesh`). Before, the missing return route isolated those VMs by accident. Access is now governed only by the VM's firewall rules, which is upstream's model on GUA hosts. The address is still not shown to customers (`public_ip6` is nil in `ula` mode).
 
 **Existing VMs** keep their old `prep.json` and pick the route up only on recreate (a host reboot replays the old `prep.json`).
 
 **Why Kubernetes needs it.** ubicni gives each node's pods half of the node VM's `ephemeral_net6`, so pod IPv6 between nodes and node-to-node IPv6 depend on this route.
 
-**Live checks (UNVERIFIED, AWS k8s-e2e):** from the host, `ping -6 <vm ephemeral ULA>::2` answers; from a second VM on the same host, the same; `ip -n <ns> -6 route` shows the `ula48` route.
+**Live checks (UNVERIFIED, AWS k8s-e2e):** from a VM on the host, `ping -6 <second VM's ephemeral ULA>::2` (a VM on the same host) answers; from inside one VM's namespace, `ip netns exec <ns_a> ping -6 -I <ns_a clover address> <ns_b clover address>` answers (clover to clover); `ip -n <ns> -6 route` shows the `ula48` route. Host to VM over IPv6 is not expected to work (above).
 
 ---
 
@@ -860,7 +862,7 @@ Phase tags here are **[PLANNED Cn]** (§12.7). Upstream work is **[UPSTREAM]**.
 | V4 | `byoh-driver` has none of V3. A cherry-pick is not clean (it touches `model/gcp/vm.rb`, absent here). | `routes/project/location/vm.rb:53` |
 | V5 | No websocket support exists in the app. `websocket-driver 0.8.0` is locked only through `ferrum` (via `cuprite`, Gemfile `:development` group). Puma runs 15 threads. | `Gemfile.lock`; `puma_config.rb` |
 | V6 | Host SSH uses `verify_host_key: :accept_new` with empty known_hosts, so no host key is pinned. `sshable.host` is UNIQUE. | `model/sshable.rb:193-196,202-245,293` |
-| V7 | **The host's root namespace has no route to a VM's private IPv4.** It routes only the pool IP P via `vetho` (`ip route replace #{vm} dev vetho`). Private subnet routes exist only inside the netns. Host → netns IPv6 is routed, but the netns returned only `2000::/3`, so a ULA host source got no reply (verified on AWS 2026-10-13; VMs created after §7.4 also route `ula48`). | `vm_setup.rb:330-352`, `:268-290` |
+| V7 | **The host's root namespace has no route to a VM's private IPv4.** It routes only the pool IP P via `vetho` (`ip route replace #{vm} dev vetho`). Private subnet routes exist only inside the netns. Host → netns IPv6 fails on ULA hosts ("No route to host", verified on AWS 2026-10-13): the netns routed only `2000::/3` back, and the host, with no `net6` address, sources from link-local, which the netns does not forward (inferred). §7.4's `ula48` route fixes same-host VM-to-VM, not host-to-VM. | `vm_setup.rb:330-352`, `:268-290` |
 | V8 | Guest user-data sets no password and `ssh_pwauth: false`, so a serial login has no usable credential by default. | `vm_setup.rb:582-591` |
 | V9 | CH versions 35.1 and 46.0. Whether `--serial socket=` behaves as needed on both is UNVERIFIED. | `rhizome/host/lib/cloud_hypervisor.rb:113-124` |
 

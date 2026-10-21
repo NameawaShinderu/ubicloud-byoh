@@ -1197,6 +1197,18 @@ NFTABLES_CONF
     it "refuses a BYOH ULA route that is not an IPv6 network" do
       expect { described_class.new("test", byoh_ula_route: "10.0.0.0/8") }.to raise_error(NetAddr::ValidationError)
     end
+
+    it "refuses a BYOH ULA route with host bits instead of widening it" do
+      expect { described_class.new("test", byoh_ula_route: "fd00:feed::1/48") }.to raise_error(RuntimeError, "byoh_ula_route fd00:feed::1/48 has host bits set")
+    end
+
+    it "routes the /64 the control plane emits for a host net6 outside ula48 exactly" do
+      ula_vs = described_class.from_params("test", {"byoh_ula_route" => "fd00:feed::/64"})
+      allow(ula_vs).to receive(:_run_command).and_return("3e:bd:a5:96:f7:b9\n")
+      allow(File).to receive(:read).with("/sys/class/net/vethotest/address").and_return("3e:bd:a5:96:f7:b9\n")
+      expect(ula_vs).to receive(:_run_command).with("ip", "-n", "test", "route", "replace", "fd00:feed::/64", "via", "fe80::3cbd:a5ff:fe96:f7b9", "dev", "vethitest")
+      ula_vs.setup_veths_6(guest_ephemeral, clover_ephemeral, gua, false)
+    end
   end
 
   describe "#setup_taps_6" do

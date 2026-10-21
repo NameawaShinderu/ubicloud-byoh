@@ -443,6 +443,11 @@ RSpec.describe Vm do
         host.update(net6: "fd00:feed::/64", location_id: Location::HETZNER_FSN1_ID)
         expect(egress_nat4(key: "byoh_ula_route")).to eq :absent
       end
+
+      it "emits the host's /64 network address, the form rhizome's VmSetup accepts, outside the location's ula48" do
+        location.update(byoh_network: {"cp_reach" => "public", "underlay_cidrs" => ["10.98.0.0/16"], "ula48" => "fd99:1:2::/48"})
+        expect(egress_nat4(key: "byoh_ula_route")).to eq "fd00:feed::/64"
+      end
     end
 
     describe "#byoh_ula_route" do

@@ -157,9 +157,9 @@ class Vm < Sequel::Model
     # the global 2000::/3 every namespace routes (docs/byoh/NETWORKING.md
     # section 7): the location's ula48 when the host's IPv6 network lies
     # in it, else the host's own network. Without it a VM on a BYOH host
-    # with only a ULA prefix cannot answer the host or the site's other
-    # VMs over IPv6. nil on every other host, so private subnet ULAs keep
-    # their routing.
+    # with only a ULA prefix cannot reach, or answer, the ephemeral and
+    # clover ULAs of the site's other VMs. nil on every other host, so
+    # private subnet ULAs keep their routing.
     def byoh_ula_route
       return unless byoh_host?
 

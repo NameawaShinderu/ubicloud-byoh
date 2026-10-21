@@ -60,7 +60,17 @@ class VmSetup
     @accel = accel
     @container = container
     @pvm = pvm
-    @byoh_ula_route = byoh_ula_route && NetAddr::IPv6Net.parse(byoh_ula_route).to_s
+    @byoh_ula_route = byoh_ula_route && byoh_ula_network(byoh_ula_route)
+  end
+
+  # The canonical form of a byoh_ula_route value. NetAddr would silently
+  # clear host bits ("fd00:feed::1/48" parses as fd00:feed::/48), so a
+  # value that is not its own network address is refused rather than
+  # widened.
+  def byoh_ula_network(cidr)
+    net = NetAddr::IPv6Net.parse(cidr)
+    fail "byoh_ula_route #{cidr} has host bits set" unless NetAddr::IPv6.parse(cidr.split("/").first).addr == net.network.addr
+    net.to_s
   end
 
   # Whether the host masquerades the VM's IPv4 egress (ByohEgressNat). Only
