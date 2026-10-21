@@ -790,9 +790,15 @@ sudo ubicloud-admin status   # ok  unit: ubicloud-monitor active, scoped: ...
   names unknown types ...", which lists the names it knows
   (`ubicloud-admin logs monitor`). `env set` checks only the form
   (comma-separated names, each optionally with `:metrics`).
-- `status` reports a running, enabled scoped monitor as ok and warns
-  when it is set but the monitor is down or not enabled. Without the
-  key, an enabled monitor still warns (it runs every check).
+- `status` reports a scoped monitor as ok only when it is enabled and
+  its current run logged "monitor scoped" (it found every name). It
+  warns when the key is set and the monitor is down or not enabled, when
+  it restarts without having applied the scope (a name it does not
+  know: systemd brings it back every 2 s and calls it "active" in
+  between, so the unit state alone would look fine), and while it is
+  still loading (run `status` again a minute later). `env set` notes
+  this. Without the key, an enabled monitor still warns (it runs every
+  check).
 - `env unset MONITOR_RESOURCE_TYPES` while the monitor is enabled
   makes it run every check, host health included; disable it first
   (`systemctl disable --now ubicloud-monitor`).

@@ -87,8 +87,10 @@
 #          LoadBalancerVmPort,KubernetesCluster,KubernetesNode) scopes
 #          ubicloud-monitor to those checks (NAME:metrics adds a type's
 #          metric export, which needs VictoriaMetrics); status then
-#          expects the monitor enabled and running, and reports its
-#          scope.
+#          expects the monitor enabled and running, and reports it ok
+#          only once its current run logged the scope (bin/monitor
+#          stops at start on a name it does not know, and systemd
+#          restarts it every 2 s).
 # run      TOOL is byoh-location, byoh-pool, byoh-host, register-byoh-host, byoh-virt,
 #          byoh-config-check, production_check, create_prod_admin_account
 #          (bin/rake-task-runner) or m2-checks (scripts/byoh/verify, the
@@ -374,11 +376,33 @@ db_exists() { [[ -n $(psql_value -d postgres -c "SELECT 1 FROM pg_database WHERE
 
 unit_state() { systemctl is-active "$1" 2>/dev/null || true; }
 
+# monitor_scope_run: whether the running ubicloud-monitor applied its
+# scope. systemd calls a Type=simple unit active as soon as Ruby starts,
+# and Restart=always brings a monitor back 2 s after MonitorScope.apply
+# refused its scope at load, so "active" alone says nothing. Prints
+# "applied" when the current run (InvocationID) logged "monitor
+# scoped", "restarting N" when it has not and systemd restarted the
+# unit N > 0 times since it was last started, else "loading".
+monitor_scope_run() {
+  local inv restarts
+  inv=$(systemctl show -p InvocationID --value ubicloud-monitor 2>/dev/null || true)
+  if [[ -n $inv ]] && grep -qF 'monitor scoped' < <(journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$inv" 2>/dev/null); then
+    echo applied
+    return 0
+  fi
+  restarts=$(systemctl show -p NRestarts --value ubicloud-monitor 2>/dev/null || true)
+  if [[ $restarts =~ ^[0-9]+$ ]] && ((restarts > 0)); then
+    echo "restarting $restarts"
+  else
+    echo loading
+  fi
+}
+
 # The monitor stays off until M9 (host health checks), unless the env
 # file scopes it with MONITOR_RESOURCE_TYPES (lib/monitor_scope.rb), as
 # the load balancer and Kubernetes checks need.
 status_monitor() {
-  local scope enabled state
+  local scope enabled state run
   scope=$(env_value MONITOR_RESOURCE_TYPES)
   enabled=$(systemctl is-enabled ubicloud-monitor 2>/dev/null || true)
   if [[ -z $scope ]]; then
@@ -390,12 +414,25 @@ status_monitor() {
     return 0
   fi
   state=$(unit_state ubicloud-monitor)
-  if [[ $state == active && $enabled == enabled ]]; then
-    report ok "unit: ubicloud-monitor active, scoped: $scope"
-  elif [[ $state == active ]]; then
-    warn_line "unit: ubicloud-monitor active, scoped: $scope, but not enabled, so it does not start at boot (systemctl enable ubicloud-monitor)"
-  else
+  if [[ $state != active ]]; then
     warn_line "unit: ubicloud-monitor $state, but MONITOR_RESOURCE_TYPES scopes it to $scope (systemctl enable --now ubicloud-monitor; ubicloud-admin logs monitor)"
+    return 0
+  fi
+  run=$(monitor_scope_run)
+  case $run in
+    restarting*)
+      warn_line "unit: ubicloud-monitor restarted ${run#restarting } times and its current run has not applied the scope $scope; bin/monitor stops at start on a name it does not know (ubicloud-admin logs monitor)"
+      return 0
+      ;;
+    loading)
+      warn_line "unit: ubicloud-monitor active, but it has not logged its scope $scope yet; it may still be loading (run status again in a minute; ubicloud-admin logs monitor)"
+      return 0
+      ;;
+  esac
+  if [[ $enabled == enabled ]]; then
+    report ok "unit: ubicloud-monitor active, scoped: $scope"
+  else
+    warn_line "unit: ubicloud-monitor active, scoped: $scope, but not enabled, so it does not start at boot (systemctl enable ubicloud-monitor)"
   fi
 }
 
@@ -1525,6 +1562,8 @@ cmd_env() {
       [[ $sub == unset ]] || report notice "env: ubicloud-monitor is not enabled, so $key takes effect only after systemctl enable --now ubicloud-monitor"
     elif [[ $sub == unset ]]; then
       report notice "env: ubicloud-monitor is enabled and now runs every check, host health included (meant for M9); systemctl disable --now ubicloud-monitor stops it"
+    else
+      report notice "env: bin/monitor checks the names only when it loads; ubicloud-admin status a minute after its next start shows whether it applied the scope"
     fi
   fi
   if ((restart)) && [[ $(unit_state ubicloud.target) == active ]]; then

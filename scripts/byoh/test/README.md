@@ -149,6 +149,38 @@ absolute, and the exit-2 refusal for root without `SUDO_USER`.
 
 Result (2026-10-15): passes in about 50 s, and nothing is left behind.
 
+### Scoped monitor (`MONITOR_RESOURCE_TYPES`)
+
+```
+scripts/byoh/test/monitor-scope-admin.sh
+```
+
+Needs only bash and coreutils, no container and no root; `m4-admin.sh`
+runs it first. It cuts these out of the scripts and runs them against
+stubs:
+
+- `status_monitor` and `monitor_scope_run` of `ubicloud-admin`, with a
+  stub `systemctl` (`is-enabled`, `is-active`, `show -p InvocationID`,
+  `show -p NRestarts`) and `journalctl`. A scoped monitor is ok only when
+  its current run (InvocationID) logged `monitor scoped`. A monitor that
+  systemd calls active but that restarts without that line is warned
+  about: `bin/monitor` stops at load on a name it does not know, and
+  `Restart=always` brings it back 2 s later.
+- `MONITOR_TYPES_RE`, the form `env set` accepts.
+- The monitor branch of `install.sh`'s `step_units`: an enabled monitor
+  is ok when scoped and warned about otherwise.
+- The `UBI_MONITOR_RESOURCE_TYPES` refusal of
+  `bootstrap-dev-ctrl-plane.sh`, a value with a newline included, which
+  comes before step 1, and its step 8: the line goes only into a new
+  `.env.rb` (0600), and an existing one is left byte for byte with a
+  warning. When `ruby` is on the PATH, the new `.env.rb` is also loaded.
+
+The same behaviour on real systemd is in `m4-admin.sh` (good scope,
+well-formed unknown name, unset) and in `run.sh`'s `rerun` (install.sh
+with a scoped and an unscoped enabled monitor) and `devshim` (the
+bootstrap refusal, an existing and a new `.env.rb`). Those three need the
+privileged harness and are UNVERIFIED for these cases.
+
 ### Host preflight fixtures (WP5)
 
 ```

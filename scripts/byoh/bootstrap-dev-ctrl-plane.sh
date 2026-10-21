@@ -89,7 +89,10 @@ refuse() {
 if [ "$UBI_RACK_ENV" = production ]; then
   refuse "UBI_RACK_ENV=production: this script sets up a development control plane only. Install a production one with scripts/byoh/install.sh."
 fi
-if [ -n "$UBI_MONITOR_RESOURCE_TYPES" ] && ! grep -Eqx '[A-Z][A-Za-z0-9]*(:metrics)?(,[A-Z][A-Za-z0-9]*(:metrics)?)*' <<<"$UBI_MONITOR_RESOURCE_TYPES"; then
+# [[ =~ ]] anchors the whole value (grep -x would pass a value with a
+# newline when one of its lines matches), which goes into .env.rb.
+monitor_types_re='^[A-Z][A-Za-z0-9]*(:metrics)?(,[A-Z][A-Za-z0-9]*(:metrics)?)*$'
+if [ -n "$UBI_MONITOR_RESOURCE_TYPES" ] && [[ ! $UBI_MONITOR_RESOURCE_TYPES =~ $monitor_types_re ]]; then
   refuse "UBI_MONITOR_RESOURCE_TYPES must be comma-separated model names, such as LoadBalancerVmPort,KubernetesCluster,KubernetesNode."
 fi
 if [ "$UBI_DB_NAME" = ubicloud ]; then

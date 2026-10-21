@@ -645,6 +645,24 @@ sc_rerun() {
   [[ $(settings_sums rerun) == "$sums" ]] || fail "rerun: the GIT_REV run changed a managed file"
   say "rerun: GIT_REV in the env file warns and changes nothing"
 
+  # An enabled monitor is meant only scoped (MONITOR_RESOURCE_TYPES):
+  # then install.sh reports it ok, unscoped it warns (until M9).
+  dx rerun bash -c "echo \"MONITOR_RESOURCE_TYPES='LoadBalancerVmPort,KubernetesCluster,KubernetesNode'\" >>/etc/ubicloud/env"
+  dx rerun systemctl enable ubicloud-monitor 2>/dev/null
+  install_cp rerun --mail-from other@example.test >"$LOGS/rerun-monitor-scoped.log" 2>&1 ||
+    fail "rerun: a scoped, enabled monitor failed the run, see $LOGS/rerun-monitor-scoped.log"
+  grep -qxE 'ok +units: ubicloud-monitor enabled, scoped: LoadBalancerVmPort,KubernetesCluster,KubernetesNode' "$LOGS/rerun-monitor-scoped.log" ||
+    fail "rerun: no ok line for the scoped monitor: $(grep 'units:' "$LOGS/rerun-monitor-scoped.log")"
+  grep -q 'ubicloud-monitor is enabled; it is meant to stay disabled' "$LOGS/rerun-monitor-scoped.log" && fail "rerun: the scoped monitor got the M9 warning"
+  dx rerun sed -i '/^MONITOR_RESOURCE_TYPES=/d' /etc/ubicloud/env
+  install_cp rerun --mail-from other@example.test >"$LOGS/rerun-monitor-unscoped.log" 2>&1 ||
+    fail "rerun: an enabled monitor failed the run, see $LOGS/rerun-monitor-unscoped.log"
+  grep -qE '^warn +units: ubicloud-monitor is enabled; it is meant to stay disabled until M9$' "$LOGS/rerun-monitor-unscoped.log" ||
+    fail "rerun: an unscoped enabled monitor got no warning: $(grep 'units:' "$LOGS/rerun-monitor-unscoped.log")"
+  dx rerun systemctl disable --now ubicloud-monitor 2>/dev/null
+  [[ $(settings_sums rerun) == "$sums" ]] || fail "rerun: the monitor runs changed a managed file"
+  say "rerun: an enabled monitor is ok when MONITOR_RESOURCE_TYPES scopes it and warned about otherwise"
+
   # A lost env file with a migrated database: no new column key.
   dx rerun mv /etc/ubicloud/env /root/env.saved
   rc=0
@@ -2378,9 +2396,12 @@ sc_devshim() {
     ! grep -q 'git clone' "$LOGS/devshim-notrepo.log"; } ||
     fail "devshim: the piped shim with a directory that is no checkout gave $rc, see $LOGS/devshim-notrepo.log"
   as_ubuntu devshim 'rm -rf old'
+  rc=$(dev_run devshim devshim-monscope.log "UBI_MONITOR_RESOURCE_TYPES='kubernetes node' bash $shim")
+  { [[ $rc == 1 ]] && grep -q 'UBI_MONITOR_RESOURCE_TYPES must be comma-separated model names' "$LOGS/devshim-monscope.log"; } ||
+    fail "devshim: a malformed UBI_MONITOR_RESOURCE_TYPES gave $rc, see $LOGS/devshim-monscope.log"
   [[ -z $(dev_markers devshim) ]] || fail "devshim: a refusal created markers: $(dev_markers devshim)"
   [[ $(dx devshim sha256sum /etc/postgresql/16/main/pg_hba.conf) == "$hba" ]] || fail "devshim: a refusal changed pg_hba.conf"
-  say "devshim: production, ubicloud, /etc/ubicloud/env, an enabled or an active ubicloud.target, and a missing, pre-rename or foreign checkout refuse (exit 1) and change nothing"
+  say "devshim: production, ubicloud, a malformed monitor scope, /etc/ubicloud/env, an enabled or an active ubicloud.target, and a missing, pre-rename or foreign checkout refuse (exit 1) and change nothing"
 
   # The old path: the shim warns and runs the development script.
   t=$(timed as_ubuntu devshim "bash $shim >/tmp/devshim-first.log 2>&1") || {
@@ -2409,6 +2430,21 @@ sc_devshim() {
     grep -q 'running /home/ubuntu/ubicloud/scripts/byoh/bootstrap-dev-ctrl-plane.sh' "$LOGS/devshim-pipe.log"; } ||
     fail "devshim: cat shim | bash gave $rc, see $LOGS/devshim-pipe.log"
   say "devshim: a second run by path and a cat shim | bash run from /tmp skip every step"
+
+  # UBI_MONITOR_RESOURCE_TYPES goes only into a new .env.rb; an existing
+  # one is left as it is, with a warning naming the line to add.
+  t=$(dx devshim sha256sum /home/ubuntu/ubicloud/.env.rb)
+  rc=$(dev_run devshim devshim-monexisting.log "UBI_MONITOR_RESOURCE_TYPES=KubernetesNode bash ~/ubicloud/scripts/byoh/bootstrap-dev-ctrl-plane.sh")
+  { [[ $rc == 0 ]] && grep -qF 'Add: ENV["MONITOR_RESOURCE_TYPES"] ||= "KubernetesNode"' "$LOGS/devshim-monexisting.log" &&
+    [[ $(dx devshim sha256sum /home/ubuntu/ubicloud/.env.rb) == "$t" ]]; } ||
+    fail "devshim: UBI_MONITOR_RESOURCE_TYPES with an existing .env.rb gave $rc or changed it, see $LOGS/devshim-monexisting.log"
+  as_ubuntu devshim 'mv ubicloud/.env.rb envrb.saved'
+  rc=$(dev_run devshim devshim-monnew.log "UBI_MONITOR_RESOURCE_TYPES=KubernetesNode,LoadBalancerVmPort bash ~/ubicloud/scripts/byoh/bootstrap-dev-ctrl-plane.sh")
+  { [[ $rc == 0 ]] && dx devshim grep -qx 'ENV\["MONITOR_RESOURCE_TYPES"\] ||= "KubernetesNode,LoadBalancerVmPort"' /home/ubuntu/ubicloud/.env.rb; } ||
+    fail "devshim: UBI_MONITOR_RESOURCE_TYPES with no .env.rb gave $rc or wrote no scope, see $LOGS/devshim-monnew.log"
+  # The original keeps the database's column key.
+  as_ubuntu devshim 'mv -f envrb.saved ubicloud/.env.rb'
+  say "devshim: UBI_MONITOR_RESOURCE_TYPES is written into a new .env.rb and only warned about with an existing one"
 
   # Resolution order 1: run from disk, the shim takes the development
   # script beside it, even when UBI_REPO_DIR names another place. The

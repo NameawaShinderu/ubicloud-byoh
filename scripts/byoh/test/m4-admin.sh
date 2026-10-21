@@ -24,9 +24,13 @@
 #     install.sh never made it
 #   - host add with a missing --ssh-key or --pool-file exits 2 and never
 #     runs the tool; site --help as a non-root user gets the root refusal
+#   - monitor-scope-admin.sh (the stub cases of the scoped monitor)
+#     passes before any container starts
 #   - MONITOR_RESOURCE_TYPES: env set refuses a malformed scope; status
 #     warns while the scoped monitor is down and reports it ok once
-#     enabled and running (it stays up and logs its scope); env unset
+#     enabled and running (it stays up and logs its scope); a
+#     well-formed unknown name makes the monitor crash-loop and status
+#     warn even while systemd calls it active; env unset
 #     notes that an enabled monitor then runs every check
 #   - --dev in a ubi-m4-admin-dev container with no packaged layout:
 #     the dry run makes the file options absolute against the caller's
@@ -58,6 +62,9 @@ adm() {
   echo "$rc"
 }
 adm_last() { awk '/^### ubicloud-admin /{b=""} {b=b $0 "\n"} END{printf "%s", b}' "$LOGS/adm.log"; }
+
+# The scoped-monitor stub cases (no container) first: they are quick.
+bash "$HARNESS_DIR/monitor-scope-admin.sh" || fail "monitor-scope-admin.sh failed"
 
 docker image inspect "$RELEASE_IMAGE" >/dev/null 2>&1 ||
   fail "no $RELEASE_IMAGE image; build it with scripts/byoh/test/run.sh --prepare-image --prepare-tools --prepare-release"
@@ -236,6 +243,26 @@ grep -q 'monitor scoped' <<<"$(dx "$C" journalctl -u ubicloud-monitor --no-pager
 adm status >/dev/null
 grep -q "^ok .*unit: ubicloud-monitor active, scoped: $scope" <<<"$(adm_last)" ||
   fail "status did not report the scoped monitor ok: $(adm_last)"
+# A well-formed name bin/monitor does not watch: env set takes it, the
+# monitor stops at load and systemd restarts it every 2 s, so it is
+# "active" most of the time; status must still warn.
+bad="LoadBalancer,KubernetesNode"
+[[ $(adm_in "$bad" env set MONITOR_RESOURCE_TYPES --no-restart) == 0 ]] || fail "env set a well-formed unknown scope: $(adm_last)"
+grep -q 'shows whether it applied the scope' <<<"$(adm_last)" || fail "env set printed no status hint: $(adm_last)"
+dx "$C" systemctl restart ubicloud-monitor
+monitor_restarted() { (($(dx "$C" systemctl show -p NRestarts --value ubicloud-monitor) > 0)); }
+wait_for 90 monitor_restarted >/dev/null || fail "the monitor with scope $bad never restarted: $(dx "$C" journalctl -u ubicloud-monitor --no-pager -n 30)"
+grep -q 'MONITOR_RESOURCE_TYPES names unknown types LoadBalancer' <<<"$(dx "$C" journalctl -u ubicloud-monitor --no-pager -o cat)" ||
+  fail "the monitor did not log the unknown name"
+# Mostly "active" (Ruby loading), so status sees that; between restarts
+# it says "activating", which warns as well.
+wait_for 30 monitor_active >/dev/null || true
+adm status >/dev/null
+grep -Eq "^warn .*ubicloud-monitor (restarted [0-9]+ times and its current run has not applied the scope $bad|activating, but)" <<<"$(adm_last)" ||
+  fail "status with an unknown scope name did not warn: $(adm_last)"
+grep -q "^ok .*scoped: $bad" <<<"$(adm_last)" && fail "status reported the unknown scope ok"
+[[ $(adm_in "$scope" env set MONITOR_RESOURCE_TYPES --no-restart) == 0 ]] || fail "env set the scope back: $(adm_last)"
+dx "$C" systemctl restart ubicloud-monitor
 [[ $(adm env unset MONITOR_RESOURCE_TYPES --no-restart) == 0 ]] || fail "env unset MONITOR_RESOURCE_TYPES: $(adm_last)"
 grep -q 'now runs every check, host health included' <<<"$(adm_last)" ||
   fail "env unset with the monitor enabled printed no note: $(adm_last)"
