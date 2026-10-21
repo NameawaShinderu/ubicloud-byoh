@@ -112,9 +112,8 @@ class Clover
     # while it has none, or while this process has not loaded its rates
     # (the prices below need them); upstream's locations keep upstream's
     # tree.
-    locations = Option.kubernetes_locations(project: @project).reject do
-      it.byoh? && (Option.selectable_kubernetes_versions_for(it).empty? ||
-        ByohPreflightWarnings.missing_rates(it.name, BillingRate.rates, required: ByohPreflightWarnings::KUBERNETES_RATES).any?)
+    locations = Option.kubernetes_locations(project: @project).select do
+      Option.kubernetes_rates_loaded?(it) && Option.selectable_kubernetes_versions_for(it).any?
     end
     options.add_option(name: "location", values: locations)
     if locations.any?(&:byoh?)

@@ -610,9 +610,19 @@ RSpec.describe Validation do
         .to raise_error(described_class::ValidationFailed) { expect(it.details[:location]).not_to include("byoh-1") }
       expect { described_class.validate_kubernetes_location(byoh.id, project) }.to raise_error described_class::ValidationFailed
       project.set_ff_visible_locations(["byoh-1"])
+      load_k8s_rates("byoh-1")
       expect { described_class.validate_kubernetes_location(Location::HETZNER_HEL1_ID, project.reload) }
         .to raise_error(described_class::ValidationFailed) { expect(it.details[:location]).to include("byoh-1") }
       expect(described_class.validate_kubernetes_location(byoh.id, project)).to be_nil
+    end
+
+    it "refuses a BYOH location whose Kubernetes rates this process has not loaded" do
+      byoh = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME, byoh_network: {},
+        byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+      expect { described_class.validate_kubernetes_location(byoh.id, Project.create(name: "p")) }
+        .to raise_error(described_class::ValidationFailed) { expect(it.details[:location]).not_to include("byoh-1") }
+      load_k8s_rates("byoh-1")
+      expect(described_class.validate_kubernetes_location(byoh.id)).to be_nil
     end
   end
 

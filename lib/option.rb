@@ -31,6 +31,13 @@ module Option
     kubernetes_versions.first(2)
   end
 
+  # Whether this process can bill a cluster in location. A BYOH location
+  # needs its Kubernetes rates loaded, which takes a restart after
+  # bin/byoh-location rates; the cluster's billing fails without them.
+  def self.kubernetes_rates_loaded?(location)
+    !location.byoh? || ByohPreflightWarnings.missing_rates(location.name, BillingRate.rates, required: ByohPreflightWarnings::KUBERNETES_RATES).empty?
+  end
+
   # The versions a cluster in location can be created with: on a BYOH
   # location only those whose node packages are pinned (ByohK8sPins).
   def self.selectable_kubernetes_versions_for(location)

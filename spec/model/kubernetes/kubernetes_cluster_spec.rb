@@ -196,6 +196,7 @@ RSpec.describe KubernetesCluster do
     let(:byoh_kc) {
       location = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME,
         byoh_network: {}, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+      load_k8s_rates("byoh-1")
       Prog::Kubernetes::KubernetesClusterNexus.assemble(name: "byoh-kc", version: older, location_id: location.id, cp_node_count: 1, project_id: project.id).subject
     }
 

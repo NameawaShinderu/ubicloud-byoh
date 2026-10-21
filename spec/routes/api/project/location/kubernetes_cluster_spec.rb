@@ -517,8 +517,20 @@ RSpec.describe Clover, "kubernetes-cluster" do
         expect(JSON.parse(last_response.body)["error"]["details"]["location"]).not_to include("byoh-1")
       end
 
+      it "refuses the location until this process has loaded its Kubernetes rates" do
+        byoh
+        pin_k8s_versions(older)
+        create_cluster(older)
+        expect(last_response).to have_api_error(400, "Validation failed for following fields: location")
+        expect(KubernetesCluster[name: "byoh-cluster"]).to be_nil
+        load_k8s_rates("byoh-1")
+        create_cluster(older)
+        expect(last_response.status).to eq(200)
+      end
+
       it "creates a cluster only with a pinned version" do
         byoh
+        load_k8s_rates("byoh-1")
         create_cluster(older)
         expect(last_response).to have_api_error(400, "Validation failed for following fields: version")
         pin_k8s_versions(older)
@@ -529,6 +541,7 @@ RSpec.describe Clover, "kubernetes-cluster" do
 
       it "refuses to upgrade the cluster or a nodepool to a version without a pin" do
         pin_k8s_versions(older, newer)
+        load_k8s_rates("byoh-1")
         kc = Prog::Kubernetes::KubernetesClusterNexus.assemble(name: "byoh-cluster", version: older, cp_node_count: 1, project_id: project.id, location_id: byoh.id).subject
         kn = Prog::Kubernetes::KubernetesNodepoolNexus.assemble(name: "np", node_count: 1, kubernetes_cluster_id: kc.id).subject
         kc.strand.update(label: "wait")

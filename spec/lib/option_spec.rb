@@ -269,6 +269,16 @@ RSpec.describe Option do
     end
   end
 
+  describe ".kubernetes_rates_loaded?" do
+    it "needs the loaded Kubernetes rates of a BYOH location only" do
+      byoh = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: false, provider: HostProvider::GENERIC_PROVIDER_NAME, byoh_network: {})
+      expect(described_class.kubernetes_rates_loaded?(Location[Location::HETZNER_FSN1_ID])).to be true
+      expect(described_class.kubernetes_rates_loaded?(byoh)).to be false
+      load_k8s_rates("byoh-1")
+      expect(described_class.kubernetes_rates_loaded?(byoh)).to be true
+    end
+  end
+
   describe "#kubernetes_upgrade_candidate" do
     it "returns upgrade version for upgradeable version" do
       expect(described_class.kubernetes_upgrade_candidate("v1.33")).to eq("v1.34")

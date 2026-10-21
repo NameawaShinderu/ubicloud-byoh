@@ -417,9 +417,10 @@ module Validation
     fail ValidationFailed.new({version: "Kubernetes version \"#{version}\" is not supported. Available versions: #{versions.join(", ")}"}) unless versions.include?(version)
   end
 
-  # With a project, the message lists only the locations it can see.
+  # With a project, the message lists only the locations it can see. A
+  # BYOH location whose rates this process has not loaded is refused.
   def self.validate_kubernetes_location(location_id, project = nil)
-    locations = Option.kubernetes_locations(project:)
+    locations = Option.kubernetes_locations(project:).select { Option.kubernetes_rates_loaded?(it) }
     return if locations.any? { it.id == location_id }
     fail ValidationFailed.new({location: "Kubernetes clusters are not supported in this location. Available locations: #{locations.map(&:display_name).join(", ")}"})
   end

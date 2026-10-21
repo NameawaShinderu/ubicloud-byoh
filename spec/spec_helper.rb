@@ -339,6 +339,16 @@ RSpec.configure do |config|
       allow(ByohK8sPins).to receive(:pinned?) { versions.include?(it) }
     end
 
+    # Loads the Kubernetes rates of the given BYOH locations into this
+    # process, as a restart after bin/byoh-location rates does.
+    def load_k8s_rates(*names)
+      rows = names.product(ByohPreflightWarnings::KUBERNETES_RATES).map do |name, (type, family)|
+        {"id" => SecureRandom.uuid, "resource_type" => type, "resource_family" => family, "location" => name, "unit_price" => 0.0001, "billed_by" => "duration", "active_from" => Time.utc(2020, 1, 1), "byoc" => false}
+      end
+      rates = BillingRate.rates + rows
+      allow(BillingRate).to receive(:rates).and_return(rates)
+    end
+
     # PVM kernel pins (location.byoh_virt["pvm_kernel"]) for a location
     # that offers pvm; nothing downloads them in specs.
     def pvm_test_pins
