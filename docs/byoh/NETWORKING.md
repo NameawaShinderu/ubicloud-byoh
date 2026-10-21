@@ -247,17 +247,17 @@ IPv6 uses the same order with the `*6` sets. The exact hook and priority are UNV
 | A VM at the same site | Works through the host DNAT. |
 | An office or LAN client at the site (not a VM) | Ubicloud cannot fix this. Use split-horizon DNS on the site resolver, or accept it. Turning pfSense reflection on breaks C2 for everyone. **OPEN** |
 
-### 4.7 Load-balancer node NAT [TODAY bug; fix PLANNED P2]
+### 4.7 Load-balancer node NAT [DNS SNAT fixed on `k8s-byoh`; rest PLANNED P2]
 
-`prog/vnet/update_load_balancer_node.rb:95-131` and `:168-185` run `delete table ip nat` / `delete table inet nat` inside the VM netns and rebuild NAT from their own templates.
+`prog/vnet/update_load_balancer_node.rb` (`generate_lb_based_nat_rules` and `generate_nat_rules`, the `update_load_balancer` and `remove_load_balancer` labels) runs `delete table ip nat` / `delete table inet nat` inside the VM netns and rebuilds NAT from its own templates.
 
 | Problem | Effect |
 |---|---|
-| The rebuilt rules omit the DNS port-53 SNAT rules from `vm_setup.rb:406-407` (971a3d608). `origin/main` has the same templates. | After a VM is added to or removed from a load balancer on an IPv6-less BYOH host, the guest's DNS breaks. Inferred from code; UNVERIFIED live. |
+| ~~The rebuilt rules omit the DNS port-53 SNAT rules from `vm_setup.rb` `generate_nat4_rules` (971a3d608, upstream 7191118e6).~~ **Fixed on `k8s-byoh` (BYOH only):** `basic_nat4_rules` adds `ip saddr <vethi> udp\|tcp dport 53 snat to <IPv4>` in both labels when the VM is on a BYOH host and has its own IPv4 without host NAT, exactly like rhizome. Under host NAT (`Vm#byoh_egress_nat4?`) rhizome adds no such lines, because the host masquerades vethi itself, and neither do the templates. Non-BYOH output is byte-identical (U1); `origin/main` still has the bug. | Before the fix: after a VM was added to or removed from a load balancer on an IPv6-less BYOH host, the guest's DNS broke (Kubernetes' apiserver load balancer would hit this before the node install runs `apt-get`). Inferred from code; the fix is spec-tested, UNVERIFIED live. |
 | The LB variant builds `table inet nat`, not `ip nat`. | The planned `ubicloud_peer4` set and egress chain (§4.3) would be wiped, and `nft add element ip nat ubicloud_peer4` would fail. |
 | Both templates hard-code the RFC1918 SNAT exemption. | The §4.3 fix would be silently undone. |
 
-Fix: one shared NAT generator used by `vm_setup.rb` and `update_load_balancer_node.rb`, so both produce the same base rules plus the LB rules. This file is **in** P2's scope.
+Fix for the remaining rows: one shared NAT generator used by `vm_setup.rb` and `update_load_balancer_node.rb`, so both produce the same base rules plus the LB rules. This file is **in** P2's scope.
 
 ---
 
@@ -814,7 +814,7 @@ Every command writes an audit log row.
 | Customer allow-from-CIDR rule never matches | Source not preserved (C2): NAT reflection, port forward, LB | probe peer check; `conntrack -L` in the netns |
 | VM cannot reach VPC/LAN or another VM's public IP | RFC1918 SNAT exemption [TODAY], or egress deny [P2] | `nft list table ip nat` in the netns; profile `vm_egress_allow` |
 | VM cannot reach E of another VM at the same pfSense site | Reflection off, hairpin DNAT not yet installed | §4.6 |
-| Guest DNS fails on an IPv6-less host | VM created before the 971a3d608 backport, **or** the VM was added to/removed from a load balancer (§4.7) | `nft list ruleset` in the netns: look for the `dport 53` SNAT rules; recreate the VM |
+| Guest DNS fails on an IPv6-less host | VM created before the 971a3d608 backport, **or** the VM was added to/removed from a load balancer by a control plane without the `k8s-byoh` fix (§4.7) | `nft list ruleset` in the netns: look for the `dport 53` SNAT rules; recreate the VM |
 | Private subnet ping fails | ULA net6 without the netns route or cross-host routing | `ip -n <vm> -6 route`; `ip xfrm state` |
 | Host unreachable after a guard change | `host_mgmt_allow` is wrong | wait 90 s for the rollback; console/SSM; `nft delete table inet host_guard`; remove `/etc/nftables.d/1-host-guard.conf` |
 | `host_guard` gone after a reboot or `systemctl restart nftables` | Guard installed outside `/etc/nftables.d/` | §6.2 persistence |
@@ -969,7 +969,7 @@ The console is no longer part of the compute phases (COMPUTE.md points here and 
 - A random ULA is shown as IPv6.
 - No host input firewall; the live AWS SG is kept closed to VM ingress until `host_guard` exists.
 - RFC1918 SNAT exemption.
-- Load-balancer membership changes drop the DNS SNAT rules (§4.7).
+- Load-balancer membership changes drop the DNS SNAT rules (§4.7; fixed for BYOH hosts on `k8s-byoh`).
 - Private networking with ULA is likely broken.
 - No browser console, no serial log, no way for customers to reach a VM without a public IP.
 - No SSH host key is pinned anywhere (V6).

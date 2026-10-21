@@ -364,7 +364,7 @@ Each VM's dnsmasq hands out its own address as the resolver and forwards to `8.8
 | Symptom | Cause | Fix | Platform notes |
 |---|---|---|---|
 | Guest DNS fails on a host without IPv6 egress | VM created before the 971a3d608 backport | Recreate the VM; existing VMs converge only on recreate | AWS, homelab, Proxmox |
-| Guest DNS broke after the VM was added to or removed from a load balancer | The load-balancer update rebuilds the netns NAT without the port-53 rules (NETWORKING §4.7, PLANNED fix) | `nft list ruleset` in the netns, look for the `dport 53` SNAT rules; recreate the VM | |
+| Guest DNS broke after the VM was added to or removed from a load balancer | A control plane without the `k8s-byoh` fix rebuilt the netns NAT without the port-53 rules (NETWORKING §4.7). Since the fix, a BYOH VM with its own IPv4 keeps them; a VM under host NAT needs none | `nft list ruleset` in the netns, look for the `dport 53` SNAT rules; upgrade the control plane, then recreate the VM or change its load-balancer membership once | |
 | VMs resolve no names on an office network | The firewall blocks UDP/TCP 53 except to its own resolver | Allow DNS from the host and the pool to the resolvers above. The location's `dns_servers` is stored but not applied | [own-hardware.md](platforms/own-hardware.md) O1/O2 |
 | A guest set by hand to the platform resolver (Azure 168.63.129.16, a metadata resolver) gets no answers | Platform services are dropped for VMs (§4) | Keep the DHCP-provided resolver | Azure |
 | `getent hosts` works but `apt-get update` fails | Egress, not DNS | §4 | |

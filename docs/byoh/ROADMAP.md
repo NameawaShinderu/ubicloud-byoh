@@ -63,7 +63,7 @@ Readers: operators who run the platform and developers who build it.
 | Register a host | `bin/register-byoh-host` → `accepting` in about 4 min (CLAUDE.md §10a) | No preflight; `--location` is a label only; manual boot-image flag |
 | VM lifecycle | Create, start, stop, restart, destroy; host reboot recovery | Fixed catalog sizes only (`lib/option.rb:92-110`) |
 | Networking | EIP ingress, egress, DNS, apt for VMs with a pool IPv4 | UI/API show 10.98.1.x, not the EIP (`serializers/vm.rb:15`, `views/vm/overview.erb:17-21`) |
-| Firewall, LB, private subnets | Code exists (upstream) | LB membership change drops DNS SNAT (`prog/vnet/update_load_balancer_node.rb:95-131,168-185`); private networking on ULA hosts likely broken (UNVERIFIED live) |
+| Firewall, LB, private subnets | Code exists (upstream) | LB membership change dropped DNS SNAT (`prog/vnet/update_load_balancer_node.rb`; fixed on `k8s-byoh` for BYOH hosts); private networking on ULA hosts likely broken (UNVERIFIED live) |
 | Capacity | 2-3 standard-2 VMs per m8i | Accounting causes in [COMPUTE.md §1](COMPUTE.md) |
 | Console | `serial.log` written on the host only (`rhizome/host/lib/vm_setup.rb:788`) | No UI, API or CLI |
 
@@ -253,7 +253,7 @@ Not done in M0:
 
 | Item | Detail |
 |---|---|
-| Scope | `host_guard` (90 s rollback, fresh-SSH confirm, `/etc/nftables.d/1-host-guard.conf`); NH-6 (`flush ruleset` wiping Docker/Tailscale rules) assigned here; `check-pool-not-local`; netns egress chain in the critic's order (`ct state new` deny); **shared NAT generator** used by `vm_setup.rb` and `update_load_balancer_node.rb` (fixes the LB DNS bug); `@ubicloud_peer4` SNAT exemption (VM → LAN/VPC/hairpin); APIPA exclusion; overlay range validation for new and existing subnets; IMDS deny. Fold M2's interim egress file into `host_guard`. NET-P3: extended `CheckIpReachability`, `vm_host.network_check`, `byoh-pool verify`, `VERIFY.md`. E2's `pool verify` becomes a hard check. |
+| Scope | `host_guard` (90 s rollback, fresh-SSH confirm, `/etc/nftables.d/1-host-guard.conf`); NH-6 (`flush ruleset` wiping Docker/Tailscale rules) assigned here; `check-pool-not-local`; netns egress chain in the critic's order (`ct state new` deny); **shared NAT generator** used by `vm_setup.rb` and `update_load_balancer_node.rb` (the LB DNS bug itself is fixed on `k8s-byoh`: `basic_nat4_rules` keeps the port-53 SNAT for BYOH VMs; the generator still keeps the peer set and egress chain intact); `@ubicloud_peer4` SNAT exemption (VM → LAN/VPC/hairpin); APIPA exclusion; overlay range validation for new and existing subnets; IMDS deny. Fold M2's interim egress file into `host_guard`. NET-P3: extended `CheckIpReachability`, `vm_host.network_check`, `byoh-pool verify`, `VERIFY.md`. E2's `pool verify` becomes a hard check. |
 | Docs | [NETWORKING.md §4.3, §4.6, §4.7, §6, §8, §14.3, §14.4](NETWORKING.md) |
 | Key files | `rhizome/host/bin/setup-host-guard` (new), `prog/setup_host_guard.rb` (new), `rhizome/host/bin/setup-nftables.rb:42-50`, `rhizome/host/lib/vm_setup.rb`, `prog/vnet/update_load_balancer_node.rb`, `prog/vnet/rekey_nic_tunnel.rb:91-95`, `model/vm_host.rb`, `model/private_subnet.rb`, `prog/check_ip_reachability.rb` |
 | Gates | Mandatory two-host live test (peer-set updates vs xfrm). Host-guard rollback test. LB add/remove keeps guest DNS. |
@@ -535,7 +535,7 @@ How to read it: **Rec** = ALREADY (ship as is), PLANNED (a design covers it), BU
 | Floating IPs | `enable_ip4` at create; IP fixed to the host pool; UI shows 10.98.x not the EIP (`serializers/vm.rb:15`) | NET-P1 `public_ip4`/`external_ip`/exposure; IPs cannot move between hosts by design | PLANNED | "Public IP" toggle; no floating-IP object | **1** | M2 |
 | Security groups | [TODAY] `firewall` + rules, ingress only (`update_firewall_rules.rb:102`) | NET-P2 `host_guard`, operator egress deny (`ct state new` only). Customer egress rules not planned | ALREADY (+P2) | "Firewall" | 1 | M7 |
 | Ports | Internal `nic`, one per VM | — | SKIP | — | – | — |
-| LBaaS | [TODAY] round-robin/hash, TCP/HTTP/HTTPS checks, DNS-01 TLS. **Bug**: LB node rebuild drops DNS SNAT (`update_load_balancer_node.rb:95-131,168-185`) | NET-P2 shared NAT generator; LB DNS uses `public_ip4`; certs for internal LBs are a product choice; LB hostnames need `dns_zone` on BYOH (UNVERIFIED) | ALREADY + fix | "Load balancer" | 2 | M2, M7 |
+| LBaaS | [TODAY] round-robin/hash, TCP/HTTP/HTTPS checks, DNS-01 TLS. **Bug**: LB node rebuild dropped DNS SNAT (`update_load_balancer_node.rb`; fixed on `k8s-byoh` for BYOH hosts, upstream still affected) | NET-P2 shared NAT generator; LB DNS uses `public_ip4`; certs for internal LBs are a product choice; LB hostnames need `dns_zone` on BYOH (UNVERIFIED) | ALREADY + fix | "Load balancer" | 2 | M2, M7 |
 | VPN site-to-site | None for customers | Operator-only WireGuard recipe | SKIP (doc: run WireGuard in a VM) | — | – | — |
 | DNS | Internal `dns_zone`; guest resolvers hard-coded to `8.8.8.8` and public IPv6 resolvers (`vm_setup.rb:509-523`) | `dns_servers` in the location profile | SKIP DNSaaS; BUILD the field | — | 3 | M7/M12 |
 | VM access without public IP | T0 only | T1 access tunnel (§4.8), egress NAT, host-netns readiness probe, "Internal IPv4" exposure | PLANNED, pulled forward | "No public IP (access via tunnel)" + copyable command | **1** | M2, M6 |

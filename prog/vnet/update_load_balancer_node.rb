@@ -183,14 +183,26 @@ TEMPLATE
 
   # The DNAT and SNAT lines for the VM's own IPv4. Under host NAT,
   # internet-bound traffic leaves from vethi, and a VM without an IPv4 has
-  # nothing to DNAT or hairpin. Like the rest of these templates, neither
-  # variant SNATs dnsmasq's port-53 traffic.
+  # nothing to DNAT or hairpin.
   def basic_nat4_rules(public_ipv4, private_ipv4, host_nat_ipv4)
     own_ipv4 = public_ipv4 || !host_nat_ipv4
     dnat = own_ipv4 ? ["ip daddr #{public_ipv4} dnat to #{private_ipv4}"] : []
     snat = ["ip saddr #{private_ipv4} ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } snat to #{host_nat_ipv4 || public_ipv4}"]
     snat << "ip saddr #{private_ipv4} ip daddr #{private_ipv4} snat to #{public_ipv4}" if own_ipv4
+    snat.concat(byoh_dns_snat4(public_ipv4)) unless host_nat_ipv4
     [dnat, snat].map { |lines| lines.map { "    #{it}" }.join("\n") }
+  end
+
+  # dnsmasq's upstream IPv4 DNS queries leave from the vethi link address,
+  # which is not routable beyond the host. Rhizome's VmSetup NATs them to
+  # the VM's IPv4, and these templates replace its table, so a BYOH VM
+  # keeps the same two lines here. Under host NAT the host masquerades
+  # vethi itself and rhizome adds none, so neither do these templates.
+  def byoh_dns_snat4(public_ipv4)
+    return [] unless public_ipv4 && vm.byoh_host?
+
+    vethi_ipv4 = vm.local_vetho_ip.next_sib.network.to_s
+    %w[udp tcp].map { "ip saddr #{vethi_ipv4} #{it} dport 53 snat to #{public_ipv4}" }
   end
 
   def generate_nat_rules(current_public_ipv4, current_private_ipv4)

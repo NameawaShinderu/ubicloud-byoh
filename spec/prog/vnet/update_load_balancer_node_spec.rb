@@ -542,11 +542,90 @@ LOAD_BALANCER
       LoadBalancerVmPort.where(id: lb.vm_ports_dataset.map(&:id)).update(state: "up")
     end
 
+    def give_vm_public_ip4
+      address = Address.create(cidr: "100.100.100.100/32", routed_to_host_id: vmh.id, exposure: "public")
+      vm.assigned_vm_address.update(address_id: address.id)
+      vm.reload
+    end
+
     def give_vm_internal_ip4
       vm.assigned_vm_address.destroy
       address = Address.create(cidr: "10.98.5.0/30", routed_to_host_id: vmh.id, exposure: "internal")
       AssignedVmAddress.create(dst_vm_id: vm.id, ip: "10.98.5.1/32", address_id: address.id)
       vm.reload
+    end
+
+    it "keeps dnsmasq's DNS SNAT when balancing a VM with its own IPv4" do
+      give_vm_public_ip4
+      expect(sshable).to receive(:_cmd).with("sudo ip netns exec #{vm.inhost_name} nft --file -", stdin: <<LOAD_BALANCER)
+table ip nat;
+delete table ip nat;
+table inet nat;
+delete table inet nat;
+table inet nat {
+  set neighbor_ips_v4 {
+    type ipv4_addr;
+
+  }
+
+  set neighbor_ips_v6 {
+    type ipv6_addr;
+
+  }
+
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+ip daddr 100.100.100.100 tcp dport 80 meta mark set 0x00B1C100D
+ip daddr 100.100.100.100 tcp dport 80 ct state established,related,new counter dnat to numgen inc mod 1 map { 0 : 192.168.1.0 . 8080 }
+ip daddr 192.168.1.0 tcp dport 80 ct state established,related,new counter dnat to 192.168.1.0:8080
+
+ip6 daddr 2a02:a464:deb2:a000::2 tcp dport 80 meta mark set 0x00B1C100D
+ip6 daddr 2a02:a464:deb2:a000::2 tcp dport 80 ct state established,related,new counter dnat to numgen inc mod 1 map { 0 : 2a02:a464:deb2:a000::2 . 8080 }
+ip6 daddr fd10:9b0b:6b4b:8fbb::2 tcp dport 80 ct state established,related,new counter dnat to [2a02:a464:deb2:a000::2]:8080
+
+
+    # Basic NAT for public IPv4 to private IPv4
+    ip daddr 100.100.100.100 dnat to 192.168.1.0
+  }
+
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+ip daddr @neighbor_ips_v4 tcp dport 80 ct state established,related,new counter snat to 192.168.1.0
+ip6 daddr @neighbor_ips_v6 tcp dport 80 ct state established,related,new counter snat to fd10:9b0b:6b4b:8fbb::2
+
+    # Basic NAT for private IPv4 to public IPv4
+    ip saddr 192.168.1.0 ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } snat to 100.100.100.100
+    ip saddr 192.168.1.0 ip daddr 192.168.1.0 snat to 100.100.100.100
+    ip saddr 169.254.0.11 udp dport 53 snat to 100.100.100.100
+    ip saddr 169.254.0.11 tcp dport 53 snat to 100.100.100.100
+  }
+}
+LOAD_BALANCER
+      expect { nx.update_load_balancer }.to exit({"msg" => "load balancer is updated"})
+    end
+
+    it "keeps dnsmasq's DNS SNAT when removing the balancer from a VM with its own IPv4" do
+      give_vm_public_ip4
+      expect(sshable).to receive(:_cmd).with("sudo ip netns exec #{vm.inhost_name} nft --file -", stdin: <<REMOVE_LOAD_BALANCER)
+table ip nat;
+delete table ip nat;
+table inet nat;
+delete table inet nat;
+table ip nat {
+  chain prerouting {
+    type nat hook prerouting priority dstnat; policy accept;
+    ip daddr 100.100.100.100 dnat to 192.168.1.0
+  }
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr 192.168.1.0 ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } snat to 100.100.100.100
+    ip saddr 192.168.1.0 ip daddr 192.168.1.0 snat to 100.100.100.100
+    ip saddr 169.254.0.11 udp dport 53 snat to 100.100.100.100
+    ip saddr 169.254.0.11 tcp dport 53 snat to 100.100.100.100
+  }
+}
+REMOVE_LOAD_BALANCER
+      expect { nx.remove_load_balancer }.to exit({"msg" => "load balancer is removed"})
     end
 
     it "balances a VM without IPv4 on its private address and SNATs its egress to vethi" do
