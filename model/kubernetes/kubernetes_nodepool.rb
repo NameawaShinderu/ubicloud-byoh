@@ -42,7 +42,17 @@ class KubernetesNodepool < Sequel::Model
   end
 
   def available_upgrade_version
-    cluster.version if Option.kubernetes_minor_version(version) < Option.kubernetes_minor_version(cluster.version)
+    cluster.version if behind_cluster? && !cluster.byoh_unpinned?(cluster.version)
+  end
+
+  # The cluster's version, when this nodepool is behind it but its BYOH
+  # location has no pin for it (ByohK8sPins).
+  def unpinned_upgrade_version
+    cluster.version if behind_cluster? && cluster.byoh_unpinned?(cluster.version)
+  end
+
+  def behind_cluster?
+    Option.kubernetes_minor_version(version) < Option.kubernetes_minor_version(cluster.version)
   end
 
   def ready_for_upgrade?

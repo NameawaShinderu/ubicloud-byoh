@@ -412,13 +412,16 @@ module Validation
     fail ValidationFailed.new({worker_node_count: "Kubernetes worker node count must be greater than 0."}) if count <= 0
   end
 
-  def self.validate_kubernetes_version(version)
-    fail ValidationFailed.new({version: "Kubernetes version \"#{version}\" is not supported. Available versions: #{Option.selectable_kubernetes_versions.join(", ")}"}) unless Option.selectable_kubernetes_versions.include?(version)
+  def self.validate_kubernetes_version(version, location = nil)
+    versions = Option.selectable_kubernetes_versions_for(location)
+    fail ValidationFailed.new({version: "Kubernetes version \"#{version}\" is not supported. Available versions: #{versions.join(", ")}"}) unless versions.include?(version)
   end
 
-  def self.validate_kubernetes_location(location_id)
-    return if Option.kubernetes_locations.any? { it.id == location_id }
-    fail ValidationFailed.new({location: "Kubernetes clusters are not supported in this location. Available locations: #{Option.kubernetes_locations.map(&:display_name).join(", ")}"})
+  # With a project, the message lists only the locations it can see.
+  def self.validate_kubernetes_location(location_id, project = nil)
+    locations = Option.kubernetes_locations(project:)
+    return if locations.any? { it.id == location_id }
+    fail ValidationFailed.new({location: "Kubernetes clusters are not supported in this location. Available locations: #{locations.map(&:display_name).join(", ")}"})
   end
 
   def self.validate_victoria_metrics_username(username)

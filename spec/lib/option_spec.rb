@@ -226,6 +226,49 @@ RSpec.describe Option do
     end
   end
 
+  describe ".kubernetes_locations" do
+    let(:project) { Project.create(name: "p") }
+
+    def byoh_location(name, kubernetes: nil, visible: false)
+      Location.create(name:, display_name: name, ui_name: name, visible:, provider: HostProvider::GENERIC_PROVIDER_NAME, byoh_network: {},
+        byoh_kubernetes: kubernetes && Sequel.pg_jsonb(kubernetes))
+    end
+
+    it "is upstream's two locations without BYOH locations that offer Kubernetes" do
+      byoh_location("byoh-off", kubernetes: {"enabled" => false})
+      byoh_location("byoh-never")
+      expect(described_class.kubernetes_locations.map(&:name)).to contain_exactly("hetzner-fsn1", "leaseweb-wdc02")
+      expect(described_class.kubernetes_locations(project:).map(&:name)).to contain_exactly("hetzner-fsn1", "leaseweb-wdc02")
+    end
+
+    it "adds the BYOH locations that offer Kubernetes, with a project only those it can see" do
+      byoh_location("byoh-hidden", kubernetes: {"enabled" => true})
+      byoh_location("byoh-visible", kubernetes: {"enabled" => true}, visible: true)
+      expect(described_class.kubernetes_locations.map(&:name)).to contain_exactly("hetzner-fsn1", "leaseweb-wdc02", "byoh-hidden", "byoh-visible")
+      expect(described_class.kubernetes_locations(project:).map(&:name)).to contain_exactly("hetzner-fsn1", "leaseweb-wdc02", "byoh-visible")
+      project.set_ff_visible_locations(["byoh-hidden"])
+      expect(described_class.kubernetes_locations(project: project.reload).map(&:name)).to contain_exactly("hetzner-fsn1", "leaseweb-wdc02", "byoh-hidden", "byoh-visible")
+    end
+
+    it "offers only BYOH locations with KUBERNETES_BYOH_ONLY" do
+      allow(Config).to receive(:kubernetes_byoh_only).and_return(true)
+      expect(described_class.kubernetes_locations).to eq []
+      byoh_location("byoh-1", kubernetes: {"enabled" => true}, visible: true)
+      expect(described_class.kubernetes_locations(project:).map(&:name)).to eq ["byoh-1"]
+    end
+  end
+
+  describe ".selectable_kubernetes_versions_for" do
+    it "is every selectable version upstream and the pinned ones on a BYOH location" do
+      byoh = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: false, provider: HostProvider::GENERIC_PROVIDER_NAME, byoh_network: {})
+      expect(described_class.selectable_kubernetes_versions_for(nil)).to eq described_class.selectable_kubernetes_versions
+      expect(described_class.selectable_kubernetes_versions_for(Location[Location::HETZNER_FSN1_ID])).to eq described_class.selectable_kubernetes_versions
+      expect(described_class.selectable_kubernetes_versions_for(byoh)).to eq []
+      allow(ByohK8sPins).to receive(:pinned_versions).and_return(["v1.36", "v1.20"])
+      expect(described_class.selectable_kubernetes_versions_for(byoh)).to eq described_class.selectable_kubernetes_versions & ["v1.36"]
+    end
+  end
+
   describe "#kubernetes_upgrade_candidate" do
     it "returns upgrade version for upgradeable version" do
       expect(described_class.kubernetes_upgrade_candidate("v1.33")).to eq("v1.34")

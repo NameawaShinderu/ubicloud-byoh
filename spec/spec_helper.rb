@@ -333,6 +333,12 @@ RSpec.configure do |config|
       allow(ByohVirtTiers).to receive(:shipped?) { |tier| tier == ByohVirtTiers::KVM || tiers.include?(tier) }
     end
 
+    # Pins the node packages of the given Kubernetes minors for BYOH
+    # locations, as the WP that fetches them will (ByohK8sPins::PINS).
+    def pin_k8s_versions(*versions)
+      allow(ByohK8sPins).to receive(:pinned?) { versions.include?(it) }
+    end
+
     # PVM kernel pins (location.byoh_virt["pvm_kernel"]) for a location
     # that offers pvm; nothing downloads them in specs.
     def pvm_test_pins

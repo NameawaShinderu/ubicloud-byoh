@@ -79,6 +79,17 @@ class Location < Sequel::Model
     ByohNetworkProfile.new(byoh_network) if byoh?
   end
 
+  # The Kubernetes settings of a BYOH location (location.byoh_kubernetes,
+  # docs/byoh/KUBERNETES.md), or nil when it never had any.
+  def byoh_kubernetes_profile
+    ByohKubernetesProfile.new(byoh_kubernetes) if byoh_kubernetes
+  end
+
+  # A BYOH location whose operator turned managed Kubernetes on.
+  def byoh_kubernetes?
+    !!byoh_kubernetes_profile&.enabled?
+  end
+
   # The IPv4 exposures a VM can ask for in each of the given BYOH
   # locations: those its hosts have unreserved pool addresses for, or
   # internet when they have none. Keyed by location id.
@@ -100,6 +111,7 @@ class Location < Sequel::Model
 
     errors.add(:byoh_network, "is only allowed on metal locations") unless metal?
     ByohNetworkProfile.new(byoh_network).errors.each { errors.add(:byoh_network, it) }
+    byoh_kubernetes_profile&.errors&.each { errors.add(:byoh_kubernetes, it) }
   end
 
   def provider_dispatcher_group_name
@@ -120,23 +132,25 @@ end
 
 # Table: location
 # Columns:
-#  id           | uuid    | PRIMARY KEY
-#  display_name | text    | NOT NULL
-#  name         | text    | NOT NULL
-#  ui_name      | text    | NOT NULL
-#  visible      | boolean | NOT NULL
-#  provider     | text    | NOT NULL
-#  project_id   | uuid    |
-#  dns_suffix   | text    |
-#  byoc         | boolean | NOT NULL DEFAULT false
-#  byoh_network | jsonb   |
-#  byoh_virt    | jsonb   |
+#  id              | uuid    | PRIMARY KEY
+#  display_name    | text    | NOT NULL
+#  name            | text    | NOT NULL
+#  ui_name         | text    | NOT NULL
+#  visible         | boolean | NOT NULL
+#  provider        | text    | NOT NULL
+#  project_id      | uuid    |
+#  dns_suffix      | text    |
+#  byoc            | boolean | NOT NULL DEFAULT false
+#  byoh_network    | jsonb   |
+#  byoh_virt       | jsonb   |
+#  byoh_kubernetes | jsonb   |
 # Indexes:
 #  location_pkey                         | PRIMARY KEY btree (id)
 #  location_project_id_display_name_uidx | UNIQUE btree (project_id, display_name)
 #  location_project_id_ui_name_uidx      | UNIQUE btree (project_id, ui_name)
 # Check constraints:
-#  location_byoh_virt_check | (byoh_virt IS NULL OR COALESCE(jsonb_typeof(byoh_virt -> 'tiers'::text) = 'array'::text, false) AND (byoh_virt -> 'tiers'::text) <@ '["kvm", "container", "pvm", "emulated"]'::jsonb AND COALESCE(jsonb_typeof(byoh_virt -> 'acks'::text) = 'object'::text, false) AND (NOT (byoh_virt -> 'tiers'::text) ? 'container'::text OR (byoh_virt -> 'acks'::text) ? 'container'::text) AND (NOT (byoh_virt -> 'tiers'::text) ? 'pvm'::text OR (byoh_virt -> 'acks'::text) ? 'pvm'::text) AND (NOT (byoh_virt -> 'tiers'::text) ? 'emulated'::text OR (byoh_virt -> 'acks'::text) ? 'emulated'::text) AND (NOT (byoh_virt -> 'tiers'::text) ? 'pvm'::text OR byoh_virt ? 'pvm_kernel'::text) AND (NOT byoh_virt ? 'pvm_kernel'::text OR COALESCE((byoh_virt #>> '{pvm_kernel,host_deb,url}'::text[]) ~~ 'https://_%'::text, false) AND COALESCE((byoh_virt #>> '{pvm_kernel,host_deb,sha256}'::text[]) ~ '^[0-9a-f]{64}$'::text, false) AND COALESCE((byoh_virt #>> '{pvm_kernel,guest_kernel,url}'::text[]) ~~ 'https://_%'::text, false) AND COALESCE((byoh_virt #>> '{pvm_kernel,guest_kernel,sha256}'::text[]) ~ '^[0-9a-f]{64}$'::text, false) AND
+#  location_byoh_kubernetes_check | (byoh_kubernetes IS NULL OR byoh_network IS NOT NULL AND jsonb_typeof(byoh_kubernetes) = 'object'::text AND COALESCE(jsonb_typeof(byoh_kubernetes -> 'enabled'::text) = 'boolean'::text, false) AND (COALESCE(byoh_kubernetes ->> 'endpoint'::text, 'public'::text) = ANY (ARRAY['public'::text, 'pool'::text])))
+#  location_byoh_virt_check       | (byoh_virt IS NULL OR COALESCE(jsonb_typeof(byoh_virt -> 'tiers'::text) = 'array'::text, false) AND (byoh_virt -> 'tiers'::text) <@ '["kvm", "container", "pvm", "emulated"]'::jsonb AND COALESCE(jsonb_typeof(byoh_virt -> 'acks'::text) = 'object'::text, false) AND (NOT (byoh_virt -> 'tiers'::text) ? 'container'::text OR (byoh_virt -> 'acks'::text) ? 'container'::text) AND (NOT (byoh_virt -> 'tiers'::text) ? 'pvm'::text OR (byoh_virt -> 'acks'::text) ? 'pvm'::text) AND (NOT (byoh_virt -> 'tiers'::text) ? 'emulated'::text OR (byoh_virt -> 'acks'::text) ? 'emulated'::text) AND (NOT (byoh_virt -> 'tiers'::text) ? 'pvm'::text OR byoh_virt ? 'pvm_kernel'::text) AND (NOT byoh_virt ? 'pvm_kernel'::text OR COALESCE((byoh_virt #>> '{pvm_kernel,host_deb,url}'::text[]) ~~ 'https://_%'::text, false) AND COALESCE((byoh_virt #>> '{pvm_kernel,host_deb,sha256}'::text[]) ~ '^[0-9a-f]{64}$'::text, false) AND COALESCE((byoh_virt #>> '{pvm_kernel,guest_kernel,url}'::text[]) ~~ 'https://_%'::text, false) AND COALESCE((byoh_virt #>> '{pvm_kernel,guest_kernel,sha256}'::text[]) ~ '^[0-9a-f]{64}$'::text, false) AND
 #    CASE
 #        WHEN (byoh_virt -> 'pvm_kernel'::text) ? 'guest_config'::text THEN COALESCE((byoh_virt #>> '{pvm_kernel,guest_config,url}'::text[]) ~~ 'https://_%'::text, false) AND COALESCE((byoh_virt #>> '{pvm_kernel,guest_config,sha256}'::text[]) ~ '^[0-9a-f]{64}$'::text, false)
 #        ELSE COALESCE(jsonb_typeof(byoh_virt #> '{pvm_kernel,guest_unchecked}'::text[]) = 'boolean'::text, false)

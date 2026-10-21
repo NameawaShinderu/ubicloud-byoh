@@ -10,8 +10,17 @@ module Option
     Location.where(project_id: nil).order(:display_name).all.select { |pl| !only_visible || (pl.visible || feature_flags["visible_locations"]&.include?(pl.name)) }
   end
 
-  def self.kubernetes_locations
-    Location.where(name: ["hetzner-fsn1", "leaseweb-wdc02"]).all
+  # Upstream's two Kubernetes locations, plus the BYOH locations whose
+  # operator turned Kubernetes on (bin/byoh-location set --kubernetes).
+  # With KUBERNETES_BYOH_ONLY, only those BYOH locations. With a project,
+  # only the BYOH locations that project can see (visible or granted).
+  def self.kubernetes_locations(project: nil)
+    byoh = {Sequel.pg_jsonb_op(:byoh_kubernetes).get_text("enabled") => "true"}
+    locations = Location.where(Config.kubernetes_byoh_only ? byoh : Sequel.|({name: ["hetzner-fsn1", "leaseweb-wdc02"]}, byoh)).all
+    return locations unless project
+
+    visible = project.get_ff_visible_locations
+    locations.select { !it.byoh? || it.visible_or_for_project?(project.id, visible) }
   end
 
   def self.kubernetes_versions
@@ -20,6 +29,13 @@ module Option
 
   def self.selectable_kubernetes_versions
     kubernetes_versions.first(2)
+  end
+
+  # The versions a cluster in location can be created with: on a BYOH
+  # location only those whose node packages are pinned (ByohK8sPins).
+  def self.selectable_kubernetes_versions_for(location)
+    versions = selectable_kubernetes_versions
+    location&.byoh? ? versions & ByohK8sPins.pinned_versions : versions
   end
 
   MACHINE_IMAGE_SEARCH_LOCATIONS = {

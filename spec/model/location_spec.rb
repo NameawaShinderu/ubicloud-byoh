@@ -69,6 +69,22 @@ RSpec.describe Location do
       expect(loc.valid?).to be false
       expect(loc.errors[:byoh_network]).to eq ["is only allowed on metal locations"]
     end
+
+    it "reads the Kubernetes settings and reports their errors" do
+      loc = byoh_location(byoh_network: {})
+      expect(loc.byoh_kubernetes_profile).to be_nil
+      expect(loc.byoh_kubernetes?).to be false
+      loc.byoh_kubernetes = {"enabled" => false}
+      expect(loc.byoh_kubernetes?).to be false
+      loc.byoh_kubernetes = {"enabled" => true, "endpoint" => "pool"}
+      expect(loc.byoh_kubernetes?).to be true
+      expect(loc.byoh_kubernetes_profile.endpoint).to eq "pool"
+      expect(loc.valid?).to be true
+      loc.byoh_kubernetes = {"enabled" => true, "endpoint" => "vip"}
+      expect(loc.valid?).to be false
+      expect(loc.errors[:byoh_kubernetes]).to eq ["endpoint must be one of public, pool"]
+      expect(described_class[Location::HETZNER_FSN1_ID].byoh_kubernetes?).to be false
+    end
   end
 
   it "#provider_dispatcher_group_name returns the provider dispatch name" do

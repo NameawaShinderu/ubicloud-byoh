@@ -31,6 +31,8 @@ class ByohLocationCli
                [--pvm-host-deb URL --pvm-host-deb-sha256 HEX] [--pvm-guest-kernel URL --pvm-guest-kernel-sha256 HEX]
                [--pvm-guest-config URL --pvm-guest-config-sha256 HEX | --pvm-guest-unchecked] [--no-verify-download]
                [--pvm-unchecked-drivers LIST]
+               [--[no-]kubernetes] [--k8s-endpoint public|pool] [--k8s-hostname-suffix NAME]
+               [--k8s-service-cidr CIDR] [--strict]
       rates    --location NAME --rates-from LOCATION [--multiplier X]
       rates    --location NAME --family FAMILY --from FAMILY --multiplier X
       grant    --location NAME --project UBID
@@ -69,7 +71,7 @@ class ByohLocationCli
   # The fields that, with the location, identify a billing rate.
   RATE_KEY = %w[resource_type resource_family byoc].freeze
 
-  LIST_ROW = "%-24s %-24s %-8s %-6s %-7s %s"
+  LIST_ROW = "%-24s %-24s %-8s %-6s %-7s %-9s %s"
 
   RESTART_NOTE = "Restart web, respirate and monitor with BILLING_RATES_EXTRA_DIR set, so that they load the new rates."
 
@@ -202,11 +204,12 @@ class ByohLocationCli
     end
 
     rates = BillingRate.load_rates(BillingRate.rate_globs)
-    @out.puts format(LIST_ROW, "NAME", "DISPLAY NAME", "VISIBLE", "HOSTS", "GRANTS", "RATES")
+    @out.puts format(LIST_ROW, "NAME", "DISPLAY NAME", "VISIBLE", "HOSTS", "GRANTS", "RATES", "K8S")
     locations.each do |location|
       @out.puts format(LIST_ROW,
         location.name, location.display_name, location.visible, VmHost.where(location_id: location.id).count,
-        granted_projects(location).count, ByohPreflightWarnings.missing_rates(location.name, rates).empty? ? "complete" : "missing")
+        granted_projects(location).count, ByohPreflightWarnings.missing_rates(location.name, rates).empty? ? "complete" : "missing",
+        location.byoh_kubernetes? ? "on" : "off")
     end
   end
 
@@ -224,6 +227,7 @@ class ByohLocationCli
     @out.puts "Granted to    #{granted_projects(location).map(&:ubid).join(", ")}"
     @out.puts "Rate file     #{rate_file(location) || "(BILLING_RATES_EXTRA_DIR is unset)"}"
     @out.puts "Rates         #{missing.empty? ? "complete" : "missing #{missing.map { it.join("/") }.join(", ")}"}"
+    @out.puts "Kubernetes    #{location.byoh_kubernetes_profile&.summary || "off"}"
     @out.puts "Virt tiers    #{virt_summary(location)}"
     if (pins = ByohPvmPolicy.pins(ByohVirtTiers.policy(location)))
       @out.puts "PVM pins"
@@ -243,6 +247,7 @@ class ByohLocationCli
       o.on("--[no-]visible", "Show the location to every project (needs complete billing rates)") { opts[:visible] = it }
       o.on("--unset KEY", "Remove a profile key, restoring its default (repeatable)") { opts[:unset] << it }
       virt_options(o, opts)
+      kubernetes_options(o, opts)
       profile_options(o, profile)
     end
     location = find_location(opts)
@@ -264,6 +269,8 @@ class ByohLocationCli
     check_profile!(new_profile, location)
     require_rates!(location.name, "stays hidden") if opts[:visible]
     check_tenancy!(location, new_virt || ByohVirtTiers.policy(location), visible: opts[:visible].nil? ? location.visible : opts[:visible])
+    new_k8s = kubernetes_settings(location, opts)
+    check_kubernetes!(location, opts, new_k8s, new_profile, new_virt)
     # Last, so that nothing is downloaded for a change refused anyway, and
     # before anything is stored.
     new_pins = new_virt ? ByohPvmPolicy.pins(new_virt) : old_pins
@@ -274,6 +281,7 @@ class ByohLocationCli
     changes[:ui_name] = opts[:ui_name] if opts[:ui_name]
     changes[:byoh_network] = Sequel.pg_jsonb(new_profile) if new_profile != old_profile
     changes[:byoh_virt] = Sequel.pg_jsonb(new_virt) if new_virt
+    changes[:byoh_kubernetes] = Sequel.pg_jsonb(new_k8s) if new_k8s
     # The egress table holds the location's deny lists, so a change must
     # reach every host now: VM setup keeps a table that is already loaded.
     # A host before prep gets the new settings from prep.
@@ -281,10 +289,11 @@ class ByohLocationCli
     pvm_args = {verify_download: opts[:verify_download] != false, ack: ByohPvmPolicy::ACK} if pins_changed
     strands, downloads = DB.transaction do
       location.update(changes) unless changes.empty?
-      audit("set", location, {ui_name: opts[:ui_name], byoh_network: new_profile, byoh_virt: new_virt, pvm_pins: pvm_args}.compact)
+      audit("set", location, {ui_name: opts[:ui_name], byoh_network: new_profile, byoh_virt: new_virt, pvm_pins: pvm_args, byoh_kubernetes: new_k8s}.compact)
       [egress_changed ? start_on_hosts(location, "SetupByohEgressNat") : [], pvm_downloads(location, old_pins, pins_changed && new_virt["pvm_kernel"])]
     end
     @out.puts "Updated location #{location.name}."
+    print_kubernetes_change(location, opts, new_k8s) if new_k8s
     strands.each { |host, strand| @out.puts "Started #{strand.ubid} to install the new egress NAT settings on host #{host.ubid}." }
     downloads.each { |host, strand| @out.puts "Started #{strand.ubid} to download the new PVM guest kernel on host #{host.ubid}; its VMs boot it from their next stop and start." }
     @out.puts ByohPvmPolicy::ACK if pins_changed
@@ -381,6 +390,96 @@ class ByohLocationCli
     @out.puts "Location #{location.name} will be deleted by its strand."
     path = rate_file(location)
     @out.puts "The rate file #{path} is kept: old invoices may refer to its rates." if path && File.exist?(path)
+  end
+
+  def kubernetes_options(o, opts)
+    o.separator ""
+    o.separator "Managed Kubernetes (location.byoh_kubernetes; docs/byoh/KUBERNETES.md):"
+    o.on("--[no-]kubernetes", "Offer managed Kubernetes clusters in the location") { opts[:kubernetes] = it }
+    o.on("--k8s-endpoint MODE", "Address of a node in kubeconfigs and Service ingress: #{ByohKubernetesProfile::ENDPOINTS.join(" or ")} (default public)") { (opts[:k8s] ||= {})["endpoint"] = it }
+    o.on("--k8s-hostname-suffix NAME", "DNS suffix you serve cluster names under (\"\" clears: IP endpoints)") { (opts[:k8s] ||= {})["hostname_suffix"] = it }
+    o.on("--k8s-service-cidr CIDR", "Service network of new clusters (default #{ByohKubernetesProfile::DEFAULT_SERVICE_CIDR4}; \"\" restores it)") { (opts[:k8s] ||= {})["service_cidr4"] = it }
+    o.on("--strict", "Refuse, rather than warn, when turning Kubernetes on would open node SSH to the world") { opts[:strict] = true }
+  end
+
+  # The location's new byoh_kubernetes, or nil when the options do not
+  # change it. An empty value removes its key.
+  def kubernetes_settings(location, opts)
+    return if opts[:kubernetes].nil? && opts[:k8s].nil?
+
+    old = location.byoh_kubernetes&.to_h || {"enabled" => false}
+    new = old.merge(opts[:k8s] || {})
+    new["enabled"] = opts[:kubernetes] unless opts[:kubernetes].nil?
+    new = new.reject { |_, value| value == "" }
+    raise Error, "invalid Kubernetes settings: #{ByohKubernetesProfile.new(new).errors.join("; ")}" unless ByohKubernetesProfile.new(new).errors.empty?
+    new unless new == old
+  end
+
+  # Refuses a change that would leave the location offering Kubernetes
+  # without what its clusters need. Turning it on also needs the service
+  # project and the rates; any change while it is on keeps KVM and a
+  # service network apart from the site's own networks.
+  def check_kubernetes!(location, opts, new_k8s, new_profile, new_virt)
+    old = location.byoh_kubernetes_profile
+    new = new_k8s ? ByohKubernetesProfile.new(new_k8s) : old
+    clusters = KubernetesCluster.where(location_id: location.id).count
+    if new_k8s && clusters > 0 && new.hostname_suffix != old&.hostname_suffix
+      raise Error, "the hostname suffix cannot change while location #{location.name} has #{clusters} Kubernetes clusters: their certificates name the old one"
+    end
+    return unless new&.enabled?
+
+    enabling = !old&.enabled?
+    return unless enabling || new_k8s || new_virt || new_profile != location.byoh_network.to_h
+
+    if enabling
+      project_id = Config.kubernetes_service_project_id
+      raise Error, "cannot turn Kubernetes on: KUBERNETES_SERVICE_PROJECT_ID is unset; set it to the project that owns the cluster nodes (docs/byoh/KUBERNETES.md)" unless project_id
+      raise Error, "cannot turn Kubernetes on: KUBERNETES_SERVICE_PROJECT_ID names no project (#{project_id})" unless Project[project_id]
+
+      missing = ByohPreflightWarnings.missing_rates(location.name, required: ByohPreflightWarnings::KUBERNETES_RATES)
+      raise Error, "cannot turn Kubernetes on: location #{location.name} has no billing rate for #{missing.map { it.join("/") }.join(", ")}; run: bin/byoh-location rates --location #{location.name} --rates-from hetzner-fsn1" unless missing.empty?
+    end
+
+    policy = new_virt || ByohVirtTiers.policy(location)
+    raise Error, "location #{location.name} offers Kubernetes, whose nodes need the kvm tier, but its tiers are #{policy["tiers"].join(", ")}" unless policy["tiers"].include?("kvm")
+
+    if enabling && DB[:ipv4_address].join(:address, [:cidr]).join(:vm_host, id: :routed_to_host_id)
+        .where(Sequel[:vm_host][:location_id] => location.id, Sequel[:ipv4_address][:reserved] => false, Sequel[:address][:exposure] => VmHost::IP4_EXPOSURE_POOLS["internet"]).empty?
+      raise Error, "cannot turn Kubernetes on: no host of location #{location.name} has a public or nat IPv4 pool, and every node needs one; add one with bin/byoh-pool add"
+    end
+
+    service = new.service_cidr4
+    profile = ByohNetworkProfile.new(new_profile)
+    pools = Address.where(routed_to_host_id: VmHost.where(location_id: location.id).select(:id)).select_map(:cidr)
+    {
+      "underlay_cidrs" => profile.underlay_cidrs, "overlay_ipv4_cidrs" => profile.overlay_ipv4_cidrs,
+      "cp_source_cidrs" => profile.cp_source_cidrs, "an IPv4 pool" => pools,
+    }.each do |what, nets|
+      clash = nets.find { ByohNetworkProfile.overlap?(it, service) }
+      next unless clash
+
+      hint = new.service_cidr4_default? ? "; pick another with --k8s-service-cidr" : ""
+      raise Error, "the Kubernetes service network #{service}#{" (the default)" if new.service_cidr4_default?} overlaps #{what} #{clash}#{hint}"
+    end
+
+    open = Config.control_plane_outbound_cidrs & ByohPreflightWarnings::OPEN_CIDRS
+    if enabling && !open.empty?
+      message = "Kubernetes node firewalls allow SSH from CONTROL_PLANE_OUTBOUND_CIDRS, which includes #{open.join(", ")}, and BYOH hosts have no host_guard before M7"
+      raise Error, "cannot turn Kubernetes on (--strict): #{message}" if opts[:strict]
+      @err.puts "warning: #{message}; pass --strict to refuse"
+    end
+  end
+
+  def print_kubernetes_change(location, opts, new_k8s)
+    profile = ByohKubernetesProfile.new(new_k8s)
+    @out.puts "Kubernetes in location #{location.name}: #{profile.summary}."
+    clusters = KubernetesCluster.where(location_id: location.id).count
+    if !profile.enabled? && clusters > 0
+      @out.puts "Its #{clusters} Kubernetes clusters keep running; no new cluster can be created there."
+    end
+    if opts[:k8s]&.key?("service_cidr4") && clusters > 0
+      @out.puts "The service network applies to new clusters; the #{clusters} existing ones keep theirs."
+    end
   end
 
   def virt_options(o, opts)

@@ -27,6 +27,11 @@ class KubernetesCluster < Sequel::Model
     super
     errors.add(:cp_node_count, "must be a positive integer") unless cp_node_count.is_a?(Integer) && cp_node_count > 0
     errors.add(:version, "must be a valid Kubernetes version") unless Option.kubernetes_versions.include?(version)
+    # Checked when the version is set, so that a cluster whose pin is
+    # withdrawn later can still be saved.
+    if changed_columns.include?(:version) && location.byoh? && !ByohK8sPins.pinned?(version)
+      errors.add(:version, "has no pinned node packages on BYOH locations (lib/byoh_k8s_pins.rb)")
+    end
     Validation::CsiConfigValidator.validate(csi_config || {}, errors)
   end
 
@@ -159,7 +164,19 @@ class KubernetesCluster < Sequel::Model
   end
 
   def available_upgrade_version
-    Option.kubernetes_upgrade_candidate(version)
+    candidate = Option.kubernetes_upgrade_candidate(version)
+    candidate unless candidate && byoh_unpinned?(candidate)
+  end
+
+  # The next version, when a BYOH location cannot upgrade to it because
+  # its node packages are not pinned (ByohK8sPins).
+  def unpinned_upgrade_version
+    candidate = Option.kubernetes_upgrade_candidate(version)
+    candidate if candidate && byoh_unpinned?(candidate)
+  end
+
+  def byoh_unpinned?(target)
+    location.byoh? && !ByohK8sPins.pinned?(target)
   end
 
   def init_health_monitor_session

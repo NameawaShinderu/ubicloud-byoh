@@ -6,7 +6,10 @@ class Clover
     fail Validation::ValidationFailed.new({billing_info: "Project doesn't have valid billing information"}) unless @project.has_valid_payment_method?
 
     version, target_node_size = typecast_params.nonempty_str!(["version", "worker_size"])
-    Validation.validate_kubernetes_version(version)
+    # A BYOH location is checked first, so that one without Kubernetes
+    # says so rather than that it offers no version.
+    Validation.validate_kubernetes_location(@location.id, @project) if @location.byoh?
+    Validation.validate_kubernetes_version(version, @location)
     node_count = typecast_params.pos_int("worker_nodes", 1)
     cp_node_count = typecast_params.pos_int("cp_nodes", 1)
     node_size = Validation.validate_vm_size(target_node_size, "x64")
@@ -105,8 +108,22 @@ class Clover
     options = OptionTreeGenerator.new
 
     options.add_option(name: "name")
-    options.add_option(name: "location", values: Option.kubernetes_locations)
-    options.add_option(name: "version", values: Option.selectable_kubernetes_versions)
+    # A BYOH location offers only its pinned versions. It is left out
+    # while it has none, or while this process has not loaded its rates
+    # (the prices below need them); upstream's locations keep upstream's
+    # tree.
+    locations = Option.kubernetes_locations(project: @project).reject do
+      it.byoh? && (Option.selectable_kubernetes_versions_for(it).empty? ||
+        ByohPreflightWarnings.missing_rates(it.name, BillingRate.rates, required: ByohPreflightWarnings::KUBERNETES_RATES).any?)
+    end
+    options.add_option(name: "location", values: locations)
+    if locations.any?(&:byoh?)
+      options.add_option(name: "version", values: Option.selectable_kubernetes_versions, parent: "location") do |location, version|
+        Option.selectable_kubernetes_versions_for(location).include?(version)
+      end
+    else
+      options.add_option(name: "version", values: Option.selectable_kubernetes_versions)
+    end
     options.add_option(name: "cp_nodes", values: Option::KubernetesCPOptions.map(&:cp_node_count), parent: "location")
     options.add_option(name: "worker_size", values: Option::VmSizes.select { it.visible && it.vcpus <= 16 }.map { it.display_name }, parent: "location") do |location, size|
       vm_size = Option::VmSizes.find { it.display_name == size && it.arch == "x64" }

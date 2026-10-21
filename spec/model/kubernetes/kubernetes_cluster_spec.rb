@@ -190,6 +190,43 @@ RSpec.describe KubernetesCluster do
     expect(kc.display_state).to eq "running"
   end
 
+  describe "on a BYOH location" do
+    let(:newer) { Option.selectable_kubernetes_versions[0] }
+    let(:older) { Option.selectable_kubernetes_versions[1] }
+    let(:byoh_kc) {
+      location = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME,
+        byoh_network: {}, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+      Prog::Kubernetes::KubernetesClusterNexus.assemble(name: "byoh-kc", version: older, location_id: location.id, cp_node_count: 1, project_id: project.id).subject
+    }
+
+    it "refuses a version without pinned node packages when it is set" do
+      pin_k8s_versions(older)
+      expect(byoh_kc.valid?).to be true
+      byoh_kc.version = newer
+      expect(byoh_kc.valid?).to be false
+      expect(byoh_kc.errors[:version]).to eq ["has no pinned node packages on BYOH locations (lib/byoh_k8s_pins.rb)"]
+      pin_k8s_versions(newer)
+      expect(byoh_kc.valid?).to be true
+    end
+
+    it "offers an upgrade only to a pinned version" do
+      pin_k8s_versions(older)
+      expect(byoh_kc.available_upgrade_version).to be_nil
+      expect(byoh_kc.unpinned_upgrade_version).to eq newer
+      pin_k8s_versions(older, newer)
+      expect(byoh_kc.available_upgrade_version).to eq newer
+      expect(byoh_kc.unpinned_upgrade_version).to be_nil
+      byoh_kc.update(version: newer)
+      expect(byoh_kc.unpinned_upgrade_version).to be_nil
+    end
+
+    it "keeps upstream's checks elsewhere" do
+      expect(kc.unpinned_upgrade_version).to be_nil
+      kc.update(version: older)
+      expect(kc.unpinned_upgrade_version).to be_nil
+    end
+  end
+
   describe "#available_upgrade_version" do
     it "returns upgrade version when available" do
       kc.update(version: Option.selectable_kubernetes_versions[1])

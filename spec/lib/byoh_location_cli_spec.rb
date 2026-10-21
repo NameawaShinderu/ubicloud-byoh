@@ -238,14 +238,15 @@ RSpec.describe ByohLocationCli do
       allow(Config).to receive(:billing_rates_extra_dir).and_return(dir)
       loc = byoh_location("byoh-1")
       byoh_location("byoh-2", {})
+      loc.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
       write_rates(dir, "byoh-1", full_rates("byoh-1"))
       create_vm_host(location_id: loc.id)
       Project.create(name: "p").set_ff_visible_locations(["byoh-1"])
       _, output, = cli("list")
       expect(output.lines.map(&:split)).to eq [
-        %w[NAME DISPLAY NAME VISIBLE HOSTS GRANTS RATES],
-        %w[byoh-1 byoh-1 false 1 1 complete],
-        %w[byoh-2 byoh-2 false 0 0 missing],
+        %w[NAME DISPLAY NAME VISIBLE HOSTS GRANTS RATES K8S],
+        %w[byoh-1 byoh-1 false 1 1 complete on],
+        %w[byoh-2 byoh-2 false 0 0 missing off],
       ]
     end
   end
@@ -268,6 +269,7 @@ RSpec.describe ByohLocationCli do
           Granted to    #{project.ubid}
           Rate file     (BILLING_RATES_EXTRA_DIR is unset)
           Rates         missing VmVCpu/standard, VmVCpu/burstable, VmStorage/standard, VmStorage/burstable, IPAddress/IPv4, MachineImageStorage/standard
+          Kubernetes    off
           Virt tiers    kvm
           Profile
           {
@@ -292,6 +294,140 @@ RSpec.describe ByohLocationCli do
       expect(cli("show", "--location", "nope")[2]).to end_with "! no location nope\n"
       expect(cli("show", "--location", "10#{"a" * 24}")[2]).to end_with "! no location 10#{"a" * 24}\n"
       expect(cli("show", "--location", "hetzner-fsn1")[2]).to end_with "! location hetzner-fsn1 is not a BYOH location\n"
+    end
+  end
+
+  describe "set --kubernetes" do
+    let(:location) { byoh_location("byoh-1", {"ula48" => "fd00:1:2::/48", "underlay_cidrs" => ["10.98.0.0/16"], "overlay_ipv4_cidrs" => ["172.20.0.0/14"], "cp_source_cidrs" => ["10.98.1.10/32"]}) }
+    let(:service_project) { Project.create(name: "ubicloud-kubernetes-service") }
+    let(:host) { create_vm_host(location_id: location.id) }
+
+    def k8s_rates(name)
+      ByohPreflightWarnings::KUBERNETES_RATES.map { |type, family| rate(name, type, family) }
+    end
+
+    def add_pool(cidr, exposure: "nat")
+      Address.create(cidr:, routed_to_host_id: host.id, exposure:).tap(&:populate_ipv4_addresses)
+    end
+
+    # Everything turning Kubernetes on needs, with a service network
+    # outside the AWS underlay.
+    def ready!
+      allow(Config).to receive_messages(billing_rates_extra_dir: dir, kubernetes_service_project_id: service_project.id, control_plane_outbound_cidrs: ["10.98.1.10/32"])
+      write_rates(dir, location.name, full_rates(location.name) + k8s_rates(location.name))
+      add_pool("10.98.2.0/30")
+    end
+
+    it "turns Kubernetes on with its settings, audits it and shows it" do
+      ready!
+      status, output, error = cli("set", location.name, "--kubernetes", "--k8s-service-cidr", "172.31.0.0/16", "--k8s-endpoint", "pool", "--k8s-hostname-suffix", "k8s.example.com")
+      expect([status, output]).to eq [0, "Updated location byoh-1.\nKubernetes in location byoh-1: on (endpoint pool, service CIDR 172.31.0.0/16, hostname suffix k8s.example.com).\n"]
+      expect(error).to eq "warning: location byoh-1 offers Kubernetes, but no version in #{Option.selectable_kubernetes_versions.join(", ")} has pinned node packages (lib/byoh_k8s_pins.rb), so no cluster can be created there yet\n"
+      settings = {"enabled" => true, "service_cidr4" => "172.31.0.0/16", "endpoint" => "pool", "hostname_suffix" => "k8s.example.com"}
+      expect(location.reload.byoh_kubernetes.to_h).to eq settings
+      expect(location.byoh_kubernetes?).to be true
+      expect(audit_rows.last[:args].to_h["byoh_kubernetes"]).to eq settings
+      expect(cli("show", location.name)[1]).to include "Kubernetes    on (endpoint pool, service CIDR 172.31.0.0/16, hostname suffix k8s.example.com)\n"
+
+      # Empty values restore the defaults; turning it off keeps the settings.
+      expect(cli("set", location.name, "--k8s-service-cidr", "", "--k8s-hostname-suffix", "")[0]).to eq 1
+      expect(cli("set", location.name, "--k8s-service-cidr", "172.30.0.0/16", "--k8s-hostname-suffix", "")[0]).to eq 0
+      expect(location.reload.byoh_kubernetes.to_h).to eq("enabled" => true, "service_cidr4" => "172.30.0.0/16", "endpoint" => "pool")
+      status, output, = cli("set", location.name, "--no-kubernetes")
+      expect([status, output]).to eq [0, "Updated location byoh-1.\nKubernetes in location byoh-1: off.\n"]
+      expect(location.reload.byoh_kubernetes.to_h).to eq("enabled" => false, "service_cidr4" => "172.30.0.0/16", "endpoint" => "pool")
+      expect(location.byoh_kubernetes?).to be false
+    end
+
+    it "changes nothing when Kubernetes was never on and is turned off" do
+      expect(cli("set", location.name, "--no-kubernetes")[0, 2]).to eq [0, "Updated location byoh-1.\n"]
+      expect(location.reload.byoh_kubernetes).to be_nil
+      expect(cli("set", location.name, "--k8s-endpoint", "pool")[1]).to eq "Updated location byoh-1.\nKubernetes in location byoh-1: off.\n"
+      expect(location.reload.byoh_kubernetes.to_h).to eq("enabled" => false, "endpoint" => "pool")
+    end
+
+    it "refuses invalid settings" do
+      expect(cli("set", location.name, "--k8s-endpoint", "vip")).to eq [1, "", "! invalid Kubernetes settings: endpoint must be one of public, pool\n"]
+      expect(cli("set", location.name, "--k8s-service-cidr", "8.8.0.0/16")[2]).to eq "! invalid Kubernetes settings: service_cidr4 8.8.0.0/16 must be an RFC 1918 IPv4 network without host bits\n"
+      expect(location.reload.byoh_kubernetes).to be_nil
+    end
+
+    it "refuses to turn it on without the service project" do
+      allow(Config).to receive(:kubernetes_service_project_id).and_return(nil)
+      expect(cli("set", location.name, "--kubernetes")[2]).to eq "! cannot turn Kubernetes on: KUBERNETES_SERVICE_PROJECT_ID is unset; set it to the project that owns the cluster nodes (docs/byoh/KUBERNETES.md)\n"
+      allow(Config).to receive(:kubernetes_service_project_id).and_return("8dc4ea56-cf1f-4d8b-8b70-37b7d3a6e5d0")
+      expect(cli("set", location.name, "--kubernetes")[2]).to eq "! cannot turn Kubernetes on: KUBERNETES_SERVICE_PROJECT_ID names no project (8dc4ea56-cf1f-4d8b-8b70-37b7d3a6e5d0)\n"
+      expect(location.reload.byoh_kubernetes).to be_nil
+    end
+
+    it "refuses to turn it on without the Kubernetes rates" do
+      ready!
+      write_rates(dir, location.name, full_rates(location.name) + k8s_rates(location.name).first(1))
+      expect(cli("set", location.name, "--kubernetes")[2])
+        .to eq "! cannot turn Kubernetes on: location byoh-1 has no billing rate for KubernetesControlPlaneVCpu/burstable, KubernetesWorkerVCpu/standard, KubernetesWorkerStorage/standard; run: bin/byoh-location rates --location byoh-1 --rates-from hetzner-fsn1\n"
+    end
+
+    it "refuses to turn it on, or to keep it on, without the kvm tier" do
+      allow(Config).to receive_messages(billing_rates_extra_dir: dir, kubernetes_service_project_id: service_project.id)
+      allow(ByohVirtTiers).to receive(:shipped?).and_return(true)
+      family = ByohVirtTiers.fetch("emulated").family
+      write_rates(dir, location.name, full_rates(location.name) + k8s_rates(location.name) + ByohVirtTiers::RATE_TYPES.map { rate(location.name, it, family) })
+      emulated = create_vm_host(location_id: location.id, virt_tier: "emulated", family:)
+      Address.create(cidr: "10.98.2.0/30", routed_to_host_id: emulated.id, exposure: "nat").populate_ipv4_addresses
+      expect(cli("set", location.name, "--virt-tiers", "kvm,emulated", "--accept", "emulated")[0]).to eq 0
+      expect(cli("set", location.name, "--kubernetes", "--k8s-service-cidr", "172.31.0.0/16")[0]).to eq 0
+      expect(cli("set", location.name, "--virt-tiers", "emulated")[2]).to eq "! location byoh-1 offers Kubernetes, whose nodes need the kvm tier, but its tiers are emulated\n"
+      expect(cli("set", location.name, "--no-kubernetes")[0]).to eq 0
+      expect(cli("set", location.name, "--virt-tiers", "emulated")[0]).to eq 0
+      expect(cli("set", location.name, "--kubernetes")[2]).to eq "! location byoh-1 offers Kubernetes, whose nodes need the kvm tier, but its tiers are emulated\n"
+    end
+
+    it "refuses to turn it on without a public or nat IPv4 pool" do
+      allow(Config).to receive_messages(billing_rates_extra_dir: dir, kubernetes_service_project_id: service_project.id)
+      write_rates(dir, location.name, full_rates(location.name) + k8s_rates(location.name))
+      add_pool("10.98.3.0/30", exposure: "internal")
+      expect(cli("set", location.name, "--kubernetes")[2]).to eq "! cannot turn Kubernetes on: no host of location byoh-1 has a public or nat IPv4 pool, and every node needs one; add one with bin/byoh-pool add\n"
+    end
+
+    it "refuses a service network that overlaps the site's own networks" do
+      ready!
+      expect(cli("set", location.name, "--kubernetes")[2]).to eq "! the Kubernetes service network 10.96.0.0/12 (the default) overlaps underlay_cidrs 10.98.0.0/16; pick another with --k8s-service-cidr\n"
+      expect(cli("set", location.name, "--kubernetes", "--k8s-service-cidr", "172.20.0.0/16")[2]).to eq "! the Kubernetes service network 172.20.0.0/16 overlaps overlay_ipv4_cidrs 172.20.0.0/14\n"
+      location.update(byoh_network: Sequel.pg_jsonb(location.byoh_network.to_h.merge("underlay_cidrs" => [])))
+      expect(cli("set", location.name, "--kubernetes")[2]).to eq "! the Kubernetes service network 10.96.0.0/12 (the default) overlaps cp_source_cidrs 10.98.1.10/32; pick another with --k8s-service-cidr\n"
+      add_pool("192.168.50.0/30")
+      expect(cli("set", location.name, "--kubernetes", "--k8s-service-cidr", "192.168.0.0/16")[2]).to eq "! the Kubernetes service network 192.168.0.0/16 overlaps an IPv4 pool 192.168.50.0/30\n"
+      expect(cli("set", location.name, "--kubernetes", "--k8s-service-cidr", "172.31.0.0/16")[0]).to eq 0
+      # While it is on, a profile change is checked too; others are not.
+      expect(cli("set", location.name, "--underlay", "172.31.4.0/24")[2]).to eq "! the Kubernetes service network 172.31.0.0/16 overlaps underlay_cidrs 172.31.4.0/24\n"
+      expect(cli("set", location.name, "--ui-name", "Site 1")[0]).to eq 0
+    end
+
+    it "warns about open node SSH, and refuses it with --strict" do
+      ready!
+      allow(Config).to receive(:control_plane_outbound_cidrs).and_return(["0.0.0.0/0"])
+      status, _, error = cli("set", location.name, "--kubernetes", "--k8s-service-cidr", "172.31.0.0/16", "--strict")
+      expect([status, error.lines.first]).to eq [1, "! cannot turn Kubernetes on (--strict): Kubernetes node firewalls allow SSH from CONTROL_PLANE_OUTBOUND_CIDRS, which includes 0.0.0.0/0, and BYOH hosts have no host_guard before M7\n"]
+      status, _, error = cli("set", location.name, "--kubernetes", "--k8s-service-cidr", "172.31.0.0/16")
+      expect(status).to eq 0
+      expect(error.lines.first).to eq "warning: Kubernetes node firewalls allow SSH from CONTROL_PLANE_OUTBOUND_CIDRS, which includes 0.0.0.0/0, and BYOH hosts have no host_guard before M7; pass --strict to refuse\n"
+      # Once it is on, --strict and the warning are about turning it on.
+      expect(cli("set", location.name, "--k8s-endpoint", "pool", "--strict")[0]).to eq 0
+    end
+
+    it "keeps the hostname suffix while clusters exist, and says what existing clusters keep" do
+      ready!
+      subnet = Prog::Vnet::SubnetNexus.assemble(service_project.id, name: "ps", location_id: location.id).subject
+      # Inserted directly: no version is pinned for BYOH locations yet.
+      KubernetesCluster.dataset.insert(id: KubernetesCluster.generate_uuid, name: "kc", version: Option.selectable_kubernetes_versions.first, cp_node_count: 1,
+        location_id: location.id, project_id: service_project.id, private_subnet_id: subnet.id, target_node_size: "standard-2")
+      expect(cli("set", location.name, "--kubernetes", "--k8s-service-cidr", "172.31.0.0/16", "--k8s-hostname-suffix", "k8s.example.com")[2])
+        .to eq "! the hostname suffix cannot change while location byoh-1 has 1 Kubernetes clusters: their certificates name the old one\n"
+      status, output, = cli("set", location.name, "--kubernetes", "--k8s-service-cidr", "172.31.0.0/16")
+      expect([status, output]).to eq [0, "Updated location byoh-1.\nKubernetes in location byoh-1: on (endpoint public, service CIDR 172.31.0.0/16, hostname suffix none (IP endpoints)).\nThe service network applies to new clusters; the 1 existing ones keep theirs.\n"]
+      expect(cli("set", location.name, "--k8s-hostname-suffix", "k8s.example.com")[2]).to start_with "! the hostname suffix cannot change"
+      status, output, = cli("set", location.name, "--no-kubernetes")
+      expect([status, output]).to eq [0, "Updated location byoh-1.\nKubernetes in location byoh-1: off.\nIts 1 Kubernetes clusters keep running; no new cluster can be created there.\n"]
     end
   end
 

@@ -80,5 +80,46 @@ RSpec.describe ByohPreflightWarnings do
         expect(described_class.warnings).to eq []
       end
     end
+
+    describe "for a location that offers Kubernetes" do
+      let(:k8s_rates) { described_class::KUBERNETES_RATES.map { |type, family| rate("byoh-1", type, family) } }
+
+      before do
+        location = byoh_location("byoh-1", {"cp_source_cidrs" => ["198.51.100.7/32"]})
+        location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+      end
+
+      def warnings_with(rates)
+        Dir.mktmpdir do |dir|
+          File.write(File.join(dir, "byoh-1.yml"), rates.to_yaml)
+          allow(Config).to receive(:billing_rates_extra_dir).and_return(dir)
+          described_class.warnings
+        end
+      end
+
+      it "warns about the service project, the rates and the pinned versions" do
+        allow(Config).to receive(:kubernetes_service_project_id).and_return(nil)
+        expect(warnings_with(full_rates)).to eq [
+          "location byoh-1 offers Kubernetes, but KUBERNETES_SERVICE_PROJECT_ID is unset",
+          "location byoh-1 offers Kubernetes, but has no billing rate for KubernetesControlPlaneVCpu/standard, KubernetesControlPlaneVCpu/burstable, KubernetesWorkerVCpu/standard, KubernetesWorkerStorage/standard",
+          "location byoh-1 offers Kubernetes, but no version in #{Option.selectable_kubernetes_versions.join(", ")} has pinned node packages (lib/byoh_k8s_pins.rb), so no cluster can be created there yet",
+        ]
+        allow(Config).to receive(:kubernetes_service_project_id).and_return("8dc4ea56-cf1f-4d8b-8b70-37b7d3a6e5d0")
+        expect(warnings_with(full_rates).first).to eq "location byoh-1 offers Kubernetes, but KUBERNETES_SERVICE_PROJECT_ID names no project"
+      end
+
+      it "is quiet with the service project, the rates and a pinned version" do
+        allow(Config).to receive(:kubernetes_service_project_id).and_return(Project.create(name: "k8s-service").id)
+        allow(ByohK8sPins).to receive(:pinned_versions).and_return([Option.selectable_kubernetes_versions.first])
+        expect(warnings_with(full_rates + k8s_rates)).to eq []
+      end
+    end
+  end
+
+  describe ".missing_rates with required" do
+    it "checks the given rates instead of the minimum ones" do
+      expect(described_class.missing_rates("hetzner-fsn1", required: described_class::KUBERNETES_RATES)).to eq []
+      expect(described_class.missing_rates("byoh-1", [], required: described_class::KUBERNETES_RATES)).to eq described_class::KUBERNETES_RATES
+    end
   end
 end

@@ -15,7 +15,7 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
 
       Validation.validate_kubernetes_name(name)
       Validation.validate_kubernetes_cp_node_count(cp_node_count)
-      Validation.validate_kubernetes_location(location_id)
+      Validation.validate_kubernetes_location(location_id, project)
 
       ubid = KubernetesCluster.generate_ubid
       customer_firewall = Firewall.create(name: "#{ubid}-firewall", location_id:, project_id:)

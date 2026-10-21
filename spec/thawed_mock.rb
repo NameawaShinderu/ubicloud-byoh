@@ -119,7 +119,8 @@ module ThawedMock
   allow_mocking(Prog::Vnet::SubnetNexus, :assemble, :random_private_ipv4, :random_private_ipv6)
 
   # Other Classes
-  allow_mocking(BillingRate, :from_resource_properties)
+  allow_mocking(BillingRate, :from_resource_properties, :rates)
+  allow_mocking(ByohK8sPins, :pinned?, :pinned_versions)
   allow_mocking(ByohVirtTiers, :shipped?, :multitenant_checked?)
   allow_mocking(Clog, :emit, :write)
   allow_mocking(CloudflareClient, :new)

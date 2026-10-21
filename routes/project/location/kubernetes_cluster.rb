@@ -189,6 +189,10 @@ class Clover
           authorize("KubernetesCluster:edit", kc.id)
           handle_validation_failure("kubernetes-cluster/nodepool/show") { @page = "settings" }
 
+          if (unpinned = kn.unpinned_upgrade_version)
+            fail_kubernetes_unprocessable("Kubernetes #{unpinned} has no pinned node packages in this location")
+          end
+
           unless kn.ready_for_upgrade?
             fail_kubernetes_unprocessable("Nodepool is not ready to be upgraded")
           end
@@ -268,6 +272,9 @@ class Clover
         authorize("KubernetesCluster:edit", kc)
         unless kc.nodepools_within_version_skew?
           fail_kubernetes_unprocessable("All nodepools must be upgraded to within two minor versions of the cluster first")
+        end
+        if (unpinned = kc.unpinned_upgrade_version)
+          fail_kubernetes_unprocessable("Kubernetes #{unpinned} has no pinned node packages in this location")
         end
         unless kc.ready_for_upgrade?
           fail_kubernetes_unprocessable("Cluster is not ready to be upgraded")

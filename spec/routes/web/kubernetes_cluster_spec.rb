@@ -167,6 +167,43 @@ RSpec.describe Clover, "Kubernetes" do
         expect(page).to have_content "Project doesn't have valid billing information"
       end
 
+      it "offers a BYOH location that has Kubernetes with its pinned versions only" do
+        older = Option.selectable_kubernetes_versions[1]
+        rows = ByohPreflightWarnings::KUBERNETES_RATES.map do |type, family|
+          {"id" => SecureRandom.uuid, "resource_type" => type, "resource_family" => family, "location" => "byoh-1", "unit_price" => 0.0001, "billed_by" => "duration", "active_from" => Time.utc(2020, 1, 1), "byoc" => false}
+        end
+        rates = BillingRate.rates + rows
+        byoh = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "BYOH One", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME,
+          byoh_network: {}, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+        Location.create(name: "byoh-2", display_name: "byoh-2", ui_name: "BYOH Two", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME,
+          byoh_network: {}, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+        pin_k8s_versions(older)
+
+        # Without its rates loaded, and without a pinned version, a BYOH
+        # location is left out.
+        page.refresh
+        expect(page).to have_no_content "BYOH One"
+        allow(BillingRate).to receive(:rates).and_return(rates)
+        page.refresh
+        expect(page).to have_content "BYOH One"
+        expect(page).to have_no_content "BYOH Two"
+        versions = page.all("label.form_location_#{byoh.ubid} input[name=version]", visible: false).map(&:value)
+        expect(versions).to eq [older]
+        expect(page.all("label.form_location_#{Location::HETZNER_FSN1_UBID} input[name=version]", visible: false).map(&:value)).to eq Option.selectable_kubernetes_versions
+
+        # Without JavaScript only the first location's versions can be
+        # picked, so offer the BYOH location alone.
+        allow(Config).to receive(:kubernetes_byoh_only).and_return(true)
+        page.refresh
+        expect(page.all("input[name=location]", visible: false).map(&:value)).to eq [byoh.ubid]
+        fill_in "Cluster Name", with: "byohk8s"
+        choose option: 1
+        find('select#worker_nodes option[value="1"]:not([disabled])').select_option
+        click_button "Create"
+        expect(page).to have_flash_notice("'byohk8s' will be ready in a few minutes")
+        expect(KubernetesCluster[name: "byohk8s"].values.slice(:location_id, :version)).to eq(location_id: byoh.id, version: older)
+      end
+
       it "can create new kubernetes cluster" do
         fill_in "Cluster Name", with: "k8stest"
         choose option: Location::HETZNER_FSN1_UBID

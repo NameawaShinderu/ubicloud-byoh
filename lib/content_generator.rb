@@ -204,7 +204,8 @@ module ContentGenerator
       node_price(location, worker_size) * 60 * 672
     end
 
-    def self.version(version)
+    # On a site with BYOH locations the version is a child of the location.
+    def self.version(*, version)
       "Kubernetes #{version}"
     end
   end

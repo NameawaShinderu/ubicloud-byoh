@@ -20,13 +20,23 @@ module ByohPreflightWarnings
     %w[MachineImageStorage standard],
   ].freeze
 
-  # The [resource_type, resource_family] pairs of MINIMUM_RATES that have
+  # The rates managed Kubernetes looks up on top of those: the control
+  # plane's vCPUs and a worker's vCPUs and storage (prog/kubernetes,
+  # model/kubernetes/kubernetes_node.rb).
+  KUBERNETES_RATES = [
+    %w[KubernetesControlPlaneVCpu standard],
+    %w[KubernetesControlPlaneVCpu burstable],
+    %w[KubernetesWorkerVCpu standard],
+    %w[KubernetesWorkerStorage standard],
+  ].freeze
+
+  # The [resource_type, resource_family] pairs of required that have
   # no active rate for the location. Reads the rate files afresh by
   # default, because this process may have loaded BillingRate.rates
   # before the overlay was written.
-  def self.missing_rates(location_name, rates = BillingRate.load_rates(BillingRate.rate_globs))
+  def self.missing_rates(location_name, rates = BillingRate.load_rates(BillingRate.rate_globs), required: MINIMUM_RATES)
     now = Time.now
-    MINIMUM_RATES.reject do |type, family|
+    required.reject do |type, family|
       rates.any? {
         it["resource_type"] == type && it["resource_family"] == family && it["location"] == location_name && it["byoc"] == false && it["active_from"] < now
       }
@@ -65,8 +75,27 @@ module ByohPreflightWarnings
       if missing.any?
         warnings << "location #{location.name}: no billing rate for #{missing.map { it.join("/") }.join(", ")}"
       end
+
+      warnings.concat(kubernetes_warnings(location, rates)) if location.byoh_kubernetes?
     end
 
+    warnings
+  end
+
+  # What a location that offers Kubernetes still lacks for a cluster.
+  def self.kubernetes_warnings(location, rates)
+    warnings = []
+    project_id = Config.kubernetes_service_project_id
+    unless project_id && Project[project_id]
+      warnings << "location #{location.name} offers Kubernetes, but KUBERNETES_SERVICE_PROJECT_ID #{project_id ? "names no project" : "is unset"}"
+    end
+    missing = missing_rates(location.name, rates, required: KUBERNETES_RATES)
+    if missing.any?
+      warnings << "location #{location.name} offers Kubernetes, but has no billing rate for #{missing.map { it.join("/") }.join(", ")}"
+    end
+    if Option.selectable_kubernetes_versions_for(location).empty?
+      warnings << "location #{location.name} offers Kubernetes, but no version in #{Option.selectable_kubernetes_versions.join(", ")} has pinned node packages (lib/byoh_k8s_pins.rb), so no cluster can be created there yet"
+    end
     warnings
   end
 

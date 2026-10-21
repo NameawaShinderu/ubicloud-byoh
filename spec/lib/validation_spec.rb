@@ -601,6 +601,31 @@ RSpec.describe Validation do
     it "rejects locations that do not support kubernetes" do
       expect { described_class.validate_kubernetes_location(Location::HETZNER_HEL1_ID) }.to raise_error described_class::ValidationFailed
     end
+
+    it "lists only the locations the project can see" do
+      project = Project.create(name: "p")
+      byoh = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: false, provider: HostProvider::GENERIC_PROVIDER_NAME, byoh_network: {},
+        byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+      expect { described_class.validate_kubernetes_location(Location::HETZNER_HEL1_ID, project) }
+        .to raise_error(described_class::ValidationFailed) { expect(it.details[:location]).not_to include("byoh-1") }
+      expect { described_class.validate_kubernetes_location(byoh.id, project) }.to raise_error described_class::ValidationFailed
+      project.set_ff_visible_locations(["byoh-1"])
+      expect { described_class.validate_kubernetes_location(Location::HETZNER_HEL1_ID, project.reload) }
+        .to raise_error(described_class::ValidationFailed) { expect(it.details[:location]).to include("byoh-1") }
+      expect(described_class.validate_kubernetes_location(byoh.id, project)).to be_nil
+    end
+  end
+
+  describe "#validate_kubernetes_version with a location" do
+    it "accepts only the pinned versions on a BYOH location" do
+      byoh = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: false, provider: HostProvider::GENERIC_PROVIDER_NAME, byoh_network: {})
+      version = Option.selectable_kubernetes_versions.first
+      expect(described_class.validate_kubernetes_version(version, Location[Location::HETZNER_FSN1_ID])).to be_nil
+      expect { described_class.validate_kubernetes_version(version, byoh) }
+        .to raise_error(described_class::ValidationFailed) { expect(it.details[:version]).to eq "Kubernetes version \"#{version}\" is not supported. Available versions: " }
+      allow(ByohK8sPins).to receive(:pinned_versions).and_return([version])
+      expect(described_class.validate_kubernetes_version(version, byoh)).to be_nil
+    end
   end
 
   describe "#validate_provider_location_name" do

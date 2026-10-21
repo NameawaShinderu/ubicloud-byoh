@@ -498,6 +498,54 @@ RSpec.describe Clover, "kubernetes-cluster" do
       end
     end
 
+    describe "on a BYOH location" do
+      let(:newer) { Option.selectable_kubernetes_versions[0] }
+      let(:older) { Option.selectable_kubernetes_versions[1] }
+      let(:byoh) {
+        Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME,
+          byoh_network: {}, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+      }
+
+      def create_cluster(version)
+        post "/project/#{project.ubid}/location/byoh-1/kubernetes-cluster/byoh-cluster", {version:, worker_size: "standard-2", worker_nodes: 1, cp_nodes: 1}.to_json
+      end
+
+      it "refuses a location without Kubernetes before the version" do
+        byoh.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => false}))
+        create_cluster("v0.1")
+        expect(last_response).to have_api_error(400, "Validation failed for following fields: location")
+        expect(JSON.parse(last_response.body)["error"]["details"]["location"]).not_to include("byoh-1")
+      end
+
+      it "creates a cluster only with a pinned version" do
+        byoh
+        create_cluster(older)
+        expect(last_response).to have_api_error(400, "Validation failed for following fields: version")
+        pin_k8s_versions(older)
+        create_cluster(older)
+        expect(last_response.status).to eq(200)
+        expect(KubernetesCluster[name: "byoh-cluster"].location_id).to eq byoh.id
+      end
+
+      it "refuses to upgrade the cluster or a nodepool to a version without a pin" do
+        pin_k8s_versions(older, newer)
+        kc = Prog::Kubernetes::KubernetesClusterNexus.assemble(name: "byoh-cluster", version: older, cp_node_count: 1, project_id: project.id, location_id: byoh.id).subject
+        kn = Prog::Kubernetes::KubernetesNodepoolNexus.assemble(name: "np", node_count: 1, kubernetes_cluster_id: kc.id).subject
+        kc.strand.update(label: "wait")
+        kn.strand.update(label: "wait")
+        pin_k8s_versions(older)
+
+        post "/project/#{project.ubid}/location/byoh-1/kubernetes-cluster/#{kc.ubid}/upgrade"
+        expect(last_response).to have_api_error(422, "Kubernetes #{newer} has no pinned node packages in this location")
+        expect(kc.reload.version).to eq older
+
+        kc.this.update(version: newer)
+        post "/project/#{project.ubid}/location/byoh-1/kubernetes-cluster/#{kc.ubid}/nodepool/#{kn.ubid}/upgrade"
+        expect(last_response).to have_api_error(422, "Kubernetes #{newer} has no pinned node packages in this location")
+        expect(kn.reload.version).to eq older
+      end
+    end
+
     describe "upgrade" do
       it "upgrades only the control plane when upgrade is available" do
         kc.update(version: Option.selectable_kubernetes_versions[1])

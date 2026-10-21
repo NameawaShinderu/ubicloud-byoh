@@ -330,6 +330,9 @@ module Config
   optional :kubernetes_service_hostname, string
   override :kubernetes_service_hostname_v2, Config.kubernetes_service_hostname, string
   override :kubernetes_hostname_version_default, 2, int
+  # Offer Kubernetes only in BYOH locations that turned it on, not in
+  # upstream's hetzner-fsn1 and leaseweb-wdc02 (docs/byoh/KUBERNETES.md).
+  optional :kubernetes_byoh_only, bool
 
   # Billing
   optional :stripe_secret_key, string, clear: true

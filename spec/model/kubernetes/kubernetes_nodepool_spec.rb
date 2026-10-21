@@ -86,6 +86,23 @@ RSpec.describe KubernetesNodepool do
     end
   end
 
+  describe "#unpinned_upgrade_version" do
+    it "is the cluster version when the nodepool lags behind it and a BYOH location has no pin for it" do
+      expect(kn.unpinned_upgrade_version).to be_nil
+      kn.update(version: Option.kubernetes_versions[1])
+      expect(kn.unpinned_upgrade_version).to be_nil
+
+      location = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME, byoh_network: {})
+      kc.this.update(location_id: location.id)
+      kn.reload
+      expect(kn.unpinned_upgrade_version).to eq kc.version
+      expect(kn.available_upgrade_version).to be_nil
+      pin_k8s_versions(kc.version)
+      expect(kn.unpinned_upgrade_version).to be_nil
+      expect(kn.available_upgrade_version).to eq kc.version
+    end
+  end
+
   describe "#ready_for_upgrade?" do
     it "is true only when the nodepool is behind the cluster version and the whole cluster is idle" do
       kc.strand.update(label: "wait")
