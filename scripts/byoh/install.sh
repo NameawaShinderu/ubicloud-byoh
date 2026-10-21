@@ -1283,8 +1283,20 @@ step_units() {
   else
     report ok "units: ubicloud.target active"
   fi
-  [[ $(systemctl is-enabled ubicloud-monitor.service 2>/dev/null || true) != enabled ]] ||
-    report warn "units: ubicloud-monitor is enabled; it is meant to stay disabled until M9"
+  # MONITOR_RESOURCE_TYPES scopes the monitor (ubicloud-admin env), so
+  # an enabled one runs only the checks it names.
+  if [[ $(systemctl is-enabled ubicloud-monitor.service 2>/dev/null || true) == enabled ]]; then
+    local scope
+    scope=$(
+      kv_read "$ENV_FILE"
+      printf '%s' "${KV[MONITOR_RESOURCE_TYPES]:-}"
+    )
+    if [[ -n $scope ]]; then
+      report ok "units: ubicloud-monitor enabled, scoped: $scope"
+    else
+      report warn "units: ubicloud-monitor is enabled; it is meant to stay disabled until M9"
+    fi
+  fi
 }
 
 # --- step 10: TLS front (M3-g) ---------------------------------------------------------------

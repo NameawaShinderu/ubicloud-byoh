@@ -48,6 +48,13 @@
 #                       see docs/byoh/PLATFORMS.md before you do: its
 #                       health checks misjudge hosts without by-id disk
 #                       links, such as AWS EBS and Proxmox virtio disks)
+#   UBI_MONITOR_RESOURCE_TYPES default: empty (written as
+#                       MONITOR_RESOURCE_TYPES into a new .env.rb only:
+#                       the model types bin/monitor watches, such as
+#                       LoadBalancerVmPort,KubernetesCluster,KubernetesNode,
+#                       which leaves out the host checks above; see
+#                       docs/byoh/TROUBLESHOOTING.md. An existing .env.rb
+#                       is never rewritten.)
 #   UBI_BILLING_RATES_DIR default: $HOME/ubicloud-billing-rates.d (where
 #                       bin/byoh-location writes BYOH billing rates; set
 #                       as BILLING_RATES_EXTRA_DIR in .env.rb)
@@ -72,6 +79,7 @@ UBI_START_MONITOR="${UBI_START_MONITOR:-0}"
 UBI_BILLING_RATES_DIR="${UBI_BILLING_RATES_DIR:-$HOME/ubicloud-billing-rates.d}"
 UBI_BASE_URL="${UBI_BASE_URL:-http://$(hostname -I 2>/dev/null | awk '{print $1}'):3000}"
 UBI_FORCE_DEV="${UBI_FORCE_DEV:-0}"
+UBI_MONITOR_RESOURCE_TYPES="${UBI_MONITOR_RESOURCE_TYPES:-}"
 
 # --- refusals (before anything changes) -----------------------------
 refuse() {
@@ -80,6 +88,9 @@ refuse() {
 }
 if [ "$UBI_RACK_ENV" = production ]; then
   refuse "UBI_RACK_ENV=production: this script sets up a development control plane only. Install a production one with scripts/byoh/install.sh."
+fi
+if [ -n "$UBI_MONITOR_RESOURCE_TYPES" ] && ! grep -Eqx '[A-Z][A-Za-z0-9]*(:metrics)?(,[A-Z][A-Za-z0-9]*(:metrics)?)*' <<<"$UBI_MONITOR_RESOURCE_TYPES"; then
+  refuse "UBI_MONITOR_RESOURCE_TYPES must be comma-separated model names, such as LoadBalancerVmPort,KubernetesCluster,KubernetesNode."
 fi
 if [ "$UBI_DB_NAME" = ubicloud ]; then
   refuse "UBI_DB_NAME=ubicloud is the packaged control plane's database (scripts/byoh/install.sh); choose another name."
@@ -265,6 +276,10 @@ if [ -f .env.rb ]; then
     echo "  WARNING: .env.rb does not set BASE_URL, so account email links point at http://localhost:9292."
     echo "  Add: ENV[\"BASE_URL\"] ||= \"$UBI_BASE_URL\""
   fi
+  if [ -n "$UBI_MONITOR_RESOURCE_TYPES" ] && ! grep -q MONITOR_RESOURCE_TYPES .env.rb; then
+    echo "  WARNING: UBI_MONITOR_RESOURCE_TYPES is set, but the existing .env.rb is not rewritten and does not set MONITOR_RESOURCE_TYPES."
+    echo "  Add: ENV[\"MONITOR_RESOURCE_TYPES\"] ||= \"$UBI_MONITOR_RESOURCE_TYPES\""
+  fi
 else
   SESSION_SECRET=$(openssl rand -base64 64 | tr -d '\n')
   RUNTIME_SECRET=$(openssl rand -base64 64 | tr -d '\n')
@@ -284,6 +299,12 @@ ENV["BILLING_RATES_EXTRA_DIR"] ||= "$UBI_BILLING_RATES_DIR"
 # The URL users open; account email links are built from it.
 ENV["BASE_URL"] ||= "$UBI_BASE_URL"
 ENVRB
+  if [ -n "$UBI_MONITOR_RESOURCE_TYPES" ]; then
+    cat >> .env.rb <<ENVRB
+# The model types bin/monitor watches (lib/monitor_scope.rb).
+ENV["MONITOR_RESOURCE_TYPES"] ||= "$UBI_MONITOR_RESOURCE_TYPES"
+ENVRB
+  fi
   chmod 600 .env.rb
   echo "  .env.rb created with random secrets (chmod 600)"
 fi

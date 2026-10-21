@@ -24,6 +24,10 @@
 #     install.sh never made it
 #   - host add with a missing --ssh-key or --pool-file exits 2 and never
 #     runs the tool; site --help as a non-root user gets the root refusal
+#   - MONITOR_RESOURCE_TYPES: env set refuses a malformed scope; status
+#     warns while the scoped monitor is down and reports it ok once
+#     enabled and running (it stays up and logs its scope); env unset
+#     notes that an enabled monitor then runs every check
 #   - --dev in a ubi-m4-admin-dev container with no packaged layout:
 #     the dry run makes the file options absolute against the caller's
 #     directory; root without SUDO_USER gets the bundle exec line and 2;
@@ -197,6 +201,48 @@ grep -qE '^register keyopts=false gone=true pool=true listing=in\.[A-Za-z0-9]+,i
 say "host add: the staged keys are gone before the register phase; byoh-keys made"
 
 grep -q ' by root ' <<<"$(dx "$C" journalctl -t ubicloud-admin --no-pager)" || fail "no ubicloud-admin audit lines"
+
+# --- scoped monitor (MONITOR_RESOURCE_TYPES) ------------------------------------
+# adm_in VALUE ARGS...: adm with VALUE on stdin (env set reads it there).
+adm_in() {
+  local v=$1 rc=0
+  shift
+  {
+    echo "### ubicloud-admin $*"
+    printf '%s' "$v" | docker exec -i -w /root "$PREFIX-$C" ubicloud-admin "$@" 2>&1 || rc=$?
+  } >>"$LOGS/adm.log"
+  echo "$rc"
+}
+monitor_active() { [[ $(dx "$C" systemctl is-active ubicloud-monitor) == active ]]; }
+scope="LoadBalancerVmPort,KubernetesCluster,KubernetesNode"
+envsum=$(dx "$C" sha256sum /etc/ubicloud/env)
+[[ $(adm_in "kubernetes node" env set MONITOR_RESOURCE_TYPES --no-restart) == 2 ]] ||
+  fail "env set took a malformed MONITOR_RESOURCE_TYPES: $(adm_last)"
+[[ $(dx "$C" sha256sum /etc/ubicloud/env) == "$envsum" ]] || fail "a refused env set changed the env file"
+[[ $(adm_in "$scope" env set MONITOR_RESOURCE_TYPES --no-restart) == 0 ]] || fail "env set MONITOR_RESOURCE_TYPES: $(adm_last)"
+grep -q 'takes effect only after systemctl enable --now ubicloud-monitor' <<<"$(adm_last)" ||
+  fail "env set with the monitor disabled printed no enable note: $(adm_last)"
+adm status >/dev/null
+grep -q "warn.*ubicloud-monitor inactive, but MONITOR_RESOURCE_TYPES scopes it to $scope" <<<"$(adm_last)" ||
+  fail "status with a scope and no monitor did not warn: $(adm_last)"
+dx "$C" systemctl enable --now ubicloud-monitor
+wait_for 60 monitor_active >/dev/null || fail "the scoped monitor did not start"
+# bin/monitor refuses a bad scope only once loaded: it must stay up.
+sleep 15
+monitor_active && [[ $(dx "$C" systemctl show -p NRestarts --value ubicloud-monitor) == 0 ]] ||
+  fail "the scoped monitor did not stay up: $(dx "$C" journalctl -u ubicloud-monitor --no-pager -n 30)"
+grep -q 'monitor scoped' <<<"$(dx "$C" journalctl -u ubicloud-monitor --no-pager -o cat)" ||
+  fail "the monitor logged no scope"
+adm status >/dev/null
+grep -q "^ok .*unit: ubicloud-monitor active, scoped: $scope" <<<"$(adm_last)" ||
+  fail "status did not report the scoped monitor ok: $(adm_last)"
+[[ $(adm env unset MONITOR_RESOURCE_TYPES --no-restart) == 0 ]] || fail "env unset MONITOR_RESOURCE_TYPES: $(adm_last)"
+grep -q 'now runs every check, host health included' <<<"$(adm_last)" ||
+  fail "env unset with the monitor enabled printed no note: $(adm_last)"
+dx "$C" systemctl disable --now ubicloud-monitor
+adm status >/dev/null
+grep -q "unit: ubicloud-monitor disabled (expected until M9)" <<<"$(adm_last)" || fail "status after the scope: $(adm_last)"
+say "monitor: env set checks the scope; status reports the scoped monitor ok and warns when it is down"
 
 # --- --dev, with no packaged layout ------------------------------------------
 D="$PREFIX-admin-dev"

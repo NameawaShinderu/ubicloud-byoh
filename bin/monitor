@@ -73,6 +73,8 @@ else
   ]
 end
 
+monitor_models, host_attached_types, metric_export_models = MonitorScope.apply(Config.monitor_resource_types, monitor_models:, host_attached_types:, metric_export_models:)
+
 # Handle both monitored resources and metric export resources.
 monitor_resources = MonitorResourceType.create(
   MonitorableResource,

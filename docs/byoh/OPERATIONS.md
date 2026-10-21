@@ -732,7 +732,8 @@ from the repository there.
 ## 9. Monitor
 
 `ubicloud-monitor` is installed but not enabled, and `ubicloud.target`
-does not want it. It is enabled in M9. `status` warns when it is enabled.
+does not want it. It is enabled in M9. `status` warns when it is enabled,
+unless `MONITOR_RESOURCE_TYPES` scopes it (§9.1).
 Without it, an out-of-band host reboot is not noticed: use the admin
 Reboot, as [TROUBLESHOOTING.md](TROUBLESHOOTING.md) §8 says.
 
@@ -762,6 +763,45 @@ It changes only `storage_device.unix_device_list`, writes a
 monitor reads such a host as down: a blank or `root` id fails with "has a
 stale storage device id", and a partition with "is not a whole disk";
 both messages name the command.
+
+### 9.1 Scoped monitor (opt-in)
+
+Load-balancer target health (`LoadBalancerVmPort`) and the Kubernetes
+cluster and node checks also run in `bin/monitor`, so managed
+Kubernetes needs the monitor without waiting for M9.
+`MONITOR_RESOURCE_TYPES` limits the monitor to the model types it
+names (`lib/monitor_scope.rb`) and leaves the VmHost checks off:
+
+```
+printf 'LoadBalancerVmPort,KubernetesCluster,KubernetesNode' |
+  sudo ubicloud-admin env set MONITOR_RESOURCE_TYPES
+sudo systemctl enable --now ubicloud-monitor
+sudo ubicloud-admin status   # ok  unit: ubicloud-monitor active, scoped: ...
+```
+
+- A plain name keeps that type's pulse checks. Metric export is a
+  separate opt-in, `Type:metrics` (for example `KubernetesNode:metrics`).
+  It needs a VictoriaMetrics store, which BYOH sites do not run; without
+  one an exported type only logs "VictoriaMetrics server is not
+  configured." and pages about its metrics backlog.
+- `Vm` and `VmHostSlice` are checked only through their host, so they
+  need `VmHost` in the list too.
+- A name `bin/monitor` does not watch stops it at start with "MONITOR_RESOURCE_TYPES
+  names unknown types ...", which lists the names it knows
+  (`ubicloud-admin logs monitor`). `env set` checks only the form
+  (comma-separated names, each optionally with `:metrics`).
+- `status` reports a running, enabled scoped monitor as ok and warns
+  when it is set but the monitor is down or not enabled. Without the
+  key, an enabled monitor still warns (it runs every check).
+- `env unset MONITOR_RESOURCE_TYPES` while the monitor is enabled
+  makes it run every check, host health included; disable it first
+  (`systemctl disable --now ubicloud-monitor`).
+- Development layout: `UBI_MONITOR_RESOURCE_TYPES=... UBI_START_MONITOR=1
+  bootstrap-dev-ctrl-plane.sh` writes `ENV["MONITOR_RESOURCE_TYPES"]` into
+  a new `.env.rb` only; for an existing one, add that line by hand.
+
+The scoped monitor has not run against a real cluster (UNVERIFIED);
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md) §8 lists what it can page about.
 
 ---
 

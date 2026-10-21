@@ -83,6 +83,12 @@
 #          install.sh owns through a flag (BASE_URL, API_HOST, RACK_ENV, MAIL_*,
 #          SMTP_*, IP_FROM_HEADER), the secrets and keys that load code
 #          into Ruby (RUBYOPT, GEM_*, BUNDLE_*, ...) are refused.
+#          MONITOR_RESOURCE_TYPES (comma-separated model names, such as
+#          LoadBalancerVmPort,KubernetesCluster,KubernetesNode) scopes
+#          ubicloud-monitor to those checks (NAME:metrics adds a type's
+#          metric export, which needs VictoriaMetrics); status then
+#          expects the monitor enabled and running, and reports its
+#          scope.
 # run      TOOL is byoh-location, byoh-pool, byoh-host, register-byoh-host, byoh-virt,
 #          byoh-config-check, production_check, create_prod_admin_account
 #          (bin/rake-task-runner) or m2-checks (scripts/byoh/verify, the
@@ -368,6 +374,31 @@ db_exists() { [[ -n $(psql_value -d postgres -c "SELECT 1 FROM pg_database WHERE
 
 unit_state() { systemctl is-active "$1" 2>/dev/null || true; }
 
+# The monitor stays off until M9 (host health checks), unless the env
+# file scopes it with MONITOR_RESOURCE_TYPES (lib/monitor_scope.rb), as
+# the load balancer and Kubernetes checks need.
+status_monitor() {
+  local scope enabled state
+  scope=$(env_value MONITOR_RESOURCE_TYPES)
+  enabled=$(systemctl is-enabled ubicloud-monitor 2>/dev/null || true)
+  if [[ -z $scope ]]; then
+    if [[ $enabled == enabled ]]; then
+      warn_line "unit: ubicloud-monitor is enabled; host health checks are meant to start with M9"
+    else
+      report ok "unit: ubicloud-monitor disabled (expected until M9)"
+    fi
+    return 0
+  fi
+  state=$(unit_state ubicloud-monitor)
+  if [[ $state == active && $enabled == enabled ]]; then
+    report ok "unit: ubicloud-monitor active, scoped: $scope"
+  elif [[ $state == active ]]; then
+    warn_line "unit: ubicloud-monitor active, scoped: $scope, but not enabled, so it does not start at boot (systemctl enable ubicloud-monitor)"
+  else
+    warn_line "unit: ubicloud-monitor $state, but MONITOR_RESOURCE_TYPES scopes it to $scope (systemctl enable --now ubicloud-monitor; ubicloud-admin logs monitor)"
+  fi
+}
+
 cmd_status() {
   [[ $# -eq 0 ]] || usage_die "status takes no arguments"
   need_root
@@ -382,11 +413,7 @@ cmd_status() {
   if [[ $(systemctl is-enabled ubicloud.target 2>/dev/null || true) != enabled ]]; then
     fail_line "unit: ubicloud.target is not enabled, so nothing starts at boot (systemctl enable ubicloud.target)"
   fi
-  if [[ $(systemctl is-enabled ubicloud-monitor 2>/dev/null || true) == enabled ]]; then
-    warn_line "unit: ubicloud-monitor is enabled; host health checks are meant to start with M9"
-  else
-    report ok "unit: ubicloud-monitor disabled (expected until M9)"
-  fi
+  status_monitor
   [[ $(systemctl is-failed ubicloud-backup.service 2>/dev/null || true) != failed ]] ||
     fail_line "unit: the last ubicloud-backup run failed (ubicloud-admin logs backup)"
 
@@ -1405,6 +1432,11 @@ env_refusal() {
   esac
 }
 
+# MONITOR_RESOURCE_TYPES: model names, comma-separated, each optionally
+# with :metrics (lib/monitor_scope.rb). bin/monitor refuses names it
+# does not watch when it starts.
+readonly MONITOR_TYPES_RE='^[A-Z][A-Za-z0-9]*(:metrics)?(,[A-Z][A-Za-z0-9]*(:metrics)?)*$'
+
 # Keys config.rb requires: the services do not start without them.
 readonly MANDATORY_KEY_RE='^(CLOVER_DATABASE_URL|CLOVER_SESSION_SECRET|CLOVER_COLUMN_ENCRYPTION_KEY|RACK_ENV)$'
 
@@ -1460,6 +1492,8 @@ cmd_env() {
     valid_value "$value" || usage_die "the value contains a quote, backslash, newline or CR, which $ENV_FILE cannot hold"
     [[ $key != PORT || $value != "$CHECK_PORT" ]] ||
       usage_die "PORT $CHECK_PORT is reserved for the puma of bin/production_check (ubicloud-admin smoke); choose another port"
+    [[ $key != MONITOR_RESOURCE_TYPES || $value =~ $MONITOR_TYPES_RE ]] ||
+      usage_die "MONITOR_RESOURCE_TYPES is a comma-separated list of model names, each optionally with :metrics, such as LoadBalancerVmPort,KubernetesCluster,KubernetesNode"
   fi
   audit "env $sub"
   take_lock 60
@@ -1486,6 +1520,13 @@ cmd_env() {
   printf '%s\n' "${out[@]}" >"$ENV_FILE.new"
   mv -f "$ENV_FILE.new" "$ENV_FILE"
   report changed "env: $sub $key"
+  if [[ $key == MONITOR_RESOURCE_TYPES ]]; then
+    if [[ $(systemctl is-enabled ubicloud-monitor 2>/dev/null || true) != enabled ]]; then
+      [[ $sub == unset ]] || report notice "env: ubicloud-monitor is not enabled, so $key takes effect only after systemctl enable --now ubicloud-monitor"
+    elif [[ $sub == unset ]]; then
+      report notice "env: ubicloud-monitor is enabled and now runs every check, host health included (meant for M9); systemctl disable --now ubicloud-monitor stops it"
+    fi
+  fi
   if ((restart)) && [[ $(unit_state ubicloud.target) == active ]]; then
     systemctl try-restart ubicloud.target
     # Back to back restarts would stop puma while it loads the app.
