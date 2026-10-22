@@ -141,6 +141,10 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
   end
 
   label def wait_control_plane_node
+    when_sync_endpoint_hosts_set? do
+      sync_byoh_endpoint_hosts
+    end
+
     reap(:bootstrap_control_plane_nodes)
   end
 
@@ -310,7 +314,13 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
     hop_wait_upgrade
   end
 
+  # An upgrade replaces every control-plane node without passing through
+  # wait, so a BYOH cluster follows each one joining and leaving here.
   label def wait_upgrade
+    when_sync_endpoint_hosts_set? do
+      sync_byoh_endpoint_hosts
+    end
+
     reap(:upgrade)
   end
 
@@ -418,12 +428,21 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
     hop_wait
   end
 
+  label def sync_endpoint_hosts
+    sync_byoh_endpoint_hosts
+    hop_wait
+  end
+
   # BYOH: after a control-plane node joins or starts leaving, every node
   # maps the internal endpoint to the current control-plane nodes, and
   # the stored kubeconfig names a current one. A node that does not
   # answer keeps its old entry until the next change; it still reaches
-  # the control-plane nodes that remain.
-  label def sync_endpoint_hosts
+  # the control-plane nodes that remain. Kubelet copies the node's
+  # /etc/hosts into a host-network pod only when its container starts,
+  # so kube-proxy, which reaches the apiservers by the internal name, is
+  # restarted to take the new entry. KubernetesNodeNexus waits for this
+  # before a leaving control-plane node runs kubeadm reset.
+  def sync_byoh_endpoint_hosts
     decr_sync_endpoint_hosts
 
     kubernetes_cluster.all_functional_nodes(eager: :vm).each do |node|
@@ -432,8 +451,13 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
       Clog.emit("could not update the kubernetes endpoint hosts entry", {kubernetes_endpoint_hosts_failed: {ubid: node.ubid, name: node.name, exception: Util.exception_to_hash(e)}})
     end
 
-    incr_sync_kubeconfig
-    hop_wait
+    kubernetes_cluster.client.kubectl("-n kube-system rollout restart daemonset/kube-proxy")
+
+    if (kubeconfig = kubernetes_cluster.generate_kubeconfig(swallow_connection_exception: true))
+      kubernetes_cluster.update(kubeconfig:)
+    else
+      incr_sync_kubeconfig
+    end
   end
 
   # Dynamically injects static hosts DNS records for K8s nodes into CoreDNS Corefile after the kubernetes plugin block,

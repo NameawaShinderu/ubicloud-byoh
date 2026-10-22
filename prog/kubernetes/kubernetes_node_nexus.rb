@@ -284,6 +284,11 @@ TIMER
   end
 
   label def remove_node_from_cluster
+    # BYOH: the other nodes stop naming a leaving control-plane node in
+    # their endpoint entries before it leaves etcd (retire raised the
+    # cluster's sync_endpoint_hosts).
+    nap 5 if sync_byoh_endpoint_hosts_pending?
+
     # kubeadm reset is necessary for etcd member removal, deleting the node itself
     # won't remove the node from the etcd cluster, hurting the etcd cluster health
     kubernetes_node.sshable.cmd("sudo kubeadm reset --force")
@@ -315,6 +320,10 @@ TIMER
   # is gone (KubernetesClusterNexus#sync_endpoint_hosts).
   def sync_byoh_endpoint_hosts
     cluster.incr_sync_endpoint_hosts if kubernetes_node.control_plane? && cluster.location.byoh?
+  end
+
+  def sync_byoh_endpoint_hosts_pending?
+    kubernetes_node.control_plane? && cluster.location.byoh? && cluster.sync_endpoint_hosts_set?(cached: false)
   end
 
   def available?

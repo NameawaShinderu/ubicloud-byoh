@@ -968,15 +968,60 @@ RSpec.describe Prog::Kubernetes::KubernetesClusterNexus do
   end
 
   describe "#sync_endpoint_hosts" do
-    it "updates every node's entry, skips a node that does not answer and regenerates the kubeconfig" do
+    let(:client) { Kubernetes::Client.new(kubernetes_cluster, session) }
+
+    def expect_kube_proxy_restart
+      expect(kubernetes_cluster).to receive(:client).and_return(client)
+      response = Net::SSH::Connection::Session::StringWithExitstatus.new("daemonset.apps/kube-proxy restarted", 0)
+      expect(session).to receive(:_exec!).with("sudo kubectl --kubeconfig=/etc/kubernetes/admin.conf --request-timeout=30s -n kube-system rollout restart daemonset/kube-proxy").and_return(response)
+    end
+
+    def sync_endpoint_hosts_count
+      Semaphore.where(strand_id: kubernetes_cluster.id, name: "sync_endpoint_hosts").count
+    end
+
+    it "updates every node's entry, skips a node that does not answer, restarts kube-proxy and stores the new kubeconfig" do
       nx.incr_sync_endpoint_hosts
       first, second = kubernetes_cluster.nodes.map(&:vm)
-      expect(kubernetes_cluster).to receive(:write_endpoint_hosts).with(having_attributes(id: first.id)).and_raise(Net::SSH::Disconnect)
-      expect(kubernetes_cluster).to receive(:write_endpoint_hosts).with(having_attributes(id: second.id))
+      expect(kubernetes_cluster).to receive(:write_endpoint_hosts).with(having_attributes(id: first.id)).and_raise(Net::SSH::Disconnect).ordered
+      expect(kubernetes_cluster).to receive(:write_endpoint_hosts).with(having_attributes(id: second.id)).ordered
+      expect_kube_proxy_restart
       expect(Clog).to receive(:emit).with("could not update the kubernetes endpoint hosts entry", instance_of(Hash)).and_call_original
+      expect(kubernetes_cluster).to receive(:generate_kubeconfig).with(swallow_connection_exception: true).and_return("new kubeconfig")
+      expect { nx.sync_endpoint_hosts }.to hop("wait")
+      expect(kubernetes_cluster.reload.kubeconfig).to eq "new kubeconfig"
+      expect(kubernetes_cluster.sync_kubeconfig_set?).to be false
+      expect(sync_endpoint_hosts_count).to eq 0
+    end
+
+    it "leaves the kubeconfig to sync_kubeconfig when no control-plane node answers" do
+      nx.incr_sync_endpoint_hosts
+      expect(kubernetes_cluster).to receive(:write_endpoint_hosts).twice
+      expect_kube_proxy_restart
+      expect(kubernetes_cluster).to receive(:generate_kubeconfig).with(swallow_connection_exception: true).and_return(nil)
       expect { nx.sync_endpoint_hosts }.to hop("wait")
       expect(kubernetes_cluster.reload.sync_kubeconfig_set?).to be true
-      expect(Semaphore.where(strand_id: kubernetes_cluster.id, name: "sync_endpoint_hosts").count).to eq 0
+    end
+
+    it "follows a control-plane change during an upgrade before reaping the upgrade" do
+      st.update(label: "wait_upgrade")
+      nx.incr_sync_endpoint_hosts
+      expect(kubernetes_cluster).to receive(:write_endpoint_hosts).twice
+      expect_kube_proxy_restart
+      expect(kubernetes_cluster).to receive(:generate_kubeconfig).and_return("new kubeconfig")
+      Strand.create(parent_id: st.id, prog: "Kubernetes::UpgradeKubernetesNode", label: "wait_for_drain", stack: [{}], lease: Time.now + 10)
+      expect { nx.wait_upgrade }.to nap(120)
+      expect(sync_endpoint_hosts_count).to eq 0
+    end
+
+    it "follows a control-plane node joining during bootstrap" do
+      st.update(label: "wait_control_plane_node")
+      nx.incr_sync_endpoint_hosts
+      expect(kubernetes_cluster).to receive(:write_endpoint_hosts).twice
+      expect_kube_proxy_restart
+      expect(kubernetes_cluster).to receive(:generate_kubeconfig).and_return("new kubeconfig")
+      expect { nx.wait_control_plane_node }.to hop("bootstrap_control_plane_nodes")
+      expect(sync_endpoint_hosts_count).to eq 0
     end
   end
 

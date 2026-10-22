@@ -535,6 +535,47 @@ RSpec.describe Prog::Kubernetes::KubernetesNodeNexus do
 
       expect(cluster.api_server_lb.vm_ports_by_vm(nx.kubernetes_node.vm).order(:stack).select_map([:stack, :state])).to eq [["ipv4", "detaching"], ["ipv6", "detaching"]]
     end
+
+    it "resets a control-plane node of a BYOH cluster once the other nodes stopped naming it" do
+      location = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME,
+        byoh_network: {}, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+      cluster.update(location_id: location.id)
+      cluster.api_server_lb.add_vm(nx.kubernetes_node.vm)
+
+      expect { nx.remove_node_from_cluster }.to hop("destroy")
+    end
+  end
+
+  describe "#remove_node_from_cluster of a BYOH control-plane node" do
+    before do
+      location = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME,
+        byoh_network: {}, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+      KubernetesCluster.where(id: kc.id).update(location_id: location.id)
+    end
+
+    it "waits while the other nodes still name it in their endpoint entries" do
+      expect { nx.retire }.to hop("retain_volumes")
+      expect(nx.kubernetes_node.sshable).not_to receive(:_cmd)
+      expect { nx.remove_node_from_cluster }.to nap(5)
+    end
+
+    it "is reset only after an upgrading cluster rewrote the entries" do
+      expect { nx.retire }.to hop("retain_volumes")
+      kc.strand.update(label: "wait_upgrade")
+      cluster_nx = Prog::Kubernetes::KubernetesClusterNexus.new(kc.strand)
+      cluster_kc = cluster_nx.kubernetes_cluster
+      events = []
+      expect(cluster_kc).to receive(:all_functional_nodes).and_return([instance_double(KubernetesNode, vm: nil)])
+      expect(cluster_kc).to receive(:write_endpoint_hosts) { events << :hosts }
+      expect(cluster_kc).to receive(:client).and_return(instance_double(Kubernetes::Client, kubectl: nil))
+      expect(cluster_kc).to receive(:generate_kubeconfig).and_return("kubeconfig")
+      expect { cluster_nx.wait_upgrade }.to hop("upgrade")
+
+      expect(nx.cluster).to receive(:client).and_return(instance_double(Kubernetes::Client, delete_node: nil))
+      expect(nx.kubernetes_node.sshable).to receive(:_cmd).with("sudo kubeadm reset --force") { events << :reset }
+      expect { nx.remove_node_from_cluster }.to hop("destroy")
+      expect(events).to eq [:hosts, :reset]
+    end
   end
 
   describe "#destroy" do
