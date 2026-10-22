@@ -123,6 +123,34 @@ export UBI_TOKEN=pat-... UBI_URL=https://api.cloud.example.com/cli
 
 Lower tiers take their own size and image: `-s container-2 -b ubuntu-noble-container`, `-s pvm-2 -b ubuntu-noble`, `-s emulated-2 -b ubuntu-noble`. `-e internal` asks for an internal address, `-6` for no IPv4. The VM user is `ubi`. Under `--tls none`, use `UBI_URL=http://api.localhost:3000/cli` over `ssh -L 3000:127.0.0.1:3000` ([INSTALL.md](INSTALL.md) §3.1).
 
+
+## 7. Kubernetes (optional; branch `k8s-byoh`, UNVERIFIED)
+
+Needs a `kvm` host at `accepting` and a `public` or `nat` pool with one free address per node plus one ([KUBERNETES.md](KUBERNETES.md) §2).
+
+```bash
+sudo ubicloud-admin k8s enable                          # service project, scoped monitor, restart
+sudo ubicloud-admin site set byoh-site1 --kubernetes    # refuses with the reason when something is missing
+sudo ubicloud-admin k8s status
+```
+
+Then, as the customer, from the UI (Kubernetes, Create) or the CLI:
+
+```bash
+~/ubicloud/bin/ubi kc byoh-site1/demo create -v v1.36 -c 1 -w 2 -z standard-2
+~/ubicloud/bin/ubi kc byoh-site1/demo show                     # wait for display-state: running
+~/ubicloud/bin/ubi kc byoh-site1/demo kubeconfig > demo.yaml
+KUBECONFIG=demo.yaml kubectl get nodes
+```
+
+- `install.sh --kubernetes` runs `k8s enable` at install time.
+- A site whose rates were not copied with `--rates-from` needs `site rates byoh-site1 --rates-from hetzner-fsn1` first.
+- On a site whose hosts have ULA IPv6, every node of a cluster stays on one host, with one control-plane node.
+- The kubeconfig names a control-plane VM's address: download it again after an upgrade.
+- With `--k8s-endpoint public` (the default), the platform must let 443 and the Service ports reach the node addresses; `--k8s-endpoint pool` keeps them on the site network.
+
+Details, limits and the endpoint model: [KUBERNETES.md](KUBERNETES.md).
+
 ---
 
 ## Development control plane
@@ -168,3 +196,5 @@ The full catalogue is [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 | VM waits for capacity | No free address of the requested exposure, no boot image of that name, or a lower-tier size on a site or host without that tier |
 | VM stuck at `wait_sshable` | The control plane cannot reach the VM's pool address; `--cp-reach public` when it is off-site |
 | `Permission denied (publickey)` on a VM | Use `ubi@`. On AWS, also check that the pool IPs are not on the host's NIC (C5) |
+| `site set --kubernetes` refuses | The message names what is missing: `k8s enable`, rates, a `public`/`nat` pool, the `kvm` tier ([TROUBLESHOOTING.md](TROUBLESHOOTING.md) §9.1) |
+| A Kubernetes Service stays `<pending>`, or the kubeconfig times out | The scoped monitor is not running, or the platform blocks 443 and the Service ports to the nodes ([TROUBLESHOOTING.md](TROUBLESHOOTING.md) §9.3) |

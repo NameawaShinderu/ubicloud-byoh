@@ -21,6 +21,8 @@ Everything below is on branch `byoh-driver`. The shortest set of commands is [QU
 
 Day-2 work (units, backups, restore, release switch, settings) is in [OPERATIONS.md](OPERATIONS.md).
 
+**Managed Kubernetes** (branch `k8s-byoh`, UNVERIFIED on a real site): once a `kvm` host accepts VMs, `sudo ubicloud-admin k8s enable` and `sudo ubicloud-admin site set <site> --kubernetes` let customers create clusters in the UI, the API or with `ubi kc`. Clusters on ULA sites keep every node on one host, the kubeconfig names a current control-plane VM (no stable VIP), and volumes are node-local. [KUBERNETES.md](KUBERNETES.md) is the operator and customer guide; [QUICKSTART.md](QUICKSTART.md) §7 has the short path.
+
 ---
 
 ## 2. Which virtualization option
@@ -56,6 +58,7 @@ Not run anywhere (UNVERIFIED):
 - The PVM guest-kernel pin rollout (no second guest build), and the `multitenant` options of the lower tiers, which are refused until their checks exist.
 - The `bin/monitor` 24-hour soak on EBS, virtio and LVM hosts (G-M4-3 to G-M4-5), so leave the monitor off.
 - A real Cloudflare tunnel (`--tls tunnel`), and gate steps G6, G10 and G11.
+- Managed Kubernetes (branch `k8s-byoh`) on any real site. Its real-run script `scripts/byoh/test/real/k8s-e2e.sh` has run only against stubs ([KUBERNETES.md](KUBERNETES.md) §16).
 
 ---
 
@@ -76,6 +79,7 @@ Platforms:
 Operating:
 - [OPERATIONS.md](OPERATIONS.md): a packaged control plane day to day: `ubicloud-admin`, settings, accounts, backups, restore and the release switch.
 - [POOL_OPERATIONS.md](POOL_OPERATIONS.md): `pools.yaml` and changing a host's pools with `byoh-pool`.
+- [KUBERNETES.md](KUBERNETES.md): managed Kubernetes on a site (branch `k8s-byoh`): turning it on, the customer path, endpoints, pins, placement, volumes, etcd snapshots, limits.
 - [MIGRATE_FROM_DEV.md](MIGRATE_FROM_DEV.md): moving a development control plane to the packaged layout.
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md): symptoms, causes and fixes by phase.
 - [VERIFY.md](VERIFY.md): the gates, the live windows, rollback and the recorded results of the real AWS runs.

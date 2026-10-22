@@ -96,6 +96,7 @@ smoke` (§6), then the URL and the next commands.
 | 9 | Units and `ubicloud-admin` | `/usr/local/bin/ubicloud-admin`; units into `/etc/systemd/system`; enables and starts `ubicloud.target` (restarts it when the release, units or env changed) |
 | 10 | TLS front | Caddy or cloudflared per `--tls` (§3); `/etc/ubicloud/front.conf` |
 | 11 | Backups | `/etc/ubicloud/backup.conf`, `backup-recipients`, the target directory and its `KEYS-README.txt` |
+| — | Kubernetes | With `--kubernetes` only: `ubicloud-admin k8s enable` ([KUBERNETES.md](KUBERNETES.md) §3.1) |
 | 12 | Smoke | `ubicloud-admin smoke` (skipped with `--no-start`) |
 
 Step 8 (the WireGuard management hub) comes with M8. The committed Sequel
@@ -126,6 +127,7 @@ caches (`cache/*.cache`) are used as they are; the installer never runs
 | `--skip-check clock\|mem\|listen` | Skips that check (repeatable) |
 | `--stage tools\|release\|all` | `tools`: steps 1-3 only (needs only a source). `release`: build another release next to the current one, nothing else (OPERATIONS.md §7). Default `all` |
 | `--no-start` | Installs everything but neither enables nor starts the units, leaves the front as it was and skips step 12 (used by `migrate-from-dev.sh install`) |
+| `--kubernetes` | Managed Kubernetes (branch `k8s-byoh`): after step 11, runs `ubicloud-admin k8s enable` (the service project, `KUBERNETES_SERVICE_PROJECT_ID`, `KUBERNETES_BYOH_ONLY`, the scoped monitor in `MONITOR_RESOURCE_TYPES`, `ubicloud-monitor` enabled, a restart; with `--no-start`, `k8s enable --no-restart`). Idempotent and with no default: a run without it changes none of these. Only with the default stage (`all`). Sites opt in afterwards with `ubicloud-admin site set NAME --kubernetes` ([KUBERNETES.md](KUBERNETES.md) §3) |
 | `--help` | The header of the script |
 
 Refused flags: `--mgmt-endpoint` ("available in M8"), `--smtp URL` (a
@@ -357,6 +359,9 @@ sudo ubicloud-admin logs respirate -f
   The admin UI itself is not reachable over HTTPS yet (M3-l).
 - Never run `bin/pry`, `bundle exec` or `rake` from a checkout on this
   machine against the packaged database, and never `RACK_ENV=test`.
+- Managed Kubernetes (branch `k8s-byoh`): `sudo ubicloud-admin k8s enable`
+  (or `--kubernetes` above), then `sudo ubicloud-admin site set <site>
+  --kubernetes` ([KUBERNETES.md](KUBERNETES.md)).
 
 ---
 
@@ -460,6 +465,8 @@ Not run, or only approximated in containers:
 - Memory and disk sizing beyond the 3.5 GiB check.
 - A restore onto a second machine (OPERATIONS.md §6.3).
 - Everything on the live control plane ([MIGRATE_FROM_DEV.md](MIGRATE_FROM_DEV.md)).
+- `--kubernetes` and everything Kubernetes on a real machine
+  ([KUBERNETES.md](KUBERNETES.md) §16).
 
 **The console is not audited.** `ubicloud-admin console` writes one
 system-log line (who, when) and nothing about what was typed, unless

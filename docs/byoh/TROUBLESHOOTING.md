@@ -1,6 +1,6 @@
 # BYOH troubleshooting
 
-One Symptom | Cause | Fix catalogue for every platform, in the order things happen: control-plane install, host bring-up, allocation, VM networking, DNS, billing, upgrades, and the monitor. Each row points to the platform guide that has more detail where a platform differs.
+One Symptom | Cause | Fix catalogue for every platform, in the order things happen: control-plane install, host bring-up, allocation, VM networking, DNS, billing, upgrades, the monitor, and managed Kubernetes (§9). Each row points to the platform guide that has more detail where a platform differs.
 
 It consolidates [NETWORKING.md](NETWORKING.md) §11, the debugging playbook in the repository's `CLAUDE.md` §6, [PLATFORMS.md](PLATFORMS.md) §4 and §7, [VERIFY.md](VERIFY.md) §5 and the "Problems and solutions" tables of the [platform guides](platforms/README.md). Those pages stay the source for design detail.
 
@@ -428,3 +428,71 @@ The full procedure is in `CLAUDE.md` §8 (M1) and [VERIFY.md](VERIFY.md) §3.2 L
 | BMC discovery: "returned multiple systems; set bmc.system_id explicitly" | The BMC lists several systems | Register with `--bmc-system-id` | |
 | A BMC cannot be registered | IPMI only; only Redfish is implemented | Manage power by hand (`ipmitool`, provider panel) | Many rented servers give customers no BMC |
 | A reimage is needed | Not supported for generic hosts | Reinstall by hand, then destroy and re-register the VmHost | |
+
+---
+
+## 9. Managed Kubernetes
+
+Managed Kubernetes is on branch `k8s-byoh`. The operator and customer guide is [KUBERNETES.md](KUBERNETES.md). Every row here is derived from the code; nothing has run on a real site (UNVERIFIED until `scripts/byoh/test/real/k8s-e2e.sh` passes on AWS).
+
+**First look.**
+- `sudo ubicloud-admin k8s status` covers the service project, the monitor scope and each site's warnings.
+- `sudo ubicloud-admin run m2-checks k8s-site --location <site>` shows a site's facts, and `m2-checks k8s-cluster --cluster kc...` shows a cluster's nodes, load balancers, endpoints and billing.
+- A cluster's strand is the cluster id: `SELECT prog,label FROM strand WHERE id='<uuid>'`. The node progs are its children and their children: `SELECT prog,label,try FROM strand WHERE parent_id='<uuid>'`.
+- Pages: `SELECT summary,tag FROM page WHERE resolved_at IS NULL`.
+
+### 9.1 Turning it on
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `site set --kubernetes` says "KUBERNETES_SERVICE_PROJECT_ID is unset" or "names no project" | The service project is not set up | `sudo ubicloud-admin k8s enable` ([KUBERNETES.md](KUBERNETES.md) §3.1). Development: `bin/byoh-k8s enable --format env-rb`, add the lines to `.env.rb`, restart |
+| `site set --kubernetes` says "has no billing rate for KubernetesControlPlaneVCpu/standard, ..." | The site's rate file lacks the Kubernetes types (a site whose rates were not copied with `--rates-from`) | `sudo ubicloud-admin site rates <site> --rates-from hetzner-fsn1`, which restarts the services |
+| "... offers Kubernetes, whose nodes need the kvm tier, but its tiers are ..." | The site's policy lacks `kvm` | `site set <site> --virt-tiers kvm,...`; nodes are `standard` VMs |
+| "no host of location ... has a public or nat IPv4 pool, and every node needs one" | Nodes take `ip4_exposure: internet` | `bin/byoh-pool add` a `public` or `nat` pool ([POOL_OPERATIONS.md](POOL_OPERATIONS.md)) |
+| "the Kubernetes service network ... overlaps ..." | An explicit `--k8s-service-cidr` overlaps the underlay, overlay, `cp_source` or a pool (the default is moved to a free /16 by itself) | Another range with `--k8s-service-cidr`, or `""` for the automatic choice |
+| "warning: Kubernetes node firewalls allow SSH from CONTROL_PLANE_OUTBOUND_CIDRS, which includes 0.0.0.0/0" (a refusal with `--strict`) | The open default | Narrow it ([KUBERNETES.md](KUBERNETES.md) §3.3); only new clusters pick it up |
+| "the hostname suffix cannot change while location ... has N Kubernetes clusters" | The suffix is in those clusters' certificates | Delete the clusters first, or keep the suffix |
+| `k8s enable` refuses: the project "has member accounts" | `KUBERNETES_SERVICE_PROJECT_ID` points at a customer project | `sudo ubicloud-admin env unset KUBERNETES_SERVICE_PROJECT_ID`, then `k8s enable` creates its own |
+| `k8s status` warns "the pkgs.k8s.io signing key ... expires on 2026-12-29" or "the node pins ... were fetched on ... (N days ago)" | The release's pins are ageing ([KUBERNETES.md](KUBERNETES.md) §6) | Move to a release with refreshed pins before the date; meanwhile node creates, scale-ups and upgrades still work |
+
+### 9.2 Creating a cluster
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| The site is missing from the Kubernetes location list; the API says "Kubernetes clusters are not supported in this location. Available locations: ..." | The site does not offer Kubernetes; the project cannot see it (hidden, not granted); web has not loaded its Kubernetes rates; or no version is pinned (the UI also hides sites without one) | `bin/byoh-location show --location <site>` (`Kubernetes` line); `site grant <site> --project pj...`; `site rates` restarts the services; `k8s status` names pin problems |
+| "Kubernetes version \"v1.35\" is not supported. Available versions: ..." | Only pinned minors are offered on BYOH sites, and none once the signing key has expired | Pick a listed version; an empty list means the pins need a new release |
+| "... so 3 control-plane nodes give no high availability; use 1" | A single-host site ([KUBERNETES.md](KUBERNETES.md) §7) | Use 1, or route the ULA /64s between hosts and `site set <site> --ula-underlay operator` |
+| "... lacks room for N nodes plus one for upgrades: they need ..." | The host lacks cores, memory or free public/nat addresses for the nodes plus an upgrade node | Smaller or fewer nodes, free the host, or add pool addresses |
+| Nodes wait at "no space left on any eligible host"; the VMs show `waiting_for_capacity` | Usually disk, which the headroom check does not count; else §3 | `SELECT name, available_storage_gib FROM storage_device WHERE vm_host_id='<host uuid>' AND enabled` ([KUBERNETES.md](KUBERNETES.md) §9.4) |
+| A node's prog naps at `create_node`; page `ByohK8sClusterHost` "keeps its nodes on host vh..., which is draining; new nodes wait until it accepts VMs" | The cluster's host is not `accepting` (draining, unavailable) | Bring the host back to `accepting` (§8); the page clears itself |
+| The node prog sits at `install_node_packages` for long | The first-boot install runs (package downloads, kubeadm's image pull). It allows 45 minutes | Wait; the respirate log shows each check. Past 45 minutes the deadline pages |
+| Page `ByohK8sNodeInstall` "kubernetes node install failed on node kn..." | The install failed. The respirate log line "byoh kubernetes node install failed" carries its last 200 lines. Common causes: no egress to `pkgs.k8s.io`, the Ubuntu archive, `registry.k8s.io` or `github.com`; noble-updates no longer has the pinned kernel or containerd ("Version ... was not found"); a downloaded `.deb` whose sha256 differs from the pin; the key "expired on ..."; "the node runs kernel ..., newer than the pinned ..." | Fix egress (§4) and wait: the next check starts the install again. A vanished version, an expired key or a newer boot-image kernel needs a release with refreshed pins (KUBERNETES.md §6) |
+| Page `ByohK8sNodeInstall` "kubernetes node kn... booted kernel X, not the pinned Y" | After the install the node restarted into another kernel | Check the node's GRUB default; reboot it into the pinned kernel (the prog checks again every minute) |
+| `KubernetesNodeInitClusterFailed`, `KubernetesNodeJoinControlPlaneFailed` or `KubernetesNodeJoinWorkerFailed` page | kubeadm failed. On BYOH the nodes reach the apiserver as `<internal name>:6443` through `/etc/hosts` | On the node (`KubernetesCluster["kc..."].sshable` in the console): `grep -A3 'BEGIN Ubicloud Kubernetes endpoint' /etc/hosts`, `journalctl -u kubelet`. The private IPv4s there must be the control-plane nodes' |
+
+### 9.3 Using a cluster
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `ubi kc ... kubeconfig` says "Cluster is not ready, kubeconfig is not available yet" | The cluster has not finished creating | Wait for `display-state: running` (`ubi kc ... show`) |
+| `kubectl` times out against the kubeconfig's `server` | `--k8s-endpoint public`: the platform in front of the host does not let 443 through to the node's public address (AWS security group). `pool`: your machine cannot reach the pool network | Open 443 to the node addresses from the clients that need it (no `host_guard` before M7, so this is the operator's decision), or use `pool` from inside the site network ([KUBERNETES.md](KUBERNETES.md) §8.2) |
+| A kubeconfig that worked stops working after an upgrade or a control-plane change | No stable VIP: the old file names a control-plane VM that is gone | Download it again; the stored one is regenerated on every control-plane change ([KUBERNETES.md](KUBERNETES.md) §5.2) |
+| `x509: certificate is valid for ..., not <IP>` | The client ignores `tls-server-name` (some tools and libraries do) | Use `kubectl`, or have the operator set a hostname suffix and publish the records (§5.3) |
+| A `LoadBalancer` Service stays `<pending>` (no EXTERNAL-IP) | The sync that writes its ingress is started by the `KubernetesCluster` check in `bin/monitor`, which is off or not scoped to it; or the services load balancer is not at `wait` yet | `sudo ubicloud-admin k8s status` (the `MONITOR_RESOURCE_TYPES` line) and `status` (monitor running); `k8s enable` adds the types |
+| The Service lists the workers' addresses but does not answer | Its ports are not up: the `LoadBalancerVmPort` check is not running (as above); the platform blocks the port to the node address (`public`); or many ports exceed the host's sshd `MaxStartups` | `m2-checks k8s-cluster --cluster kc...`; open the port in front of the host; raise `MaxStartups` (§8 row above, [KUBERNETES.md](KUBERNETES.md) §3.4) |
+| Pods or nodes lose DNS after a node joins the apiserver load balancer | A control plane without the `k8s-byoh` load-balancer DNS fix (§5 row "Guest DNS broke after ...") | Upgrade the control plane, then recreate the node |
+| A PVC stays `Pending` | Normal until a pod uses it (`WaitForFirstConsumer`). Then: no worker has a free volume slot (8 per node) or enough capacity, or the claim is above `DISK_LIMIT_GB` ("exceeds maximum allowed size") | [KUBERNETES.md](KUBERNETES.md) §9.3 |
+| Nodes go `unavailable`, "Mesh connectivity issue detected" | The CSI mesh check's external endpoint is unreachable | §8 row; [KUBERNETES.md](KUBERNETES.md) §9.5 |
+| Upgrade refused: "Kubernetes v1.38 has no pinned node packages in this location" | The next minor is not pinned in this release | Wait for a release that pins it |
+| The metrics tab or API says "Metrics are not available on this site, which runs no metrics store; ..." | BYOH sites run no VictoriaMetrics | `kubectl top`; monitoring inside the cluster ([KUBERNETES.md](KUBERNETES.md) §12) |
+| A hostname-suffix name does not resolve | The operator has not published the records, or not since the last node change | `sudo ubicloud-admin k8s dns --cluster kc...` and publish the printed records |
+
+### 9.4 Operator commands
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `k8s dns` refuses: "has no Kubernetes hostname suffix, so cluster ... uses IP endpoints and needs no records" | The site uses IP endpoints | Nothing to publish; or set a suffix before the site's first cluster |
+| `k8s etcd-snapshot` refuses: "has no active control-plane node" | The cluster is creating, upgrading its only control-plane node, or broken | Retry once a control-plane node is active |
+| `k8s etcd-snapshot` refuses: "reports a N-byte snapshot, above the limit" or "has N bytes free" | The snapshot exceeds 8 GiB, or `/var/lib/ubicloud` lacks room | Free space on `/var/lib/ubicloud`; for a larger etcd, pass `--max-bytes N` (`ubicloud-admin k8s etcd-snapshot` hands it to `bin/byoh-k8s`) |
+| `k8s disable` refuses (2): "N Kubernetes clusters exist" or "locations ... offer Kubernetes" | Disabling would strand their nodes | Delete the clusters; `site set <site> --no-kubernetes` for each site it names |
+| After `k8s disable` the monitor still runs | `LoadBalancerVmPort` stays in `MONITOR_RESOURCE_TYPES`, because plain load balancers need it | Remove it with `env set MONITOR_RESOURCE_TYPES` if no load balancer needs it ([KUBERNETES.md](KUBERNETES.md) §13) |

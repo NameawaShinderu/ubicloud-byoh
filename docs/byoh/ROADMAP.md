@@ -66,6 +66,7 @@ Readers: operators who run the platform and developers who build it.
 | Firewall, LB, private subnets | Code exists (upstream) | LB membership change dropped DNS SNAT (`prog/vnet/update_load_balancer_node.rb`; fixed on `k8s-byoh` for BYOH hosts); private networking on ULA hosts likely broken (UNVERIFIED live) |
 | Capacity | 2-3 standard-2 VMs per m8i | Accounting causes in [COMPUTE.md §1](COMPUTE.md) |
 | Console | `serial.log` written on the host only (`rhizome/host/lib/vm_setup.rb:788`) | No UI, API or CLI |
+| Managed Kubernetes | Built on branch `k8s-byoh` (MK below): clusters, node pools, kubeconfig, Services, volumes, upgrades from the UI, API and `ubi kc` | Not run on a real site (UNVERIFIED); single host per cluster on ULA sites; no stable VIP ([KUBERNETES.md](KUBERNETES.md)) |
 
 ### 2.3 Commits on `byoh-driver` so far
 
@@ -105,6 +106,7 @@ Full per-commit detail: [PLATFORMS.md §3](PLATFORMS.md).
 | B. Easy-deploy foundations | M3 packaged control plane, M4 one-command site and host + preflight | Systemd, production mode, real locations in the CLI, preflight. |
 | C. Flexible tier | M5 | Core user ask (custom shapes, overcommit groundwork). |
 | D. Console and access | M6 | User ask; needs no Cloud Hypervisor change for its first phases. |
+| K. Managed Kubernetes (side track) | MK (branch `k8s-byoh`) | The user's "Kubernetes like EKS" ask: upstream's managed Kubernetes made to run on BYOH sites without Ubicloud's blob storage or DNS, within today's networking. Its limits are what M7, M9, M10 and M12 lift. |
 | V. Virtualization ladder (side track) | MV (built on branch `no-kvm`) and MV-P (branch `pvm-build`), both merged into `byoh-driver` | "Fast first, fall back only when needed": detect what a machine can virtualize, refuse fixable machines with the per-platform fix, and offer opt-in experimental tiers (system containers, QEMU TCG and PVM) where KVM cannot exist. Built in parallel with M4 and merged after it. |
 | E. The rest | M7 host security + verification, M8 management overlay, M9 usage and monitoring, M10 private networking, M11 balloon/resize + interactive console, M12 images/backups/move + releases | Production hardening and OpenStack-gap features. |
 
@@ -228,6 +230,17 @@ Not done in M0:
 | Gates | Spec gate green with U1 goldens unchanged (kvm, the QEMU-GPU path, container and emulated). L4-T1 (`pvm-go-no-go.sh`) **GO** on AWS m6i.large: CPU 87%, memory 95-100%, syscalls 47%, fork+exec 32% of the host, recovery-check pass. L4-T2 (`pvm-e2e.sh` on an m6i.2xlarge: host add, VMs, lifecycle, reboots, a power cycle, guest-pin rollout, refusals, stock return, delete, billing, teardown) **passed** in run pvm1 (2026-10-17, VERIFY.md §8), except the guest-pin rollout (NOT RUN, UNVERIFIED): CPU 97%, memory about 100%, ubiblk 4k random I/O 93% of the host. |
 | Customer can | In a hidden location whose operator offers `pvm` and grants the project: create `pvm-*` VMs (`ubuntu-noble`) with VM isolation on cloud instances without nested virtualization. |
 
+#### MK. Managed Kubernetes on BYOH sites (branch `k8s-byoh`) [CODE DONE 2026-10-22; real run UNVERIFIED]
+
+| Item | Detail |
+|---|---|
+| Scope | Upstream's managed Kubernetes on BYOH sites, KVM tier. Opt-in per control plane (`ubicloud-admin k8s enable`, `install.sh --kubernetes`: the non-billable service project, `KUBERNETES_BYOH_ONLY`, a scoped `bin/monitor` via `MONITOR_RESOURCE_TYPES`) and per site (`site set --kubernetes`, `location.byoh_kubernetes`: endpoint `public`/`pool`, hostname suffix, Service network). Nodes boot `ubuntu-noble` and install sha256-pinned packages on first boot (`lib/byoh_k8s_pins.rb`, shipped repository key). The apiserver name is in every node's `/etc/hosts` and in the certificates; the kubeconfig names a current control-plane VM with `tls-server-name`; optional operator DNS suffix with `k8s dns`. Service ingress is the workers' addresses. Clusters stay on one host on ULA sites, with one control-plane node and a headroom check. Service and pod networks never overlap the site's networks. Local etcd snapshots and `k8s etcd-snapshot` into the backups. Billing through the rates overlay. Two fixes on the way: the load-balancer DNS SNAT (M7) and the namespace ULA return route (M10). |
+| Docs | [KUBERNETES.md](KUBERNETES.md); [TROUBLESHOOTING.md](TROUBLESHOOTING.md) §9; [OPERATIONS.md](OPERATIONS.md) §9.1, §11; [NETWORKING.md](NETWORKING.md) §4.7, §7.4, §7.5 |
+| Key files | `lib/byoh_k8s_{admin,pins}.rb`, `lib/byoh_kubernetes_{profile,placement}.rb`, `lib/monitor_scope.rb`, `migrate/20261021_byoh_kubernetes.rb`, `migrate/20261022_byoh_kubernetes_{service_cidr,single_host}.rb`, `prog/kubernetes/{provision_kubernetes_node,kubernetes_cluster_nexus,kubernetes_node_nexus}.rb`, `model/kubernetes/kubernetes_cluster.rb`, `lib/kubernetes/client.rb`, `rhizome/kubernetes/{lib,bin}/` (first-boot install, `sync-hosts-entry`, `etcd-snapshot`), `scripts/byoh/test/real/k8s-e2e.sh` |
+| Gates | Spec gate green, U1 unchanged for non-BYOH clusters. `k8s-e2e.sh` on AWS (aws-e2e role `k8s`, m8i.4xlarge): create, kubeconfig, nodes Ready, a deployment, a Service through the load balancer, a PVC, upgrade, scale, etcd snapshot, billing, delete. NOT RUN yet. |
+| Customer can | In a site that offers it: create clusters, download a kubeconfig, run workloads with `LoadBalancer` Services and node-local volumes, scale node pools, upgrade one minor at a time, delete. |
+| Limits | Single host per cluster on ULA sites (M10); no stable VIP and a non-expiring admin token (M7); node-local volumes; local etcd snapshots only and node installs on first boot (M12); no metrics charts (M9); `kvm` hosts only ([KUBERNETES.md](KUBERNETES.md) §15). |
+
 #### M5. Flexible tier (CMP-P1) [PLANNED M5]
 
 | Item | Detail |
@@ -278,13 +291,13 @@ Not done in M0:
 | Docs | [COMPUTE.md §7, §10, §12 Phase 2](COMPUTE.md); §6.7 E5 |
 | Key files | `rhizome/host/bin/usage-probe`, `rhizome/host/bin/setup-node-exporter`, `prog/vm/host_usage_monitor.rb`, `model/vm_host.rb` (`perform_health_checks`), `views/vm/overview.erb`, `lib/victoria_metrics/client.rb:63` |
 | Gates | Monitor runs 7 days on AWS and Proxmox with no false `unavailable`. |
-| Customer can | See CPU, memory and disk usage graphs per VM; usage-based alerts. |
+| Customer can | See CPU, memory and disk usage graphs per VM; usage-based alerts. Kubernetes cluster metrics charts, which need a VictoriaMetrics store (KUBERNETES.md §12). |
 
 #### M10. Private networking that works on every host (NET-P4, NET-P5) [PLANNED M10]
 
 | Item | Detail |
 |---|---|
-| Scope | Netns ULA route (same-host VM-to-VM; built on `k8s-byoh`, NETWORKING §7.4, UNVERIFIED live); new host-gated guest-IPv6-off flag (not `ipv6_disabled`); co-location for `ula_underlay: none`; WireGuard underlay mesh with computed guest MTU (about 1320-1360); IPv6 GUA spikes (AWS /80, GCP /96). |
+| Scope | Netns ULA route (same-host VM-to-VM; built on `k8s-byoh`, NETWORKING §7.4, UNVERIFIED live); lifting the Kubernetes single-host rule (`ByohKubernetesPlacement`: with `ula_underlay: mesh` working, clusters may spread and run 3 control-plane nodes); new host-gated guest-IPv6-off flag (not `ipv6_disabled`); co-location for `ula_underlay: none`; WireGuard underlay mesh with computed guest MTU (about 1320-1360); IPv6 GUA spikes (AWS /80, GCP /96). |
 | Docs | [NETWORKING.md §7, §14.5, §14.6](NETWORKING.md) |
 | Gates | Two-host private-subnet ping/iperf on AWS and Proxmox; `tracepath` MTU check. |
 | Customer can | Run multi-VM apps over private networks across hosts. |
@@ -301,7 +314,7 @@ Not done in M0:
 
 | Item | Detail |
 |---|---|
-| Scope | ubiblk v0.4.2; port upstream machine images (`machine-image` API, `assemble_from_url`, `assemble_from_vm`) with an operator-supplied S3 store (e.g. MinIO); offline scheduled backups; port `MoveVm` with explicit shape fields; rebalance page; G5 → storage ratio 3.0. E4: release workflow, `ubicloud-admin upgrade` / `--rollback`, rolling rhizome. BUILD: spread group (`host_exclusion_filter`), zone label (`data_center`), full `#cloud-config` with a higher limit, `dns_servers` location field, rescue boot. |
+| Scope | ubiblk v0.4.2; port upstream machine images (`machine-image` API, `assemble_from_url`, `assemble_from_vm`) with an operator-supplied S3 store (e.g. MinIO); offline scheduled backups; port `MoveVm` with explicit shape fields; rebalance page; G5 → storage ratio 3.0. E4: release workflow, `ubicloud-admin upgrade` / `--rollback`, rolling rhizome. BUILD: spread group (`host_exclusion_filter`), zone label (`data_center`), full `#cloud-config` with a higher limit, `dns_servers` location field, rescue boot. Kubernetes: `kubernetes-vX_Y` machine images in that store (nodes then skip the first-boot install), and etcd backups to it through upstream's `EtcdBackupNexus` in place of local snapshots only. |
 | Gates | v0.1 → v0.2 upgrade on a canary with 3 VMs; image import → VM boot; backup → restore on another host; MoveVm of a stopped VM. |
 | Customer can | Import images, save a stopped VM as an image, schedule backups, spread VMs; operators evacuate hosts and upgrade with one command. |
 
@@ -577,6 +590,7 @@ How to read it: **Rec** = ALREADY (ship as is), PLANNED (a design covers it), BU
 | Placement / overcommit | None: hugepages 1:1, whole-core slices, full disk reservation | CMP-P0 fixes; CMP-P1 ratios; dedicated is disjoint, not exclusive; `flexpool.slice` naming; `kind='vm'` filters | PLANNED | Operator ratios; customers see tiers | **1** | M0, M5, M11 |
 | Host aggregates / AZs | Every BYOH host in hetzner-fsn1 (`prog/vm/host_nexus.rb:6`) | NET-P1 one Location per site; CMP-P1 `capacity_profile`; billing rows per location (`lib/billing_rate.rb:14`); Postgres on BYOH UNVERIFIED | PLANNED; BUILD zone label | Region picker; zone label | 2 | M2, M12 |
 | Ironic | Operator onboarding via `register-byoh-host` + Redfish | Host preflight PF1-PF21 | SKIP (customer) / PLANNED (preflight) | `host add` | 1 | M4 |
+| Magnum (Kubernetes) | [BUILT on `k8s-byoh`] upstream's managed Kubernetes on BYOH sites, KVM tier: UI, API, `ubi kc`; UNVERIFIED on a real site | Multi-host clusters (M10), a stable VIP and token rotation (M7), machine images and etcd backups (M12) | BUILT, real run pending | "Kubernetes" page, `ubi kc` | **1** | MK, M7, M10, M12 |
 
 ### 5.7 Notes
 

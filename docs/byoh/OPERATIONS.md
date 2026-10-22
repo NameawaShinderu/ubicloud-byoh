@@ -23,6 +23,7 @@ containers); nothing here has run on a real machine yet (UNVERIFIED).
 | 8 | The 2027-01-01 audit-partition deadline |
 | 9 | Monitor |
 | 10 | Disk layout |
+| 11 | Managed Kubernetes (`k8s`) |
 
 ---
 
@@ -92,6 +93,7 @@ timer never races a restore, an install or a release switch.
 | `logs ...` | §1 |
 | `account create --email E [--name N] [--project P] [--password-stdin\|--password-file F]`, `account list` | §5 |
 | `run TOOL [ARGS...]` | `byoh-location`, `byoh-pool`, `byoh-host`, `register-byoh-host`, `byoh-config-check`, `production_check`, `create_prod_admin_account LOGIN`, `m2-checks` (the database checks of the M2 and M4 gates, [VERIFY.md](VERIFY.md)) in the release as `ubicloud`. Input files (`--pool-file`, `--ssh-key`, `--registration-key`, `--external-map`, `--password-file`, `--snapshot`) are copied for it; `--out F` comes back to you (0600). `--bmc-password` in any spelling is refused |
+| `k8s enable\|disable [--no-restart]`, `k8s status`, `k8s dns --cluster kc...`, `k8s etcd-snapshot --cluster kc... [--keep N]` | Managed Kubernetes (branch `k8s-byoh`), §11 |
 | `console [-e CODE\|-e -]` | §3 |
 | `release list\|check\|migrate\|use\|prune` | §7 |
 
@@ -305,6 +307,7 @@ groups to operators, or configure SMTP.
 | `<TS>/manifest.json` | Version, rev, applied migrations, sha256 of each file, a fingerprint of the column key |
 | `secrets/<TS>.age` | A tar of `/etc/ubicloud` (env with every secret, TLS key, tunnel token, backup settings), encrypted with age to `/etc/ubicloud/backup-recipients` |
 | `KEYS-README.txt` | Written at install: what each file is and where the key must live |
+| `<TS>/etcd-snapshots.tar.age` | Only when `k8s etcd-snapshot` has pulled snapshots (§11): a tar of `/var/lib/ubicloud/etcd-snapshots`, encrypted to the backup recipients like the secrets (skipped, with a warning, without one). `restore` does not restore it; restoring etcd is manual ([KUBERNETES.md](KUBERNETES.md) §10) |
 | `pre-migration-<UTC>.dump` | Left by `migrate-from-dev.sh copy-db`; never pruned |
 
 `TS` is UTC, such as `20261014T031512Z`. A backup is written to
@@ -819,7 +822,7 @@ The scoped monitor has not run against a real cluster (UNVERIFIED);
 | `/opt/ubicloud/releases/<v>` | root | One per release (gems, assets) | `release prune --keep N` |
 | `/opt/ubicloud/current`, `previous` | root | — | Symlinks |
 | `/etc/ubicloud/` | root | — | `env` (0600), `backup.conf`, `backup-recipients`, `front.conf`, `tls/`, `cloudflared.token`, `env.before-restore-*` |
-| `/var/lib/ubicloud/` | ubicloud | Little | `var/` (CA bundles), `billing_rates.d/`, `release-hold` during a held downgrade |
+| `/var/lib/ubicloud/` | ubicloud | Little; `etcd-snapshots/` with the pulled snapshots | `var/` (CA bundles), `billing_rates.d/`, `release-hold` during a held downgrade, `etcd-snapshots/<cluster>/` (0700, newest N per cluster, §11) |
 | `/var/lib/postgresql/16/main` | postgres | The database, plus `ubicloud_prev_*` copies | Drop old copies (`status` warns) |
 | `/var/backups/ubicloud` | root | One database dump per day | §6.1; prune by hand |
 | `/var/log/journal` | root | Service logs | journald's own cap |
@@ -828,3 +831,45 @@ The scoped monitor has not run against a real cluster (UNVERIFIED);
 | `/usr/local/bin/ubicloud-admin`, `/etc/systemd/system/ubicloud*`, `/etc/caddy/Caddyfile` | root | — | Written from the current release |
 
 Disk sizing for a busy control plane is UNVERIFIED.
+
+---
+
+## 11. Managed Kubernetes (branch `k8s-byoh`)
+
+The full guide is [KUBERNETES.md](KUBERNETES.md); this is the
+command reference. Nothing here has run against a real cluster
+(UNVERIFIED).
+
+| Command | Does |
+|---|---|
+| `k8s enable [--no-restart]` | Creates or reuses the service project `ubicloud-kubernetes-service` (not billable, no member accounts), writes `KUBERNETES_SERVICE_PROJECT_ID`, `KUBERNETES_BYOH_ONLY=true` and `MONITOR_RESOURCE_TYPES` (adding `LoadBalancerVmPort,KubernetesCluster,KubernetesNode`), enables `ubicloud-monitor`, restarts `ubicloud.target` and starts the monitor. Idempotent: a run that changes nothing restarts nothing. When web does not come back, the old env file returns. `install.sh --kubernetes` runs it |
+| `k8s status` | `bin/byoh-k8s status` plus the monitor line of `status`: service project, `KUBERNETES_BYOH_ONLY`, monitor scope, each site that offers Kubernetes with its warnings (rates, pools, overlaps, pins, key expiry). Exits 1 on a fail |
+| `k8s disable [--no-restart]` | Refuses (2) while a cluster exists or a site offers Kubernetes. Otherwise removes the two Kubernetes keys and the monitor types `KubernetesCluster` and `KubernetesNode`; `LoadBalancerVmPort` and `Type:metrics` entries stay (with no type left the key goes, and the monitor is disabled and stopped). Keeps the project |
+| `k8s dns --cluster kc... [--format zone\|json] [--ttl SECONDS]` | The A records of a cluster in a site with a hostname suffix ([KUBERNETES.md](KUBERNETES.md) §5.3) |
+| `k8s etcd-snapshot --cluster kc... [--keep N] [--max-bytes N]` | A fresh etcd snapshot from a BYOH cluster's control-plane node, checked and copied to `/var/lib/ubicloud/etcd-snapshots/<cluster>/` (newest N, default 24), which the next backup encrypts (§6.1). Holds the backup lock |
+
+Per site, through `site` (`bin/byoh-location`): `site set NAME
+--kubernetes|--no-kubernetes`, `--k8s-endpoint public|pool`,
+`--k8s-hostname-suffix NAME`, `--k8s-service-cidr CIDR` and `--strict`
+([KUBERNETES.md](KUBERNETES.md) §3.2). `site set` restarts nothing.
+Read-only checks: `run m2-checks k8s-site --location NAME` and `run
+m2-checks k8s-cluster --cluster kc...`.
+
+Development layout: `packaging/bin/ubicloud-admin --dev k8s enable` and
+`disable` print the `.env.rb` lines and change nothing else (the project
+is still created); `etcd-snapshot` then also needs `--dir DIR`.
+
+Day 2:
+- **Pins.** A release pins the Kubernetes packages, the kernel and the
+  repository key (`lib/byoh_k8s_pins.rb`). The key expires on 2026-12-29
+  and noble-updates drops superseded kernels, so `status` warns ahead;
+  move to a release with refreshed pins before node installs start failing
+  ([KUBERNETES.md](KUBERNETES.md) §6).
+- **`CONTROL_PLANE_OUTBOUND_CIDRS`.** Narrow it before the first cluster
+  (node firewalls are written at create time): `env set
+  CONTROL_PLANE_OUTBOUND_CIDRS`.
+- **etcd.** Schedule `k8s etcd-snapshot` for clusters that matter, for
+  example from root's crontab; copy the backups off the machine (§6.1).
+- **Monitor.** The scoped monitor leaves the host checks off (§9.1); a
+  host failure is still not noticed until M9.
+

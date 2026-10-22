@@ -364,7 +364,7 @@ Bare strings and `{cidr}` keep their current meaning (`routed`/`public`) **for e
 | Postgres hostname, connection string, A record | `public_ip4`. Replication stays on role A. `internal` gets no public A record and a warning. |
 | LB DNS (`prog/vnet/load_balancer_nexus.rb:157-198`) | Members' `public_ip4`/`public_ip6`. |
 | LB certificates for `internal` | **Technically possible.** DNS-01 writes the challenge into Ubicloud's own `dns_zone` (`prog/vnet/cert_nexus.rb:44-45`) and does not depend on the VM addresses being public. Whether to offer them is a product choice. **OPEN** |
-| MinIO / VictoriaMetrics / k8s SANs and DNS | `public_ip4`. Intra-cluster hosts stay on role A or private IPs. |
+| MinIO / VictoriaMetrics / k8s SANs and DNS | `public_ip4`. Intra-cluster hosts stay on role A or private IPs. BYOH Kubernetes (`k8s-byoh`, §7.5): the kubeconfig names a control-plane VM's `public_ip4` (`--k8s-endpoint public`) or pool `ip4` (`pool`) with `tls-server-name`, so no IP SAN is needed; Service ingress lists the workers' addresses the same way. |
 | Billing (`prog/vm/metal/nexus.rb:226-231`) | `resource_name` = `public_ip4`. No IPv4 record for `internal`. Rates come from the shipped `config/billing_rates/*.yml` plus the overlay directory `BILLING_RATES_EXTRA_DIR` (`lib/billing_rate.rb`), where `bin/byoh-location rates` writes `<location>.yml` with fixed UUIDv5 ids. There is no `config/billing_rates.yml` (M2, C7). `BillingRate.from_resource_properties(...)["id"]` raises NoMethodError when the location has no row, so **every** resource type and family (VmVCpu per family, VmStorage, IPAddress, and so on) needs a row per BYOH location before the first VM. |
 | Abuse lookup (`Vm.from_ips`, `clover_admin.rb:975`) | matches `ip` OR `external_ip` |
 | Admin VmHost page | pools with delivery, exposure, external, reserved, allocated VM, last check |
@@ -492,6 +492,7 @@ Postgres and k8s internal firewalls allow `Config.control_plane_outbound_cidrs` 
 - It is **one global setting** (`config.rb:120`, default `0.0.0.0/0,::/0`), not per location.
 - A CP serving AWS (`onhost`, underlay /32), Proxmox (another underlay) and Hetzner (public egress) must list **the union** of all its source addresses: every location's `cp_source_cidrs`, plus the public egress IP for `cp_reach: public` sites.
 - [PLANNED P1] Preflight warns while it is `0.0.0.0/0`, and warns when a location's `cp_source_cidrs` is missing from it. A per-location value is a possible later change. **OPEN**
+- [BUILT on `k8s-byoh`] `byoh-location set --kubernetes` warns while it holds `0.0.0.0/0` or `::/0`, and refuses with `--strict`. Kubernetes node firewalls copy it at cluster create, so a later change reaches new clusters only ([KUBERNETES.md](KUBERNETES.md) §3.3).
 
 ---
 
@@ -573,6 +574,33 @@ What is built:
 **Why Kubernetes needs it.** ubicni gives each node's pods half of the node VM's `ephemeral_net6`, so pod IPv6 between nodes and node-to-node IPv6 depend on this route.
 
 **Live checks (UNVERIFIED, AWS k8s-e2e):** from a VM on the host, `ping -6 <second VM's ephemeral ULA>::2` (a VM on the same host) answers; from inside one VM's namespace, `ip netns exec <ns_a> ping -6 -I <ns_a clover address> <ns_b clover address>` answers (clover to clover); `ip -n <ns> -6 route` shows the `ula48` route. Host to VM over IPv6 is not expected to work (above).
+
+
+### 7.5 Kubernetes clusters [BUILT on `k8s-byoh`; UNVERIFIED live]
+
+How upstream's managed Kubernetes fits this contract on BYOH sites. The operator guide is [KUBERNETES.md](KUBERNETES.md).
+
+**Placement follows §7.3.** Nodes reach each other over the cluster's private subnet, which on ULA hosts works only between VMs that share a host, or across hosts whose ULA /64s the operator routes. `ByohKubernetesPlacement.single_host?` is true for a BYOH location with at least one ULA host and `ula_underlay` other than `operator`. There, every node of a cluster goes on the host of its first control-plane node, and one control-plane node is the limit. The decision is stored per cluster (`kubernetes_cluster.byoh_single_host`). `mesh` counts as not routed until M10 builds it.
+
+**IPv4 networks.**
+
+| Network | Value | Kept apart from |
+|---|---|---|
+| Pod network (the cluster's private subnet) | A /16 from `overlay_ipv4_cidrs`, else upstream's private ranges | The Service network, `underlay_cidrs`, `cp_source_cidrs`, every pool of the location, upstream's banned ranges, the project's other subnets there |
+| Service network | `byoh_kubernetes.service_cidr4`, default `10.96.0.0/12`, or the first free /16 of `10.96.0.0/12`, `172.16.0.0/12`, `10.0.0.0/8`, `192.168.0.0/16` when the default overlaps; recorded per cluster (`kubernetes_cluster.byoh_service_cidr4`); cluster DNS at its tenth address | `underlay_cidrs`, `overlay_ipv4_cidrs`, `cp_source_cidrs`, the pools; `byoh-location set` refuses later profile or pool changes that would overlap an existing cluster's Service network |
+
+A Service address that overlapped the underlay would hide that underlay address from every pod. That is why the AWS underlay `10.98.0.0/16`, which lies inside kubeadm's `10.96.0.0/12`, gets a different Service network.
+
+**Addresses customers use.** Every node takes a `public` or `nat` pool address (`ip4_exposure: internet`). With the location's `endpoint`:
+- `public`: the kubeconfig and Service ingress name the node's `public_ip4`, the EIP on AWS;
+- `pool`: they name its pool `ip4`.
+
+The apiserver load balancer listens on 443 on each control-plane VM and forwards to 6443. Nodes do not use it: they reach `<internal name>:6443` through a per-node `/etc/hosts` block of the control-plane nodes' private IPv4s. The services load balancer opens each Service port on every worker VM. Neither needs a `dns_zone`: an optional operator suffix is stored as `custom_hostname`, and `k8s dns` prints the records to publish.
+
+**Data path.**
+- **DNS SNAT.** The load-balancer NAT rebuild keeps the port-53 SNAT on BYOH hosts (§4.7). Without it, the first apiserver load-balancer update would break guest DNS before the node install runs `apt-get`.
+- **Pod IPv6.** ubicni gives each node's pods half of the node's `ephemeral_net6`, so pod IPv6 between same-host nodes depends on §7.4.
+- **Ingress.** There is no data-plane ingress filter before `host_guard` (M7). With `endpoint public` the platform in front of the host decides whether 443 and the Service ports reach the nodes.
 
 ---
 
@@ -993,6 +1021,7 @@ The console is no longer part of the compute phases (COMPUTE.md points here and 
 - RFC1918 SNAT exemption.
 - Load-balancer membership changes drop the DNS SNAT rules (§4.7; fixed for BYOH hosts on `k8s-byoh`).
 - Private networking with ULA is likely broken.
+- BYOH Kubernetes clusters stay on one host on ULA sites without `ula_underlay: operator` (§7.5, `k8s-byoh`).
 - No browser console, no serial log, no way for customers to reach a VM without a public IP.
 - No SSH host key is pinned anywhere (V6).
 
@@ -1017,6 +1046,7 @@ The console is no longer part of the compute phases (COMPUTE.md points here and 
 - The exact mesh MTU.
 - Turning AWS src/dst check back on for `fabric` on the live host.
 - BYOH locations offering Postgres (`Location.postgres_locations`).
+- Everything in §7.5 (BYOH Kubernetes networking) on a real host.
 - GCP and Azure behaviour as a whole.
 - `--serial socket=` on CH 35.1/46.0; puma hijack under Unreloader.
 
