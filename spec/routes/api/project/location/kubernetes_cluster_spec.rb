@@ -165,6 +165,22 @@ RSpec.describe Clover, "kubernetes-cluster" do
         expect(JSON.parse(last_response.body)["name"]).to eq(kc.name)
       end
 
+      it "shows the endpoints of a BYOH cluster" do
+        location = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME,
+          byoh_network: {}, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+        load_k8s_rates("byoh-1")
+        pin_k8s_versions(Option.selectable_kubernetes_versions.first)
+        byoh_kc = Prog::Kubernetes::KubernetesClusterNexus.assemble(name: "byoh-kc", version: Option.selectable_kubernetes_versions.first, cp_node_count: 1, project_id: project.id, location_id: location.id).subject
+
+        get "/project/#{project.ubid}/location/byoh-1/kubernetes-cluster/byoh-kc"
+        expect(last_response.status).to eq(200)
+        expect(JSON.parse(last_response.body).slice("api_server_endpoint", "services_endpoints")).to eq("api_server_endpoint" => nil, "services_endpoints" => [])
+
+        get "/project/#{project.ubid}/location/#{kc.display_location}/kubernetes-cluster/#{kc.name}"
+        expect(JSON.parse(last_response.body).keys).not_to include("api_server_endpoint", "services_endpoints")
+        expect(byoh_kc.byoh_services_endpoints).to eq []
+      end
+
       it "not found" do
         get "/project/#{project.ubid}/location/#{kc.display_location}/kubernetes-cluster/not-exists-cluster"
 

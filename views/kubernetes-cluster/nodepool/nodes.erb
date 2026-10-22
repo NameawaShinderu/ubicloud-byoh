@@ -5,6 +5,9 @@
 # node, since a nodepool must always keep at least one node.
 node_retirable = @kn.strand.label == "wait" && @kn.node_count > 1
 
+# A node on a BYOH site shows the address customers reach it at.
+byoh = @kc.location.byoh?
+
 nodes =
   @kn.nodes_dataset.eager(vm: [:assigned_vm_address, :strand, :semaphores]).all.map do |node|
     vm = node.vm
@@ -23,7 +26,7 @@ nodes =
           )
         end
       end
-    { name: vm.name, state: vm.display_state, hostname: vm.ip4_string, retire: }
+    { name: vm.name, state: vm.display_state, hostname: byoh ? vm.public_ip4_string : vm.ip4_string, retire: }
   end
 
 headers = %w[Name State Hostname]

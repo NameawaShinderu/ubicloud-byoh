@@ -12,7 +12,15 @@
 ]
 
 if %w[running upgrading].freeze.include?(@kc.display_state)
-  data.push(["Service URL", @kc.services_lb.hostname, { copyable: true }]) # TODO: Assign LB to a column properly
+  if @kc.location.byoh?
+    # BYOH sites run no Ubicloud DNS: the addresses, or the names under
+    # the location's hostname suffix (docs/byoh/KUBERNETES.md).
+    data.push(["API Endpoint", @kc.byoh_api_server_url || "Waiting for a control plane address...", { copyable: true }])
+    services_endpoints = @kc.byoh_services_endpoints
+    data.push(["Service Endpoints", services_endpoints.empty? ? "Waiting for a worker address..." : services_endpoints.join(", "), { copyable: true }])
+  else
+    data.push(["Service URL", @kc.services_lb.hostname, { copyable: true }]) # TODO: Assign LB to a column properly
+  end
 end
 
 if @kc.kubeconfig

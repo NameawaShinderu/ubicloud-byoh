@@ -30,6 +30,27 @@ class Kubernetes::Client
     svc.dig("status", "loadBalancer", "ingress")&.first&.dig("hostname").to_s.empty?
   end
 
+  # On a BYOH location a Service is reached on the services load
+  # balancer's suffix name or on the worker VMs' addresses
+  # (KubernetesCluster#byoh_services_endpoints). Ubicloud's own
+  # load balancer hostname resolves nowhere there.
+  def byoh?
+    @kubernetes_cluster.location.byoh?
+  end
+
+  def byoh_desired_ingress
+    key = @load_balancer.custom_hostname ? "hostname" : "ip"
+    @kubernetes_cluster.byoh_services_endpoints.map { {key => it} }
+  end
+
+  # Compares only the ip and hostname of each entry, as a set: the
+  # apiserver adds ipMode to ip entries and keeps the order it was given,
+  # so neither may make a synced Service look outdated.
+  def load_balancer_ingress_outdated?(svc, desired)
+    current = (svc.dig("status", "loadBalancer", "ingress") || []).map { it.slice("ip", "hostname") }
+    current.to_set != desired.to_set
+  end
+
   def kubectl(cmd, **)
     output = @session.exec!(NetSsh.combine("sudo kubectl --kubeconfig=/etc/kubernetes/admin.conf --request-timeout=30s", cmd), **)
     raise output if output.exitstatus != 0
@@ -59,10 +80,14 @@ class Kubernetes::Client
   end
 
   def set_load_balancer_hostname(svc, hostname)
+    set_load_balancer_ingress(svc, [{"hostname" => hostname}])
+  end
+
+  def set_load_balancer_ingress(svc, ingress)
     patch_data = JSON.generate({
       "status" => {
         "loadBalancer" => {
-          "ingress" => [{"hostname" => hostname}],
+          "ingress" => ingress,
         },
       },
     })
@@ -92,6 +117,12 @@ class Kubernetes::Client
 
     return unless @load_balancer.strand.label == "wait"
 
+    if byoh?
+      desired = byoh_desired_ingress
+      svc_list.each { |svc| set_load_balancer_ingress(svc, desired) if load_balancer_ingress_outdated?(svc, desired) }
+      return
+    end
+
     svc_list.each { |svc| set_load_balancer_hostname(svc, @load_balancer.hostname) }
   end
 
@@ -118,6 +149,11 @@ class Kubernetes::Client
 
     extra_ports, missing_ports = @kubernetes_cluster.port_diff_for_lb(@load_balancer, lb_desired_ports(svc_list))
     return true unless extra_ports.empty? && missing_ports.empty?
+
+    if byoh?
+      desired = byoh_desired_ingress
+      return svc_list.any? { |svc| load_balancer_ingress_outdated?(svc, desired) }
+    end
 
     svc_list.any? { |svc| load_balancer_hostname_missing?(svc) }
   end

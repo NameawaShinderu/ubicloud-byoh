@@ -4342,6 +4342,10 @@ components:
     KubernetesCluster:
       type: object
       properties:
+        api_server_endpoint:
+          description: URL customers reach the Kubernetes API server at. Present only for clusters in BYOH locations, which run no Ubicloud DNS; null until a control plane node has an address.
+          type: string
+          nullable: true
         cp_node_count:
           description: Number of control plane nodes
           type: integer
@@ -4372,6 +4376,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/KubernetesNodepool'
+        services_endpoints:
+          description: Addresses or host names LoadBalancer Services are reached at. Present only for clusters in BYOH locations.
+          type: array
+          items:
+            type: string
         services_load_balancer_url:
           description: Services
           type: string

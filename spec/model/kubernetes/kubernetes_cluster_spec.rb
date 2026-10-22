@@ -307,6 +307,36 @@ RSpec.describe KubernetesCluster do
         expect(byoh_kc.reload.client_endpoint_ip).to eq "203.0.113.5"
       end
 
+      it "gives customers the apiserver URL once a control-plane VM has an address, or the suffix name" do
+        expect(byoh_kc.byoh_api_server_host).to be_nil
+        expect(byoh_kc.byoh_api_server_url).to be_nil
+        api_lb
+        node = cp_node("10.0.0.5", 30)
+        expect(byoh_kc.reload.byoh_api_server_url).to be_nil
+        net4(node, "198.51.100.5")
+        expect(byoh_kc.reload.byoh_api_server_url).to eq "https://198.51.100.5:443"
+        api_lb.update(custom_hostname: "byoh-kc-apiserver-abcde.k8s.example.com")
+        expect(byoh_kc.reload.byoh_api_server_url).to eq "https://byoh-kc-apiserver-abcde.k8s.example.com:443"
+      end
+
+      it "lists the worker addresses, or the suffix name, as the services endpoints" do
+        expect(byoh_kc.byoh_services_endpoints).to eq []
+        services_lb = LoadBalancer.create(private_subnet_id: byoh_kc.private_subnet_id, name: byoh_kc.services_load_balancer_name, health_check_endpoint: "/", project_id: project.id)
+        byoh_kc.update(services_lb_id: services_lb.id)
+        nodepool = Prog::Kubernetes::KubernetesNodepoolNexus.assemble(name: "np", node_count: 3, kubernetes_cluster_id: byoh_kc.id).subject
+        net4(cp_node("10.0.0.5", 30), "198.51.100.5")
+        cp_node("10.0.1.4", 25, nodepool:)
+        AssignedVmAddress.create(dst_vm_id: cp_node("10.0.1.3", 20, nodepool:).vm_id, ip: "10.98.1.30", external_ip: "203.0.113.30")
+        AssignedVmAddress.create(dst_vm_id: cp_node("10.0.1.2", 10, nodepool:).vm_id, ip: "10.98.1.20", external_ip: "203.0.113.20")
+        expect(byoh_kc.reload.byoh_services_endpoints).to eq ["203.0.113.20", "203.0.113.30"]
+        byoh_kc.location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true, "endpoint" => "pool"}))
+        expect(byoh_kc.reload.byoh_services_endpoints).to eq ["10.98.1.20", "10.98.1.30"]
+        byoh_kc.location.update(byoh_kubernetes: nil)
+        expect(byoh_kc.reload.byoh_services_endpoints).to eq ["203.0.113.20", "203.0.113.30"]
+        services_lb.update(custom_hostname: "byoh-kc-services-abcde.k8s.example.com")
+        expect(byoh_kc.reload.byoh_services_endpoints).to eq ["byoh-kc-services-abcde.k8s.example.com"]
+      end
+
       describe "#generate_kubeconfig" do
         let(:admin_config) {
           <<~YAML

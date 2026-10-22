@@ -125,6 +125,30 @@ class KubernetesCluster < Sequel::Model
     (up + others).lazy.filter_map { profile.client_ip4(it) }.first
   end
 
+  # The host customers reach the apiserver load balancer on, port 443,
+  # on a BYOH location: the suffix name, or a control-plane VM's address.
+  # Nil while neither exists.
+  def byoh_api_server_host
+    api_server_lb&.custom_hostname || client_endpoint_ip
+  end
+
+  def byoh_api_server_url
+    host = byoh_api_server_host
+    "https://#{host}:443" if host
+  end
+
+  # Where a LoadBalancer Service is reached on a BYOH location: the
+  # services load balancer's suffix name, or the address of each worker
+  # VM, all of which forward the Service ports to the healthy workers.
+  # Empty until the load balancer or a worker address exists.
+  def byoh_services_endpoints
+    return [] unless services_lb
+    return [services_lb.custom_hostname] if services_lb.custom_hostname
+
+    profile = location.byoh_kubernetes_profile || ByohKubernetesProfile.new({})
+    nodepools(eager: {vms: :assigned_vm_address}).flat_map(&:vms).filter_map { profile.client_ip4(it) }.uniq.sort
+  end
+
   def client(session: sshable.connect)
     Kubernetes::Client.new(self, session)
   end
@@ -170,7 +194,7 @@ class KubernetesCluster < Sequel::Model
   # sync_endpoint_hosts regenerates it on each control-plane change.
   def byoh_client_kubeconfig(admin_kubeconfig)
     kubeconfig = YAML.safe_load(admin_kubeconfig)
-    server = "https://#{api_server_lb.custom_hostname || client_endpoint_ip || internal_endpoint_name}:443"
+    server = "https://#{byoh_api_server_host || internal_endpoint_name}:443"
     kubeconfig["clusters"].each do |cluster|
       cluster["cluster"]["server"] = server
       cluster["cluster"]["tls-server-name"] = internal_endpoint_name

@@ -315,6 +315,39 @@ RSpec.describe Clover, "Kubernetes" do
         expect(page.body).to include "auto-refresh hidden"
       end
 
+      it "shows a BYOH cluster's endpoints and its nodes' public addresses" do
+        location = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "BYOH One", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME,
+          byoh_network: {}, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+        load_k8s_rates("byoh-1")
+        pin_k8s_versions(Option.selectable_kubernetes_versions.first)
+        cluster = Prog::Kubernetes::KubernetesClusterNexus.assemble(name: "byoh-k8s", version: Option.selectable_kubernetes_versions.first, project_id: project.id, location_id: location.id, cp_node_count: 1).subject
+        kn = Prog::Kubernetes::KubernetesNodepoolNexus.assemble(name: "kn", node_count: 1, kubernetes_cluster_id: cluster.id).subject
+        api_lb = LoadBalancer.create(private_subnet_id: cluster.private_subnet_id, name: cluster.apiserver_load_balancer_name, health_check_endpoint: "/healthz", project_id: project.id)
+        services_lb = LoadBalancer.create(private_subnet_id: cluster.private_subnet_id, name: cluster.services_load_balancer_name, health_check_endpoint: "/", project_id: project.id)
+        cluster.update(api_server_lb_id: api_lb.id, services_lb_id: services_lb.id, kubeconfig: "kubeconfig content")
+        cluster.strand.update(label: "wait")
+
+        visit "#{project.path}#{cluster.path}"
+        expect(page).to have_content "Waiting for a control plane address..."
+        expect(page).to have_content "Waiting for a worker address..."
+        expect(page).to have_no_content "Service URL"
+
+        cp = create_vm(name: "cp1", project_id: project.id, location_id: location.id)
+        KubernetesNode.create(vm_id: cp.id, kubernetes_cluster_id: cluster.id)
+        AssignedVmAddress.create(dst_vm_id: cp.id, ip: "10.98.1.5", external_ip: "198.51.100.5")
+        worker = create_vm(name: "node1", project_id: project.id, location_id: location.id)
+        KubernetesNode.create(vm_id: worker.id, kubernetes_cluster_id: cluster.id, kubernetes_nodepool_id: kn.id)
+        AssignedVmAddress.create(dst_vm_id: worker.id, ip: "10.98.1.9", external_ip: "203.0.113.9")
+        page.refresh
+        expect(page).to have_content "https://198.51.100.5:443"
+        expect(page).to have_content "203.0.113.9"
+
+        visit "#{project.path}#{kn.path}/nodes"
+        expect(page).to have_content "node1"
+        expect(page).to have_content "203.0.113.9"
+        expect(page).to have_no_content "10.98.1.9"
+      end
+
       it "shows up on customer private subnet vms page" do
         visit "#{project.path}/location/#{kc.display_location}/private-subnet/#{kc.private_subnet.ubid}/vms"
         expect(page.title).to eq "Ubicloud - #{kc.private_subnet.name}"

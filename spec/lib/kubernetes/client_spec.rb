@@ -434,4 +434,103 @@ RSpec.describe Kubernetes::Client do
       expect(rule_ids_after).to eq rule_ids_before
     end
   end
+
+  describe "on a BYOH location" do
+    let(:byoh_cluster) {
+      location = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME,
+        byoh_network: {}, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+      load_k8s_rates("byoh-1")
+      pin_k8s_versions(Option.selectable_kubernetes_versions.first)
+      cluster = Prog::Kubernetes::KubernetesClusterNexus.assemble(name: "byoh", version: Option.selectable_kubernetes_versions.first, cp_node_count: 1, location_id: location.id, project_id: project.id).subject
+      lb = Prog::Vnet::LoadBalancerNexus.assemble(cluster.private_subnet_id, name: cluster.services_load_balancer_name, src_port: 80, dst_port: 8000).subject
+      cluster.update(services_lb: lb)
+      nodepool = Prog::Kubernetes::KubernetesNodepoolNexus.assemble(name: "np", node_count: 2, kubernetes_cluster_id: cluster.id).subject
+      {"10.98.1.20" => "203.0.113.20", "10.98.1.30" => "203.0.113.30"}.each do |ip, external_ip|
+        vm = create_vm(project_id: project.id, location_id: location.id, name: "w-#{ip.tr(".", "-")}")
+        KubernetesNode.create(vm_id: vm.id, kubernetes_cluster_id: cluster.id, kubernetes_nodepool_id: nodepool.id)
+        AssignedVmAddress.create(dst_vm_id: vm.id, ip:, external_ip:)
+      end
+      cluster
+    }
+    let(:byoh_client) { described_class.new(byoh_cluster, session) }
+    let(:desired) { [{"ip" => "203.0.113.20"}, {"ip" => "203.0.113.30"}] }
+
+    def service(name, ingress)
+      svc = {"metadata" => {"name" => name, "namespace" => "default", "creationTimestamp" => "2024-01-03T00:00:00Z"}, "spec" => {"ports" => [{"port" => 80, "nodePort" => 8000}]}}
+      svc["status"] = {"loadBalancer" => {"ingress" => ingress}} if ingress
+      svc
+    end
+
+    def list_services(*svcs)
+      response = Net::SSH::Connection::Session::StringWithExitstatus.new({"items" => svcs}.to_json, 0)
+      allow(session).to receive(:_exec!).with("sudo kubectl --kubeconfig=/etc/kubernetes/admin.conf --request-timeout=30s get service --all-namespaces --field-selector spec.type=LoadBalancer -ojson").and_return(response)
+    end
+
+    it "wants the worker addresses, or the suffix name, as the ingress" do
+      expect(byoh_client.byoh_desired_ingress).to eq desired
+      byoh_cluster.services_lb.update(custom_hostname: "byoh-services-abcde.k8s.example.com")
+      expect(byoh_client.byoh_desired_ingress).to eq [{"hostname" => "byoh-services-abcde.k8s.example.com"}]
+    end
+
+    it "compares the ingress as a set of addresses and names" do
+      # The apiserver adds ipMode and keeps its own order: no re-sync loop.
+      expect(byoh_client.load_balancer_ingress_outdated?(service("a", [{"ip" => "203.0.113.30", "ipMode" => "VIP"}, {"ip" => "203.0.113.20", "ipMode" => "VIP"}]), desired)).to be false
+      expect(byoh_client.load_balancer_ingress_outdated?(service("a", [{"ip" => "203.0.113.20"}, {"ip" => "203.0.113.99"}]), desired)).to be true
+      expect(byoh_client.load_balancer_ingress_outdated?(service("a", [{"hostname" => "x.example.com"}]), desired)).to be true
+      expect(byoh_client.load_balancer_ingress_outdated?(service("a", nil), desired)).to be true
+      expect(byoh_client.load_balancer_ingress_outdated?(service("a", nil), [])).to be false
+    end
+
+    it "patches the ingress list of a service" do
+      expect(byoh_client).to receive(:kubectl).with("-n :namespace patch service :service --type=merge -p :patch_data --subresource=status",
+        namespace: "default", service: "a", patch_data: '{"status":{"loadBalancer":{"ingress":[{"ip":"203.0.113.20"},{"ip":"203.0.113.30"}]}}}')
+      byoh_client.set_load_balancer_ingress(service("a", nil), desired)
+    end
+
+    describe "any_lb_services_modified?" do
+      before do
+        allow(byoh_cluster).to receive_messages(vm_diff_for_lb: [[], []], port_diff_for_lb: [[], []])
+      end
+
+      it "is false while every service has the wanted ingress" do
+        list_services(service("a", [{"ip" => "203.0.113.30", "ipMode" => "VIP"}, {"ip" => "203.0.113.20", "ipMode" => "VIP"}]))
+        expect(byoh_client.any_lb_services_modified?).to be false
+      end
+
+      it "is true when a worker address changed" do
+        list_services(service("a", desired), service("b", [{"ip" => "203.0.113.20"}, {"ip" => "203.0.113.99"}]))
+        expect(byoh_client.any_lb_services_modified?).to be true
+      end
+
+      it "does not ask for Ubicloud's load balancer hostname" do
+        list_services(service("a", desired))
+        expect(byoh_client).not_to receive(:load_balancer_hostname_missing?)
+        expect(byoh_client.any_lb_services_modified?).to be false
+      end
+    end
+
+    describe "sync_kubernetes_services" do
+      before do
+        allow(byoh_cluster).to receive_messages(vm_diff_for_lb: [[], []], port_diff_for_lb: [[], []])
+        allow(byoh_client).to receive(:sync_lb_firewall_rules)
+      end
+
+      it "patches only the services whose ingress is outdated" do
+        list_services(service("current", desired.reverse), service("stale", [{"ip" => "203.0.113.99"}]), service("new", nil))
+        byoh_cluster.services_lb.strand.update(label: "wait")
+        patched = []
+        expect(byoh_client).to receive(:set_load_balancer_ingress).with(anything, desired).twice { |svc, _| patched << svc.dig("metadata", "name") }
+        expect(byoh_client).not_to receive(:set_load_balancer_hostname)
+        byoh_client.sync_kubernetes_services
+        expect(patched).to eq %w[stale new]
+      end
+
+      it "waits for the load balancer before writing the ingress" do
+        list_services(service("new", nil))
+        byoh_cluster.services_lb.strand.update(label: "update_vm_load_balancers")
+        expect(byoh_client).not_to receive(:set_load_balancer_ingress)
+        byoh_client.sync_kubernetes_services
+      end
+    end
+  end
 end
