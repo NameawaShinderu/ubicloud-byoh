@@ -320,6 +320,7 @@ RSpec.describe ByohLocationCli do
 
     it "turns Kubernetes on with its settings, audits it and shows it" do
       ready!
+      pin_k8s_versions
       allow(ByohK8sPins).to receive(:warnings).and_return([])
       status, output, error = cli("set", location.name, "--kubernetes", "--k8s-service-cidr", "172.31.0.0/16", "--k8s-endpoint", "pool", "--k8s-hostname-suffix", "k8s.example.com")
       expect([status, output]).to eq [0, "Updated location byoh-1.\nKubernetes in location byoh-1: on (endpoint pool, service CIDR 172.31.0.0/16, hostname suffix k8s.example.com).\n"]

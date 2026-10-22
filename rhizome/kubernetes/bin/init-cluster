@@ -21,6 +21,9 @@ rescue KeyError => e
   puts "Needed #{e.key} in parameters"
   exit 1
 end
+# BYOH clusters bring their location's service network; kubeadm's default
+# otherwise.
+service_subnet_cidr4 = params.fetch("service_subnet_cidr4", "10.96.0.0/12")
 service_account_name = "k8s-access"
 secret_name = service_account_name
 
@@ -57,7 +60,7 @@ cluster_config = {
   },
   "networking" => {
     "podSubnet" => "#{private_subnet_cidr4},#{private_subnet_cidr6}",
-    "serviceSubnet" => "10.96.0.0/12,#{service_subnet_cidr6}",
+    "serviceSubnet" => "#{service_subnet_cidr4},#{service_subnet_cidr6}",
   },
   "controllerManager" => {
     "extraArgs" => [

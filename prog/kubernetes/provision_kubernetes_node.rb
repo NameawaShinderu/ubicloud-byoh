@@ -54,6 +54,15 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
       fail "nodepool #{kubernetes_nodepool.ubid} does not belong to cluster #{kubernetes_cluster.ubid}"
     end
 
+    # A single-host BYOH cluster puts every later node on the host of its
+    # first control-plane node (KubernetesNodeNexus.assemble), so they
+    # wait until that node has one.
+    if ByohKubernetesPlacement.single_host?(kubernetes_cluster.location) &&
+        (kubernetes_nodepool || !kubernetes_cluster.cp_vms_dataset.empty?) &&
+        !ByohKubernetesPlacement.host_id(kubernetes_cluster)
+      nap 10
+    end
+
     name, vm_size, storage_size_gib = if kubernetes_nodepool
       ["#{kubernetes_nodepool.ubid}-#{SecureRandom.alphanumeric(5).downcase}",
         kubernetes_nodepool.target_node_size,
@@ -292,6 +301,8 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
         node_ipv6: vm.ip6,
         service_subnet_cidr6: random_ula_cidr,
       }
+      # BYOH: the location's service network, kept per cluster.
+      params[:service_subnet_cidr4] = kubernetes_cluster.byoh_service_cidr4.to_s if kubernetes_cluster.byoh_service_cidr4
       vm.sshable.d_run("init_kubernetes_cluster", "/home/ubi/kubernetes/bin/init-cluster", stdin: JSON.generate(params), log: false)
       nap 30
     when "InProgress"
@@ -393,6 +404,9 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
   end
 
   label def install_cni
+    # BYOH: pods resolve through the cluster DNS address of the cluster's
+    # own service network (rhizome/kubernetes/lib/ubi_cni.rb).
+    dns_nameserver = ",\n      \"dns_nameserver\": \"#{kubernetes_cluster.byoh_cluster_dns4}\"" if kubernetes_cluster.byoh_cluster_dns4
     cni_config = <<CONFIG
 {
   "cniVersion": "1.0.0",
@@ -404,7 +418,7 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
           "subnet_ipv6": "#{NetAddr::IPv6Net.new(vm.ephemeral_net6.network, NetAddr::Mask128.new(vm.ephemeral_net6.netmask.prefix_len + 1))}",
           "subnet_ula_ipv6": "#{vm.user_nic.private_ipv6}",
           "subnet_ipv4": "#{vm.user_nic.private_ipv4}"
-      }
+      }#{dns_nameserver}
     },
     {
       "type": "portmap",

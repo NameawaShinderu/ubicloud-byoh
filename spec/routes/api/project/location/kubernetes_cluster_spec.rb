@@ -547,12 +547,76 @@ RSpec.describe Clover, "kubernetes-cluster" do
       it "creates a cluster only with a pinned version" do
         byoh
         load_k8s_rates("byoh-1")
+        pin_k8s_versions
         create_cluster(older)
         expect(last_response).to have_api_error(400, "Validation failed for following fields: version")
         pin_k8s_versions(older)
         create_cluster(older)
         expect(last_response.status).to eq(200)
         expect(KubernetesCluster[name: "byoh-cluster"].location_id).to eq byoh.id
+      end
+
+      describe "that keeps each cluster on one host" do
+        # 4 cores and 26 GiB: one standard-2 control-plane node, one
+        # standard-2 worker and one node of upgrade headroom fit.
+        let(:host) { create_byoh_vm_host(byoh, net6: "fd00:7::/64", total_cpus: 8, total_cores: 4, used_cores: 0, total_hugepages_1g: 26, used_hugepages_1g: 0) }
+
+        before do
+          host
+          load_k8s_rates("byoh-1")
+          pin_k8s_versions(older)
+        end
+
+        def error_details
+          JSON.parse(last_response.body)["error"]["details"]
+        end
+
+        it "refuses three control-plane nodes" do
+          post "/project/#{project.ubid}/location/byoh-1/kubernetes-cluster/byoh-cluster", {version: older, worker_size: "standard-2", worker_nodes: 1, cp_nodes: 3}.to_json
+          expect(last_response).to have_api_error(400, "Validation failed for following fields: cp_nodes")
+          expect(KubernetesCluster[name: "byoh-cluster"]).to be_nil
+        end
+
+        it "refuses nodes no host has room for, with one node of upgrade headroom" do
+          post "/project/#{project.ubid}/location/byoh-1/kubernetes-cluster/byoh-cluster", {version: older, worker_size: "standard-2", worker_nodes: 2, cp_nodes: 1}.to_json
+          expect(last_response).to have_api_error(400, "Validation failed for following fields: worker_nodes")
+          expect(error_details["worker_nodes"]).to eq "This location keeps every node of a cluster on one host, and any host of this location lacks room for 3 nodes plus one for upgrades: they need 4 cores and 32 GiB, it has 4 cores and 26 GiB free"
+
+          create_cluster(older)
+          expect(last_response.status).to eq(200)
+          expect(KubernetesCluster[name: "byoh-cluster"].byoh_service_cidr4.to_s).to eq "10.96.0.0/12"
+        end
+
+        it "checks the cluster's host when a nodepool is added or grown" do
+          create_cluster(older)
+          kc = KubernetesCluster[name: "byoh-cluster"]
+          kn = kc.nodepools.first
+          kc.strand.update(label: "wait")
+          kn.strand.update(label: "wait")
+          vm = create_vm(vm_host_id: host.id)
+          KubernetesNode.create(vm_id: vm.id, kubernetes_cluster_id: kc.id)
+          host.update(used_cores: 3, used_hugepages_1g: 24)
+
+          post "/project/#{project.ubid}/location/byoh-1/kubernetes-cluster/byoh-cluster/nodepool", {name: "np2", node_size: "standard-2", node_count: 1}.to_json
+          expect(last_response).to have_api_error(400, "Validation failed for following fields: node_count")
+          expect(error_details["node_count"]).to start_with "This location keeps every node of a cluster on one host, and the cluster's host lacks room for 1 node plus one for upgrades"
+
+          post "/project/#{project.ubid}/location/byoh-1/kubernetes-cluster/byoh-cluster/nodepool/#{kn.name}/resize", {node_count: 2}.to_json
+          expect(last_response).to have_api_error(400, "Validation failed for following fields: node_count")
+          expect(kn.reload.node_count).to eq 1
+
+          post "/project/#{project.ubid}/location/byoh-1/kubernetes-cluster/byoh-cluster/nodepool/#{kn.name}/resize", {node_count: 1}.to_json
+          expect(last_response.status).to eq(200)
+          Semaphore.where(strand_id: kn.id).destroy
+
+          host.update(used_cores: 0, used_hugepages_1g: 0)
+          post "/project/#{project.ubid}/location/byoh-1/kubernetes-cluster/byoh-cluster/nodepool/#{kn.name}/resize", {node_count: 2}.to_json
+          expect(last_response.status).to eq(200)
+          kn.strand.update(label: "wait")
+          Semaphore.where(strand_id: kn.id).destroy
+          post "/project/#{project.ubid}/location/byoh-1/kubernetes-cluster/byoh-cluster/nodepool", {name: "np2", node_size: "standard-2", node_count: 1}.to_json
+          expect(last_response.status).to eq(200)
+        end
       end
 
       it "refuses to upgrade the cluster or a nodepool to a version without a pin" do

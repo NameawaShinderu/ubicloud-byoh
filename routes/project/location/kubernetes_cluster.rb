@@ -169,6 +169,9 @@ class Clover
             extra_vcpu_count = (node_count - kn.node_count) * node_size.vcpus
 
             Validation.validate_vcpu_quota(@project, "KubernetesVCpu", extra_vcpu_count, name: :node_count)
+            if kc.location.byoh?
+              validate_byoh_kubernetes_headroom(kc.location, [node_size] * (node_count - kn.node_count), :node_count, host_id: ByohKubernetesPlacement.host_id(kc))
+            end
           end
 
           DB.transaction do

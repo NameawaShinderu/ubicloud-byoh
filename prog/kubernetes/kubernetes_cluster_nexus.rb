@@ -17,6 +17,17 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
       Validation.validate_kubernetes_cp_node_count(cp_node_count)
       Validation.validate_kubernetes_location(location_id, project)
 
+      # BYOH: the service network is the location's, kept per cluster, and
+      # the private subnet (the pod network) a /16 that overlaps neither it
+      # nor the site's networks.
+      location = Location[location_id]
+      byoh_options = {}
+      if location.byoh?
+        ByohKubernetesPlacement.validate_cp_node_count(location, cp_node_count)
+        byoh_service_cidr4 = location.byoh_kubernetes_profile.service_cidr4
+        byoh_options[:ipv4_range] = ByohKubernetesPlacement.cluster_subnet4(location, project, byoh_service_cidr4).to_s
+      end
+
       ubid = KubernetesCluster.generate_ubid
       customer_firewall = Firewall.create(name: "#{ubid}-firewall", location_id:, project_id:)
       subnet = Prog::Vnet::SubnetNexus.assemble(
@@ -25,6 +36,7 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
         location_id:,
         firewall_id: customer_firewall.id,
         ipv4_range_size: 16,
+        **byoh_options,
       ).subject
 
       port_range = Sequel.pg_range(0..65535)
@@ -51,7 +63,7 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
       )
 
       id = ubid.to_uuid
-      KubernetesCluster.create_with_id(id, name:, version:, cp_node_count:, location_id:, target_node_size:, target_node_storage_size_gib:, project_id: project.id, private_subnet_id: subnet.id)
+      KubernetesCluster.create_with_id(id, name:, version:, cp_node_count:, location_id:, target_node_size:, target_node_storage_size_gib:, project_id: project.id, private_subnet_id: subnet.id, byoh_service_cidr4: byoh_service_cidr4&.to_s)
 
       Strand.create_with_id(id, prog: "Kubernetes::KubernetesClusterNexus", label: "start", stack: [{"machine_image_version_id" => machine_image_version_id, "hostname_version" => hostname_version}])
     end

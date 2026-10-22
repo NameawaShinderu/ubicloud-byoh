@@ -106,6 +106,7 @@ RSpec.describe ByohPreflightWarnings do
 
       it "warns about the service project, the rates and the pinned versions" do
         allow(Config).to receive(:kubernetes_service_project_id).and_return(nil)
+        pin_k8s_versions
         expect(warnings_with(full_rates)).to eq [
           "location byoh-1 offers Kubernetes, but KUBERNETES_SERVICE_PROJECT_ID is unset",
           "location byoh-1 offers Kubernetes, but has no billing rate for KubernetesControlPlaneVCpu/standard, KubernetesControlPlaneVCpu/burstable, KubernetesWorkerVCpu/standard, KubernetesWorkerStorage/standard",

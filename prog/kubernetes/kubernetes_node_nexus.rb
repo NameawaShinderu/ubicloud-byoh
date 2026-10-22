@@ -8,7 +8,16 @@ class Prog::Kubernetes::KubernetesNodeNexus < Prog::Base
       id = KubernetesNode.generate_uuid
       cluster = KubernetesCluster[kubernetes_cluster_id]
 
-      exclude_host_ids = if kubernetes_nodepool_id || Config.allow_unspread_servers
+      vm_placement = {}
+      exclude_host_ids = if ByohKubernetesPlacement.single_host?(cluster.location)
+        # Every node joins the host of the first control-plane node; the
+        # exclude list stays empty, since Vm::Nexus refuses forcing a host
+        # it also excludes.
+        if (host_id = ByohKubernetesPlacement.host_id(cluster))
+          vm_placement[:force_host_id] = host_id
+        end
+        []
+      elsif kubernetes_nodepool_id || Config.allow_unspread_servers
         []
       else
         cluster.cp_vms_dataset
@@ -21,7 +30,7 @@ class Prog::Kubernetes::KubernetesNodeNexus < Prog::Base
       vm = Prog::Vm::Nexus.assemble_with_sshable(project_id, sshable_unix_user:, name:, location_id:,
         size:, storage_volumes:, boot_image:, private_subnet_id: cluster.private_subnet_id, enable_ip4:,
         allow_private_subnet_in_other_project: true,
-        exclude_host_ids:).subject
+        exclude_host_ids:, **vm_placement).subject
 
       KubernetesNode.create_with_id(id, vm_id: vm.id, kubernetes_cluster_id:, kubernetes_nodepool_id:)
 

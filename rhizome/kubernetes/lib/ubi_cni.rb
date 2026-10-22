@@ -11,6 +11,10 @@ require "logger"
 class UbiCNI
   MTU = 1400
   IPAM_STORE_FILE = "/opt/cni/bin/ubicni-ipam-store"
+  # kubeadm's cluster DNS address in its default service network. A BYOH
+  # cluster on another service network names its own in the plugin
+  # configuration (dns_nameserver).
+  DEFAULT_NAMESERVER = "10.96.0.10"
   def initialize(input_data, logger)
     @input_data = input_data
     @logger = logger
@@ -91,17 +95,21 @@ class UbiCNI
       ],
       routes: [{dst: "0.0.0.0/0"}],
       dns: {
-        nameservers: ["10.96.0.10"],
+        nameservers: [nameserver],
         search: ["default.svc.cluster.local", "svc.cluster.local", "cluster.local"],
         options: ["ndots:5"],
       },
     }
   end
 
+  def nameserver
+    @input_data["dns_nameserver"] || DEFAULT_NAMESERVER
+  end
+
   def setup_dns(cni_netns)
     FileUtils.mkdir_p("/etc/netns/#{cni_netns}")
     dns_config = <<~EOF
-nameserver 10.96.0.10
+nameserver #{nameserver}
 search default.svc.cluster.local svc.cluster.local cluster.local
 options ndots:5
     EOF

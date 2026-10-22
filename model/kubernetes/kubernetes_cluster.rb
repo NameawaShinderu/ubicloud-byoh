@@ -125,6 +125,13 @@ class KubernetesCluster < Sequel::Model
     (up + others).lazy.filter_map { profile.client_ip4(it) }.first
   end
 
+  # The cluster DNS Service address of a BYOH cluster: the tenth address
+  # of its service network, where kubeadm puts it. Nil for upstream
+  # clusters, whose nodes keep 10.96.0.10.
+  def byoh_cluster_dns4
+    byoh_service_cidr4&.nth(10)&.to_s
+  end
+
   # The host customers reach the apiserver load balancer on, port 443,
   # on a BYOH location: the suffix name, or a control-plane VM's address.
   # Nil while neither exists.
@@ -383,9 +390,12 @@ end
 #  services_lb_id               | uuid                     |
 #  kubeconfig                   | text                     |
 #  csi_config                   | jsonb                    | NOT NULL DEFAULT '{}'::jsonb
+#  byoh_service_cidr4           | cidr                     |
 # Indexes:
 #  kubernetes_cluster_pkey                             | PRIMARY KEY btree (id)
 #  kubernetes_cluster_project_id_location_id_name_uidx | UNIQUE btree (project_id, location_id, name)
+# Check constraints:
+#  kubernetes_cluster_byoh_service_cidr4_check | (family(byoh_service_cidr4::inet) = 4)
 # Foreign key constraints:
 #  kubernetes_cluster_api_server_lb_id_fkey  | (api_server_lb_id) REFERENCES load_balancer(id)
 #  kubernetes_cluster_location_id_fkey       | (location_id) REFERENCES location(id)

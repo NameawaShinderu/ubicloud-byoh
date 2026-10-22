@@ -18,6 +18,12 @@ class Clover
     requested_kubernetes_vcpu_count += node_count * node_size.vcpus
     Validation.validate_vcpu_quota(@project, "KubernetesVCpu", requested_kubernetes_vcpu_count, name: :worker_nodes)
 
+    if @location.byoh?
+      ByohKubernetesPlacement.validate_cp_node_count(@location, cp_node_count)
+      cp_size = Validation.validate_vm_size("standard-2", "x64")
+      validate_byoh_kubernetes_headroom(@location, [cp_size] * cp_node_count + [node_size] * node_count, :worker_nodes)
+    end
+
     DB.transaction do
       kc = Prog::Kubernetes::KubernetesClusterNexus.assemble(
         name:,
@@ -44,6 +50,14 @@ class Clover
     end
   end
 
+  # A BYOH location that keeps a cluster on one host refuses nodes that
+  # host could not hold (ByohKubernetesPlacement.headroom_error).
+  def validate_byoh_kubernetes_headroom(location, sizes, field, host_id: nil)
+    if (message = ByohKubernetesPlacement.headroom_error(location, sizes, host_id:))
+      fail Validation::ValidationFailed.new({field => message})
+    end
+  end
+
   def fail_kubernetes_unprocessable(message)
     raise CloverError.new(422, "UnprocessableContent", message)
   end
@@ -59,6 +73,9 @@ class Clover
     node_count = typecast_params.pos_int!("node_count")
     node_size = Validation.validate_vm_size(target_node_size, "x64")
     Validation.validate_vcpu_quota(@project, "KubernetesVCpu", node_count * node_size.vcpus, name: :node_count)
+    if @kc.location.byoh?
+      validate_byoh_kubernetes_headroom(@kc.location, [node_size] * node_count, :node_count, host_id: ByohKubernetesPlacement.host_id(@kc))
+    end
 
     unless @kc.nodepools_dataset.where(name:).empty?
       fail Validation::ValidationFailed.new({name: "A nodepool with the name \"#{name}\" already exists in this cluster"})
@@ -123,7 +140,11 @@ class Clover
     else
       options.add_option(name: "version", values: Option.selectable_kubernetes_versions)
     end
-    options.add_option(name: "cp_nodes", values: Option::KubernetesCPOptions.map(&:cp_node_count), parent: "location")
+    # A BYOH location that keeps a cluster on one host offers one
+    # control-plane node (ByohKubernetesPlacement).
+    options.add_option(name: "cp_nodes", values: Option::KubernetesCPOptions.map(&:cp_node_count), parent: "location") do |location, count|
+      count == 1 || !ByohKubernetesPlacement.single_host?(location)
+    end
     options.add_option(name: "worker_size", values: Option::VmSizes.select { it.visible && it.vcpus <= 16 }.map { it.display_name }, parent: "location") do |location, size|
       vm_size = Option::VmSizes.find { it.display_name == size && it.arch == "x64" }
       vm_size.family == "standard"

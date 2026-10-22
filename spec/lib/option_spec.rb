@@ -263,6 +263,7 @@ RSpec.describe Option do
       byoh = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: false, provider: HostProvider::GENERIC_PROVIDER_NAME, byoh_network: {})
       expect(described_class.selectable_kubernetes_versions_for(nil)).to eq described_class.selectable_kubernetes_versions
       expect(described_class.selectable_kubernetes_versions_for(Location[Location::HETZNER_FSN1_ID])).to eq described_class.selectable_kubernetes_versions
+      pin_k8s_versions
       expect(described_class.selectable_kubernetes_versions_for(byoh)).to eq []
       allow(ByohK8sPins).to receive(:pinned_versions).and_return(["v1.36", "v1.20"])
       expect(described_class.selectable_kubernetes_versions_for(byoh)).to eq described_class.selectable_kubernetes_versions & ["v1.36"]

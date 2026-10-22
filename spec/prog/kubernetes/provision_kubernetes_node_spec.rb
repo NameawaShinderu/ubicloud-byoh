@@ -830,6 +830,52 @@ RSpec.describe Prog::Kubernetes::ProvisionKubernetesNode do
       end
     end
 
+    describe "single-host placement" do
+      let(:host) { create_byoh_vm_host(byoh_location, net6: "fd00:7::/64") }
+
+      before { host }
+
+      def created_vm(prog)
+        KubernetesNode[prog.strand.stack.first["node_id"]].vm
+      end
+
+      it "waits until the first control-plane node has a host, then forces later nodes onto it" do
+        expect { prog.create_node }.to nap(10)
+        refresh_frame(prog, new_values: {"nodepool_id" => kubernetes_nodepool.id})
+        worker_prog = described_class.new(prog.strand)
+        expect { worker_prog.create_node }.to nap(10)
+
+        kubernetes_cluster.cp_vms.first.update(vm_host_id: host.id)
+        expect { worker_prog.create_node }.to hop("bootstrap_rhizome")
+        expect(created_vm(worker_prog).strand.stack.first).to include("force_host_id" => host.id, "exclude_host_ids" => [])
+      end
+
+      it "places the first control-plane node wherever the allocator picks" do
+        DB[:kubernetes_node].where(kubernetes_cluster_id: kubernetes_cluster.id).delete
+        expect { prog.create_node }.to hop("bootstrap_rhizome")
+        expect(created_vm(prog).strand.stack.first["force_host_id"]).to be_nil
+      end
+    end
+
+    describe "service network" do
+      before { kubernetes_cluster.update(byoh_service_cidr4: "172.30.0.0/16") }
+
+      it "gives init-cluster the cluster's service network" do
+        expect(sshable).to receive(:d_check).with("init_kubernetes_cluster").and_return("NotStarted")
+        expect(sshable).to receive(:d_run) { |*, stdin:, log:| expect(JSON.parse(stdin)["service_subnet_cidr4"]).to eq "172.30.0.0/16" }
+        expect { prog.init_cluster }.to nap(30)
+      end
+
+      it "points the CNI at the cluster's DNS address" do
+        expect(sshable).to receive(:_cmd).with("sudo tee /etc/cni/net.d/ubicni-config.conflist", stdin: anything) do |_, stdin:|
+          plugin = JSON.parse(stdin)["plugins"].first
+          expect(plugin["dns_nameserver"]).to eq "172.30.0.10"
+          expect(plugin["ranges"]["subnet_ipv4"]).to eq "172.19.145.64/26"
+        end
+        expect { prog.install_cni }.to hop("approve_new_csr")
+      end
+    end
+
     describe "endpoints" do
       let(:internal_name) { "#{kubernetes_cluster.ubid}.k8s.internal" }
 

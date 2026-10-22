@@ -95,6 +95,7 @@ RSpec.describe KubernetesNodepool do
       location = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME, byoh_network: {})
       kc.this.update(location_id: location.id)
       kn.reload
+      pin_k8s_versions
       expect(kn.unpinned_upgrade_version).to eq kc.version
       expect(kn.available_upgrade_version).to be_nil
       pin_k8s_versions(kc.version)

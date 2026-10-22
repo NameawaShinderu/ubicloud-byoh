@@ -2,9 +2,9 @@
 
 RSpec.describe ByohK8sPins do
   it "offers no minor while the pins are held" do
-    expect(described_class::HELD).not_to be_nil
-    expect(described_class.pinned_versions).to eq []
-    expect(described_class.pinned?("v1.37")).to be false
+    held = "a reason"
+    expect(described_class.pinned_versions(held:)).to eq []
+    expect(described_class.pinned?("v1.37", held:)).to be false
   end
 
   it "offers each minor with a complete pin set once released" do
@@ -47,14 +47,13 @@ RSpec.describe ByohK8sPins do
     expect(described_class.pinned_versions).to eq ["v1.36"]
   end
 
-  # bin/byoh-location set --k8s-service-cidr stores a location's service
-  # network and checks it against the site, but nodes still get kubeadm's
-  # default. Once a minor is offered, BYOH clusters can be created, so
-  # the nodes must take the stored network by then.
-  it "holds the pins while nodes ignore the location's service network" do
-    hard_coded = File.read("rhizome/kubernetes/bin/init-cluster").include?('"serviceSubnet" => "10.96.0.0/12,') ||
-      File.read("rhizome/kubernetes/lib/ubi_cni.rb").include?("10.96.0.10")
-    expect(described_class::HELD).not_to be_nil if hard_coded
+  # bin/byoh-location set --k8s-service-cidr checks the service network
+  # against the site, so offering a minor needs nodes that take it:
+  # init-cluster from its parameters and the CNI from its configuration.
+  it "offers the pins only while nodes take the cluster's service network" do
+    expect(described_class::HELD).to be_nil
+    expect(File.read("rhizome/kubernetes/bin/init-cluster")).to include('service_subnet_cidr4 = params.fetch("service_subnet_cidr4", "10.96.0.0/12")')
+    expect(File.read("rhizome/kubernetes/lib/ubi_cni.rb")).to include('@input_data["dns_nameserver"] || DEFAULT_NAMESERVER')
   end
 
   it "pins every selectable minor, with every package's version and sha256" do

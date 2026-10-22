@@ -24,6 +24,13 @@ RSpec.describe KubernetesCluster do
     expect(kc.display_location).to eq("eu-central-h1")
   end
 
+  it "names the cluster DNS address of a BYOH cluster's service network" do
+    expect(kc.byoh_service_cidr4).to be_nil
+    expect(kc.byoh_cluster_dns4).to be_nil
+    kc.update(byoh_service_cidr4: "172.30.0.0/16")
+    expect(kc.reload.byoh_cluster_dns4).to eq "172.30.0.10"
+  end
+
   it "returns path" do
     expect(kc.path).to eq("/location/eu-central-h1/kubernetes-cluster/kc-name")
   end

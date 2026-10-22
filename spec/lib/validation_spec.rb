@@ -631,6 +631,7 @@ RSpec.describe Validation do
       byoh = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: false, provider: HostProvider::GENERIC_PROVIDER_NAME, byoh_network: {})
       version = Option.selectable_kubernetes_versions.first
       expect(described_class.validate_kubernetes_version(version, Location[Location::HETZNER_FSN1_ID])).to be_nil
+      pin_k8s_versions
       expect { described_class.validate_kubernetes_version(version, byoh) }
         .to raise_error(described_class::ValidationFailed) { expect(it.details[:version]).to eq "Kubernetes version \"#{version}\" is not supported. Available versions: " }
       allow(ByohK8sPins).to receive(:pinned_versions).and_return([version])

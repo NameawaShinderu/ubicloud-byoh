@@ -164,6 +164,38 @@ RSpec.describe Prog::Kubernetes::KubernetesClusterNexus do
       expect(st.stack.first["hostname_version"]).to eq 2
     end
 
+    describe "on a BYOH location" do
+      let(:location) {
+        create_byoh_location(name: "byoh-k", overlay_ipv4_cidrs: ["172.20.0.0/15"]).tap {
+          it.update(visible: true, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true, "service_cidr4" => "172.30.0.0/16"}))
+        }
+      }
+
+      before do
+        load_k8s_rates("byoh-k")
+        pin_k8s_versions(*Option.selectable_kubernetes_versions)
+        allow(Validation).to receive(:validate_billing_rate)
+      end
+
+      it "keeps the location's service network and draws the subnet from the overlay" do
+        PrivateSubnet.create(name: "taken", location_id: location.id, net6: "fd10:9b0b:6b4b:8fbb::/64", net4: "172.20.8.0/24", state: "waiting", project_id: customer_project.id)
+        kc = described_class.assemble(name: "k8stest", project_id: customer_project.id, location_id: location.id, cp_node_count: 1).subject
+        expect(kc.byoh_service_cidr4.to_s).to eq "172.30.0.0/16"
+        expect(kc.private_subnet.net4.to_s).to eq "172.21.0.0/16"
+
+        location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true, "service_cidr4" => "172.31.0.0/16"}))
+        expect(kc.reload.byoh_service_cidr4.to_s).to eq "172.30.0.0/16"
+      end
+
+      it "refuses three control-plane nodes on a single-host location" do
+        create_byoh_vm_host(location, net6: "fd00:7::/64")
+        expect {
+          described_class.assemble(name: "k8stest", project_id: customer_project.id, location_id: location.id, cp_node_count: 3)
+        }.to raise_error Validation::ValidationFailed, "Validation failed for following fields: cp_nodes"
+        expect(KubernetesCluster.count).to eq 0
+      end
+    end
+
     it "supports hostname_version" do
       st = described_class.assemble(name: "k8stest", project_id: customer_project.id, location_id: Location::HETZNER_FSN1_ID, hostname_version: 1)
       expect(st.stack.first["hostname_version"]).to eq 1

@@ -191,6 +191,15 @@ RSpec.describe Clover, "Kubernetes" do
         expect(versions).to eq [older]
         expect(page.all("label.form_location_#{Location::HETZNER_FSN1_UBID} input[name=version]", visible: false).map(&:value)).to eq Option.selectable_kubernetes_versions
 
+        # A location that keeps each cluster on one host offers one
+        # control-plane node.
+        cp_nodes = -> { page.all("label.form_location_#{byoh.ubid} input[name=cp_nodes]", visible: false).map(&:value) }
+        expect(cp_nodes.call).to eq ["1", "3"]
+        create_byoh_vm_host(byoh, net6: "fd00:7::/64", total_cpus: 16, total_cores: 8, used_cores: 0, total_hugepages_1g: 60, used_hugepages_1g: 0)
+        page.refresh
+        expect(cp_nodes.call).to eq ["1"]
+        expect(page.all("label.form_location_#{Location::HETZNER_FSN1_UBID} input[name=cp_nodes]", visible: false).map(&:value)).to eq ["1", "3"]
+
         # Without JavaScript only the first location's versions can be
         # picked, so offer the BYOH location alone.
         allow(Config).to receive(:kubernetes_byoh_only).and_return(true)

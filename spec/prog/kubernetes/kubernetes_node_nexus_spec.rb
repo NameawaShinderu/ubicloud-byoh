@@ -75,6 +75,27 @@ RSpec.describe Prog::Kubernetes::KubernetesNodeNexus do
       expect(node.vm.strand.stack[0]["exclude_host_ids"]).to eq []
     end
 
+    it "forces every node of a single-host BYOH cluster onto the host of its first control-plane node" do
+      allow(Validation).to receive(:validate_billing_rate)
+      location = create_byoh_location
+      host = create_byoh_vm_host(location, net6: "fd00:7::/64")
+      kc.this.update(location_id: location.id)
+      kc.reload
+      assemble = ->(name, nodepool_id = nil) {
+        described_class.assemble(Config.kubernetes_service_project_id, sshable_unix_user: "ubi", name:, location_id: location.id, size: "standard-2", storage_volumes: [{encrypted: true, size_gib: 40}], boot_image: "ubuntu-noble", enable_ip4: true, kubernetes_cluster_id: kc.id, kubernetes_nodepool_id: nodepool_id).subject.vm.strand.stack[0]
+      }
+
+      expect(assemble["first"]).to include("force_host_id" => nil, "exclude_host_ids" => [])
+
+      kc.cp_vms.first.update(vm_host_id: host.id)
+      [false, true].each do |unspread|
+        allow(Config).to receive(:allow_unspread_servers).and_return(unspread)
+        expect(assemble["cp-#{unspread}"]).to include("force_host_id" => host.id, "exclude_host_ids" => [])
+      end
+      kn = Prog::Kubernetes::KubernetesNodepoolNexus.assemble(name: "np", node_count: 1, kubernetes_cluster_id: kc.id, target_node_size: "standard-2").subject
+      expect(assemble["worker", kn.id]).to include("force_host_id" => host.id, "exclude_host_ids" => [])
+    end
+
     it "doesn't exclude hosts when creating worker nodes" do
       kn = Prog::Kubernetes::KubernetesNodepoolNexus.assemble(name: "np", node_count: 3, kubernetes_cluster_id: kc.id, target_node_size: "standard-2").subject
       host = create_vm_host

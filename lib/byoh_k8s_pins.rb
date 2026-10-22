@@ -39,13 +39,11 @@
 # A set with a nil value refuses: complete? is false, so no location
 # offers that minor and no node installs it.
 module ByohK8sPins
-  # Why no minor is offered yet, or nil once they may be. init-cluster
-  # and the CNI must take the location's service network
-  # (--k8s-service-cidr) first: a cluster on kubeadm's 10.96.0.0/12 would
-  # make the overlap check silently wrong, for example on the AWS
-  # underlay 10.98.0.0/16. spec/lib/byoh_k8s_pins_spec.rb fails if this
-  # is cleared while those files still hard-code the default.
-  HELD = "nodes still take kubeadm's 10.96.0.0/12, not the location's service network"
+  # Why no minor is offered, or nil while they may be: a reason here
+  # withdraws every pin at once. The first hold lasted until init-cluster
+  # and the CNI took each cluster's service network
+  # (kubernetes_cluster.byoh_service_cidr4).
+  HELD = nil
 
   ARCH = "amd64"
 

@@ -296,6 +296,29 @@ RSpec.describe UbiCNI do
     end
   end
 
+  describe "#setup_dns" do
+    let(:resolv_conf) { ->(nameserver) { "nameserver #{nameserver}\nsearch default.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5\n" } }
+
+    it "points pods at kubeadm's default cluster DNS address" do
+      expect(FileUtils).to receive(:mkdir_p).with("/etc/netns/ns1")
+      expect(File).to receive(:write).with("/etc/netns/ns1/resolv.conf", resolv_conf["10.96.0.10"])
+      ubicni.setup_dns("ns1")
+    end
+
+    context "when the plugin configuration names the cluster's nameserver" do
+      let(:input) { {"ranges" => {"subnet_ipv4" => "192.168.1.0/24", "subnet_ipv6" => "fd00::/64", "subnet_ula_ipv6" => "fc00::/64"}, "dns_nameserver" => "172.30.0.10"} }
+
+      it "points pods at it, in resolv.conf and in the ADD result" do
+        expect(FileUtils).to receive(:mkdir_p).with("/etc/netns/ns1")
+        expect(File).to receive(:write).with("/etc/netns/ns1/resolv.conf", resolv_conf["172.30.0.10"])
+        ubicni.setup_dns("ns1")
+
+        response = ubicni.build_add_response("eth0", "00:11:22:33:44:55", "ns1", IPAddr.new("192.168.1.100"), IPAddr.new("192.168.1.1"), IPAddr.new("fd00::2"), IPAddr.new("2001:db8::2"), "fe80::1")
+        expect(response[:dns][:nameservers]).to eq ["172.30.0.10"]
+      end
+    end
+  end
+
   describe "#gen_mac" do
     it "generates a valid MAC address" do
       expect(gen_mac).to match(/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/)
