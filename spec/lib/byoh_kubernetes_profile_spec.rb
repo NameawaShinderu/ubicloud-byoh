@@ -7,7 +7,7 @@ RSpec.describe ByohKubernetesProfile do
 
   it "accepts a minimal and a full profile" do
     expect(errors({"enabled" => false})).to eq []
-    expect(errors({enabled: true, hostname_suffix: "k8s.example.com", endpoint: "pool", service_cidr4: "172.31.0.0/16", pod_cidr4_base: "10.200.0.0/14"})).to eq []
+    expect(errors({enabled: true, hostname_suffix: "k8s.example.com", endpoint: "pool", service_cidr4: "172.31.0.0/16"})).to eq []
   end
 
   it "lists every problem" do
@@ -22,7 +22,7 @@ RSpec.describe ByohKubernetesProfile do
     expect(errors({"enabled" => true, "service_cidr4" => "fd00::/108"}).size).to eq 1
     expect(errors({"enabled" => true, "service_cidr4" => "10.0.0.0/8"})).to eq ["service_cidr4 10.0.0.0/8 must be a /12 to /24"]
     expect(errors({"enabled" => true, "service_cidr4" => "10.0.0.0/25"})).to eq ["service_cidr4 10.0.0.0/25 must be a /12 to /24"]
-    expect(errors({"enabled" => true, "pod_cidr4_base" => "nope"})).to eq ["pod_cidr4_base nope must be an RFC 1918 IPv4 network without host bits"]
+    expect(errors({"enabled" => true, "pod_cidr4_base" => "10.200.0.0/14"})).to eq ["unknown key pod_cidr4_base"]
   end
 
   it "reads the settings with their defaults" do

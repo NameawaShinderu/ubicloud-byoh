@@ -8,7 +8,7 @@ require "netaddr"
 # #errors lists every problem with the stored hash. The readers fill in
 # defaults; they assume #errors is empty.
 class ByohKubernetesProfile
-  KEYS = %w[enabled hostname_suffix endpoint service_cidr4 pod_cidr4_base].freeze
+  KEYS = %w[enabled hostname_suffix endpoint service_cidr4].freeze
 
   # The first one is the default.
   ENDPOINTS = %w[public pool].freeze
@@ -68,9 +68,6 @@ class ByohKubernetesProfile
       elsif !SERVICE_PREFIXES.cover?(net.netmask.prefix_len)
         errors << "service_cidr4 #{net} must be a /#{SERVICE_PREFIXES.first} to /#{SERVICE_PREFIXES.last}"
       end
-    end
-    if @raw.key?("pod_cidr4_base") && private_net4(@raw["pod_cidr4_base"]).nil?
-      errors << "pod_cidr4_base #{@raw["pod_cidr4_base"]} must be an RFC 1918 IPv4 network without host bits"
     end
     errors
   end

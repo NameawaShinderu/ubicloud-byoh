@@ -4,7 +4,7 @@
 #
 # location.byoh_kubernetes is the location's opt-in and its Kubernetes
 # settings: {"enabled": bool, "hostname_suffix"?, "endpoint"?: "public" |
-# "pool", "service_cidr4"?, "pod_cidr4_base"?}. NULL means the location
+# "pool", "service_cidr4"?}. NULL means the location
 # never offered Kubernetes. Only BYOH locations may carry it, so upstream
 # locations keep upstream's Kubernetes behaviour.
 Sequel.migration do
