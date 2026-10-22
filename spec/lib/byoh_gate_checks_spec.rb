@@ -617,4 +617,212 @@ RSpec.describe ByohGateChecks do
       OUT
     end
   end
+
+  describe "k8s-site and k8s-cluster" do
+    let(:service_project) { Project.create(name: "ubicloud-kubernetes-service", billable: false) }
+    let(:customer_project) { Project.create(name: "customer") }
+    let(:k8s_location) {
+      create_byoh_location(name: "byoh-k8s", overlay_ipv4_cidrs: ["172.20.0.0/15"]).tap {
+        it.update(visible: true, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true, "endpoint" => "pool", "service_cidr4" => "172.30.0.0/16"}))
+      }
+    }
+
+    before do
+      allow(ByohK8sPins).to receive_messages(pinned_versions: %w[v1.37 v1.36], warnings: ["the pins are old"])
+    end
+
+    it "needs an existing location" do
+      expect(cli("k8s-site")).to eq [1, "", "! --location is required\n"]
+      expect(cli("k8s-site", "--location", "nope")).to eq [1, "", "! no location nope\n"]
+    end
+
+    it "says when a location is not a BYOH location" do
+      expect(cli("k8s-site", "--location", "hetzner-fsn1")[1]).to start_with "byoh=0\nkubernetes=off\n"
+    end
+
+    it "prints a location without Kubernetes, its pins and its hosts" do
+      host
+      expect(cli("k8s-site", "--location", location.name)).to eq [0, <<~OUT, ""]
+        byoh=1
+        kubernetes=off
+        endpoint=
+        hostname_suffix=
+        service_cidr4=
+        single_host=1
+        held=
+        pinned=v1.37,v1.36
+        selectable=v1.37,v1.36
+        service_project=
+        service_project_billable=
+        monitor_scope=
+        k8s_rates_missing=KubernetesControlPlaneVCpu/standard,KubernetesControlPlaneVCpu/burstable,KubernetesWorkerVCpu/standard,KubernetesWorkerVCpu/burstable,KubernetesWorkerStorage/standard
+        version=v1.37 v1.37.1 -
+        version=v1.36 v1.36.5 v1.37
+        pin_warning=the pins are old
+        host=#{host.ubid} unprepared kvm - 0 5
+      OUT
+    end
+
+    it "prints a location that offers Kubernetes, its service project, rates and host room" do
+      allow(Config).to receive_messages(kubernetes_service_project_id: service_project.id, monitor_resource_types: %w[LoadBalancerVmPort KubernetesCluster])
+      write_rates("byoh-k8s", ByohPreflightWarnings::KUBERNETES_RATES.first(4).map { rate("byoh-k8s", *it) })
+      roomy = create_byoh_vm_host(k8s_location, total_cores: 8, used_cores: 2, total_hugepages_1g: 26, used_hugepages_1g: 4)
+      expect(cli("k8s-site", "--location", k8s_location.name)).to eq [0, <<~OUT, ""]
+        byoh=1
+        kubernetes=on
+        endpoint=pool
+        hostname_suffix=
+        service_cidr4=172.30.0.0/16
+        single_host=0
+        held=
+        pinned=v1.37,v1.36
+        selectable=v1.37,v1.36
+        service_project=#{service_project.ubid}
+        service_project_billable=false
+        monitor_scope=LoadBalancerVmPort,KubernetesCluster
+        k8s_rates_missing=KubernetesWorkerStorage/standard
+        version=v1.37 v1.37.1 -
+        version=v1.36 v1.36.5 v1.37
+        pin_warning=the pins are old
+        host=#{roomy.ubid} accepting kvm 6 22 0
+      OUT
+    end
+
+    describe "k8s-cluster" do
+      let(:cluster) {
+        Prog::Kubernetes::KubernetesClusterNexus.assemble(name: "e2e", project_id: customer_project.id, location_id: k8s_location.id, cp_node_count: 1, version: "v1.36").subject
+      }
+      let(:nodepool) {
+        Prog::Kubernetes::KubernetesNodepoolNexus.assemble(name: "e2e-np", node_count: 1, kubernetes_cluster_id: cluster.id, target_node_size: "standard-2").subject
+      }
+      let(:k8s_host) { create_byoh_vm_host(k8s_location, net6: "fd00:7:7:1::/64") }
+
+      before do
+        allow(Config).to receive(:kubernetes_service_project_id).and_return(service_project.id)
+        load_k8s_rates("byoh-k8s")
+        pin_k8s_versions("v1.36", "v1.37")
+      end
+
+      def node(name, pool: nil, state: "active", ip: nil, external_ip: nil)
+        vm = create_vm(name:, project_id: service_project.id, location_id: k8s_location.id)
+        add_byoh_ipv4_to_vm(vm, k8s_host, ip, exposure: "nat", external_ip:) if ip
+        KubernetesNode.create(vm_id: vm.id, kubernetes_cluster_id: cluster.id, kubernetes_nodepool_id: pool&.id, state:)
+      end
+
+      def billing(type, amount, from, to = nil)
+        record = BillingRecord.create(project_id: customer_project.id, resource_id: cluster.id, resource_name: cluster.name, amount:,
+          billing_rate_id: BillingRate.from_resource_properties(type, "standard", "byoh-k8s")["id"])
+        record.this.update(span: Sequel.lit("tstzrange(?::timestamptz, ?::timestamptz)", from, to))
+        record
+      end
+
+      it "needs a cluster ubid and nodepool ubids" do
+        expect(cli("k8s-cluster")).to eq [1, "", "! --cluster is required\n"]
+        expect(cli("k8s-cluster", "--cluster", "nope")).to eq [1, "", "! no cluster nope\n"]
+        expect(cli("k8s-cluster", "--cluster", cluster.ubid, "--nodepool", "vm" + "0" * 24)).to eq [1, "", "! no nodepool vm#{"0" * 24}\n"]
+      end
+
+      it "prints a cluster before its load balancers exist" do
+        nodepool
+        cluster.update(byoh_single_host: true)
+        expect(cli("k8s-cluster", "--cluster", cluster.ubid)).to eq [0, <<~OUT, ""]
+          exists=1
+          name=e2e
+          location=byoh-k8s
+          project=#{customer_project.ubid}
+          version=v1.36
+          label=start
+          display_state=creating
+          cp_node_count=1
+          single_host=1
+          kubeconfig=0
+          api_server_url=
+          internal_endpoint=
+          services_endpoints=
+          services_lb=
+          services_lb_vms=
+          services_lb_ports=
+          services_lb_up=0
+          node_vm_billing_open=0
+          nodepool=#{nodepool.ubid} e2e-np 1 v1.36 start
+        OUT
+      end
+
+      it "prints its endpoints, nodes, services load balancer, pages and billing records" do
+        api_lb = LoadBalancer.create(private_subnet_id: cluster.private_subnet_id, name: cluster.apiserver_load_balancer_name, health_check_endpoint: "/healthz", project_id: service_project.id)
+        services_lb = LoadBalancer.create(private_subnet_id: cluster.private_subnet_id, name: cluster.services_load_balancer_name, health_check_endpoint: "/", project_id: service_project.id)
+        cluster.update(api_server_lb_id: api_lb.id, services_lb_id: services_lb.id, kubeconfig: "kubeconfig")
+        cluster.strand.update(label: "wait")
+        nodepool.strand.update(label: "wait")
+        cp = node("#{cluster.ubid}-aaaaa", ip: "10.98.1.140")
+        worker = node("#{nodepool.ubid}-bbbbb", pool: nodepool, ip: "10.98.1.141", external_ip: "8.8.8.41")
+        bare = node("#{nodepool.ubid}-ccccc", pool: nodepool, state: "draining")
+        api_lb.add_vm(cp.vm)
+        LoadBalancerPort.create(load_balancer_id: services_lb.id, src_port: 8080, dst_port: 30080)
+        services_lb.add_vm(worker.vm)
+        services_lb.add_vm(bare.vm)
+        services_lb.vm_ports_dataset.first.update(state: "up")
+        Prog::PageNexus.assemble("#{worker.ubid} failed its first-boot install", ["ByohK8sNodeInstall", worker.ubid], worker.ubid, resource_id: worker.id)
+        Prog::PageNexus.assemble("#{cluster.ubid} keeps its nodes on one host", ["ByohK8sClusterHost", cluster.ubid], cluster.ubid, resource_id: cluster.id)
+        Page.from_tag_parts("ByohK8sClusterHost", cluster.ubid).update(created_at: Time.now + 1)
+        billing("KubernetesControlPlaneVCpu", 2, "2026-10-02 00:00:00+00")
+        billing("KubernetesWorkerVCpu", 2, "2026-10-01 00:00:00+00", "2026-10-01 01:00:00+00")
+        BillingRecord.create(project_id: service_project.id, resource_id: worker.vm.id, resource_name: worker.name, amount: 2,
+          billing_rate_id: BillingRate.from_resource_properties("VmVCpu", "standard", "hetzner-fsn1")["id"])
+
+        expect(cli("k8s-cluster", "--cluster", cluster.ubid)).to eq [0, <<~OUT, ""]
+          exists=1
+          name=e2e
+          location=byoh-k8s
+          project=#{customer_project.ubid}
+          version=v1.36
+          label=wait
+          display_state=running
+          cp_node_count=1
+          single_host=0
+          kubeconfig=1
+          api_server_url=https://10.98.1.140:443
+          internal_endpoint=#{cluster.ubid}.k8s.internal
+          services_endpoints=10.98.1.141
+          services_lb=#{services_lb.ubid}
+          services_lb_vms=#{[worker.vm.ubid, bare.vm.ubid].sort.join(",")}
+          services_lb_ports=8080:30080
+          services_lb_up=1
+          node_vm_billing_open=1
+          nodepool=#{nodepool.ubid} e2e-np 1 v1.36 wait
+          node=#{cp.ubid} cp active #{cp.vm.ubid} running #{k8s_host.ubid} 10.98.1.140 10.98.1.140
+          node=#{worker.ubid} e2e-np active #{worker.vm.ubid} running #{k8s_host.ubid} 10.98.1.141 8.8.8.41
+          node=#{bare.ubid} e2e-np draining #{bare.vm.ubid} running - - -
+          page=#{worker.ubid} failed its first-boot install
+          page=#{cluster.ubid} keeps its nodes on one host
+          billing=KubernetesWorkerVCpu standard closed 2026-10-01T00:00:00Z 2026-10-01T01:00:00Z 2
+          billing=KubernetesControlPlaneVCpu standard open 2026-10-02T00:00:00Z - 2
+        OUT
+      end
+
+      it "prints what a deleted cluster left behind and its billing records" do
+        ubid = cluster.ubid
+        np_ubid = nodepool.ubid
+        billing("KubernetesControlPlaneVCpu", 2, "2026-10-01 00:00:00+00", "2026-10-01 02:00:00+00")
+        create_vm(name: "#{ubid}-aaaaa", project_id: service_project.id, location_id: k8s_location.id)
+        create_vm(name: "#{np_ubid}-bbbbb", project_id: service_project.id, location_id: k8s_location.id)
+        create_vm(name: "unrelated", project_id: service_project.id, location_id: k8s_location.id)
+        LoadBalancer.create(private_subnet_id: cluster.private_subnet_id, name: cluster.services_load_balancer_name, health_check_endpoint: "/", project_id: service_project.id)
+        nodepool.strand.destroy
+        nodepool.destroy
+        cluster.strand.destroy
+        cluster.destroy
+
+        expect(cli("k8s-cluster", "--cluster", ubid)).to eq [0, <<~OUT, ""]
+          exists=0
+          leftover_vms=1
+          leftover_lbs=1
+          leftover_subnets=1
+          leftover_firewalls=3
+          billing=KubernetesControlPlaneVCpu standard closed 2026-10-01T00:00:00Z 2026-10-01T02:00:00Z 2
+        OUT
+        expect(cli("k8s-cluster", "--cluster", ubid, "--nodepool", np_ubid)[1]).to include "leftover_vms=2\n"
+      end
+    end
+  end
 end

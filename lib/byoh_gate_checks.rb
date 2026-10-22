@@ -24,9 +24,11 @@ class ByohGateChecks
       health    --host UBID [--since TIME] [--probe]
       pvm-host  --host UBID
       pvm-vm    --vm UBID
+      k8s-site  --location NAME
+      k8s-cluster --cluster UBID [--nodepool UBID]...
   USAGE
 
-  COMMANDS = %w[location host vm info snapshot compare health pvm-host pvm-vm].freeze
+  COMMANDS = %w[location host vm info snapshot compare health pvm-host pvm-vm k8s-site k8s-cluster].freeze
   EXPECTATIONS = %w[public nat none internal waiting].freeze
 
   # The rate types a VM is billed under; a snapshot counts the open
@@ -412,7 +414,139 @@ class ByohGateChecks
     0
   end
 
+  # Where a location stands for managed Kubernetes, as key=value lines
+  # for k8s-e2e.sh: its settings, the pinned minors (each as "version=MINOR
+  # FULL UPGRADE", UPGRADE "-" unless the next minor is pinned too), the
+  # service project, the monitor scope, the Kubernetes rates its files
+  # lack, and each host with its free cores, 1G hugepages and public or
+  # nat IPv4 addresses ("host=UBID STATE TIER CORES HUGEPAGES IPV4").
+  def cmd_k8s_site(argv)
+    opts = {}
+    parse(argv, "k8s-site --location NAME") do |o|
+      o.on("--location NAME", "BYOH location") { opts[:location] = it }
+    end
+    location = Location.first(name: opts[:location] || raise(Error, "--location is required")) ||
+      raise(Error, "no location #{opts[:location]}")
+
+    profile = location.byoh_kubernetes_profile
+    project = Config.kubernetes_service_project_id && Project[Config.kubernetes_service_project_id]
+    pinned = ByohK8sPins.pinned_versions
+    rates = BillingRate.load_rates(BillingRate.rate_globs)
+    missing = ByohPreflightWarnings.missing_rates(location.name, rates, required: ByohPreflightWarnings::KUBERNETES_RATES)
+    {
+      byoh: location.byoh? ? 1 : 0,
+      kubernetes: location.byoh_kubernetes? ? "on" : "off",
+      endpoint: profile&.endpoint,
+      hostname_suffix: profile&.hostname_suffix,
+      service_cidr4: profile&.service_cidr4,
+      single_host: ByohKubernetesPlacement.single_host?(location) ? 1 : 0,
+      held: ByohK8sPins::HELD,
+      pinned: pinned.join(","),
+      selectable: Option.selectable_kubernetes_versions_for(location).join(","),
+      service_project: project&.ubid,
+      service_project_billable: project&.billable,
+      monitor_scope: Array(Config.monitor_resource_types).join(","),
+      k8s_rates_missing: missing.map { it.join("/") }.join(","),
+    }.each { |k, value| @out.puts "#{k}=#{value}" }
+    pinned.each do |minor|
+      candidate = Option.kubernetes_upgrade_candidate(minor)
+      @out.puts "version=#{minor} #{ByohK8sPins::PINS[minor]["kubernetes_version"]} #{pinned.include?(candidate) ? candidate : "-"}"
+    end
+    ByohK8sPins.warnings.each { @out.puts "pin_warning=#{it}" }
+    internet = VmHost::IP4_EXPOSURE_POOLS["internet"]
+    VmHost.where(location_id: location.id).order(:id).all.each do |host|
+      free_ip4 = ByohPool.new(host).rows.count { !it[:vm_id] && !it[:reserved] && internet.include?(it[:exposure]) }
+      cores = host.total_cores && host.total_cores - host.used_cores
+      hugepages = host.total_hugepages_1g - host.used_hugepages_1g
+      @out.puts "host=#{host.ubid} #{host.allocation_state} #{host.virt_tier} #{cores || "-"} #{hugepages} #{free_ip4}"
+    end
+    0
+  end
+
+  # A cluster as key=value lines for k8s-e2e.sh: its state and endpoints,
+  # each nodepool ("nodepool=UBID NAME NODE_COUNT VERSION LABEL"), each
+  # node ("node=UBID ROLE STATE VM VM_STATE HOST IP4 PUBLIC_IP4", ROLE cp
+  # or the nodepool's name, "-" for what is not there), the services load
+  # balancer's VMs, ports and up ports, the open pages of the cluster and
+  # its nodes, and its billing records ("billing=TYPE FAMILY open|closed
+  # FROM TO AMOUNT"). A deleted cluster prints exists=0, what of it is
+  # left (node VMs named after it or after a --nodepool, its load
+  # balancers, subnet and firewalls) and its billing records, which
+  # outlive it.
+  def cmd_k8s_cluster(argv)
+    opts = {nodepools: []}
+    parse(argv, "k8s-cluster --cluster UBID [--nodepool UBID]...") do |o|
+      o.on("--cluster UBID", "KubernetesCluster ubid") { opts[:cluster] = it }
+      o.on("--nodepool UBID", "Nodepool ubid whose node VMs count as left over once the cluster is deleted") { opts[:nodepools] << it }
+    end
+    key = opts[:cluster] || raise(Error, "--cluster is required")
+    raise Error, "no cluster #{key}" unless key.match?(CLUSTER_UBID)
+    if (bad = opts[:nodepools].find { !it.match?(NODEPOOL_UBID) })
+      raise Error, "no nodepool #{bad}"
+    end
+
+    id = UBID.to_uuid(key)
+    if (cluster = KubernetesCluster[id])
+      print_k8s_cluster(cluster)
+    else
+      vm_names = [key, *opts[:nodepools]].map { Sequel.like(:name, "#{it}-%") }
+      {
+        exists: 0,
+        leftover_vms: Vm.where(Sequel.|(*vm_names)).count,
+        leftover_lbs: LoadBalancer.where(name: ["#{key}-apiserver", "#{key}-services"]).count,
+        leftover_subnets: PrivateSubnet.where(name: "#{key}-subnet").count,
+        leftover_firewalls: Firewall.where(Sequel.like(:name, "#{key}-%")).count,
+      }.each { |k, value| @out.puts "#{k}=#{value}" }
+    end
+    BillingRecord.where(resource_id: id).order(Sequel.function(:lower, :span), :id).all.each do |record|
+      rate = record.billing_rate
+      span = record.span
+      @out.puts "billing=#{rate["resource_type"]} #{rate["resource_family"]} #{span.unbounded_end? ? "open" : "closed"} #{span.begin.utc.iso8601} #{span.unbounded_end? ? "-" : span.end.utc.iso8601} #{record.amount.to_i}"
+    end
+    0
+  end
+
+  def print_k8s_cluster(cluster)
+    lb = cluster.services_lb
+    nodes = cluster.all_nodes(eager: {vm: [:vm_host, :assigned_vm_address]})
+    node_vm_ids = nodes.map(&:vm_id)
+    {
+      exists: 1,
+      name: cluster.name,
+      location: cluster.location.name,
+      project: cluster.project.ubid,
+      version: cluster.version,
+      label: cluster.strand.label,
+      display_state: cluster.display_state,
+      cp_node_count: cluster.cp_node_count,
+      single_host: cluster.byoh_single_host ? 1 : 0,
+      kubeconfig: cluster.kubeconfig ? 1 : 0,
+      api_server_url: cluster.byoh_api_server_url,
+      internal_endpoint: (cluster.internal_endpoint_name if cluster.api_server_lb),
+      services_endpoints: cluster.byoh_services_endpoints.join(","),
+      services_lb: lb&.ubid,
+      services_lb_vms: lb ? lb.vms.map(&:ubid).sort.join(",") : "",
+      services_lb_ports: lb ? lb.ports.map { "#{it.src_port}:#{it.dst_port}" }.sort.join(",") : "",
+      services_lb_up: lb ? lb.active_vm_ports.count : 0,
+      node_vm_billing_open: BillingRecord.active.where(resource_id: node_vm_ids).count,
+    }.each { |k, value| @out.puts "#{k}=#{value}" }
+    cluster.nodepools.each do |np|
+      @out.puts "nodepool=#{np.ubid} #{np.name} #{np.node_count} #{np.version} #{np.strand.label}"
+    end
+    roles = cluster.nodepools.to_h { [it.id, it.name] }
+    nodes.each do |node|
+      vm = node.vm
+      fields = [node.ubid, roles.fetch(node.kubernetes_nodepool_id, "cp"), node.state, vm.ubid, vm.display_state, vm.vm_host&.ubid, vm.ip4&.to_s, vm.public_ip4&.to_s]
+      @out.puts "node=#{fields.map { it || "-" }.join(" ")}"
+    end
+    Page.active.where(resource_id: [cluster.id, *nodes.map(&:id)]).order(:created_at, :id).all.each do |page|
+      @out.puts "page=#{page.summary}"
+    end
+  end
+
   HOST_UBID = /\Avh[0-9a-z]{24}\z/
+  CLUSTER_UBID = /\Akc[0-9a-z]{24}\z/
+  NODEPOOL_UBID = /\Akn[0-9a-z]{24}\z/
   VM_UBID = /\Avm[0-9a-z]{24}\z/
 
   def snapshot(host)
