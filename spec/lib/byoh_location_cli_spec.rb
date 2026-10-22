@@ -369,7 +369,7 @@ RSpec.describe ByohLocationCli do
       ready!
       write_rates(dir, location.name, full_rates(location.name) + k8s_rates(location.name).first(1))
       expect(cli("set", location.name, "--kubernetes")[2])
-        .to eq "! cannot turn Kubernetes on: location byoh-1 has no billing rate for KubernetesControlPlaneVCpu/burstable, KubernetesWorkerVCpu/standard, KubernetesWorkerStorage/standard; run: bin/byoh-location rates --location byoh-1 --rates-from hetzner-fsn1\n"
+        .to eq "! cannot turn Kubernetes on: location byoh-1 has no billing rate for KubernetesControlPlaneVCpu/burstable, KubernetesWorkerVCpu/standard, KubernetesWorkerVCpu/burstable, KubernetesWorkerStorage/standard; run: bin/byoh-location rates --location byoh-1 --rates-from hetzner-fsn1\n"
     end
 
     it "refuses to turn it on, or to keep it on, without the kvm tier" do

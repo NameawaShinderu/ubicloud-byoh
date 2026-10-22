@@ -109,7 +109,7 @@ RSpec.describe ByohPreflightWarnings do
         pin_k8s_versions
         expect(warnings_with(full_rates)).to eq [
           "location byoh-1 offers Kubernetes, but KUBERNETES_SERVICE_PROJECT_ID is unset",
-          "location byoh-1 offers Kubernetes, but has no billing rate for KubernetesControlPlaneVCpu/standard, KubernetesControlPlaneVCpu/burstable, KubernetesWorkerVCpu/standard, KubernetesWorkerStorage/standard",
+          "location byoh-1 offers Kubernetes, but has no billing rate for KubernetesControlPlaneVCpu/standard, KubernetesControlPlaneVCpu/burstable, KubernetesWorkerVCpu/standard, KubernetesWorkerVCpu/burstable, KubernetesWorkerStorage/standard",
           "location byoh-1 offers Kubernetes, but no host there has an unreserved public or nat IPv4 pool address, which every cluster node needs",
           "location byoh-1 offers Kubernetes, but no version in #{Option.selectable_kubernetes_versions.join(", ")} has pinned node packages (lib/byoh_k8s_pins.rb), so no cluster can be created there yet",
         ]

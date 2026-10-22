@@ -22,11 +22,13 @@ module ByohPreflightWarnings
 
   # The rates managed Kubernetes looks up on top of those: the control
   # plane's vCPUs and a worker's vCPUs and storage (prog/kubernetes,
-  # model/kubernetes/kubernetes_node.rb).
+  # model/kubernetes/kubernetes_node.rb). The API takes burstable worker
+  # sizes, so a burstable node pool needs its own worker rate.
   KUBERNETES_RATES = [
     %w[KubernetesControlPlaneVCpu standard],
     %w[KubernetesControlPlaneVCpu burstable],
     %w[KubernetesWorkerVCpu standard],
+    %w[KubernetesWorkerVCpu burstable],
     %w[KubernetesWorkerStorage standard],
   ].freeze
 
