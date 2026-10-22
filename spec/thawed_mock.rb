@@ -120,7 +120,7 @@ module ThawedMock
 
   # Other Classes
   allow_mocking(BillingRate, :from_resource_properties, :rates)
-  allow_mocking(ByohK8sPins, :pinned?, :pinned_versions)
+  allow_mocking(ByohK8sPins, :pinned?, :pinned_versions, :warnings)
   allow_mocking(ByohVirtTiers, :shipped?, :multitenant_checked?)
   allow_mocking(Clog, :emit, :write)
   allow_mocking(CloudflareClient, :new)

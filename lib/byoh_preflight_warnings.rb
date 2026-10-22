@@ -102,6 +102,7 @@ module ByohPreflightWarnings
     if Option.selectable_kubernetes_versions_for(location).empty?
       warnings << "location #{location.name} offers Kubernetes, but no version in #{Option.selectable_kubernetes_versions.join(", ")} has pinned node packages (lib/byoh_k8s_pins.rb), so no cluster can be created there yet"
     end
+    ByohK8sPins.warnings.each { warnings << "location #{location.name} offers Kubernetes, but #{it}" }
     warnings
   end
 

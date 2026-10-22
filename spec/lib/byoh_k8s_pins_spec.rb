@@ -8,8 +8,38 @@ RSpec.describe ByohK8sPins do
   end
 
   it "offers each minor with a complete pin set once released" do
-    expect(described_class.pinned_versions(held: nil)).to eq ["v1.37", "v1.36"]
-    expect(described_class.pinned?("v1.0", held: nil)).to be false
+    now = Time.utc(2026, 10, 22)
+    expect(described_class.pinned_versions(held: nil, now:)).to eq ["v1.37", "v1.36"]
+    expect(described_class.pinned?("v1.0", held: nil, now:)).to be false
+  end
+
+  it "offers no minor once the signing key has expired" do
+    expect(described_class.pinned_versions(held: nil, now: Time.utc(2026, 12, 28, 23, 59))).to eq ["v1.37", "v1.36"]
+    expect(described_class.pinned_versions(held: nil, now: Time.utc(2026, 12, 29))).to eq []
+  end
+
+  describe ".warnings" do
+    it "is quiet while the key is far from expiry and the pins are fresh" do
+      expect(described_class.warnings(now: Time.utc(2026, 10, 22))).to eq []
+    end
+
+    it "names the key from 30 days before it expires" do
+      expect(described_class.warnings(now: Time.utc(2026, 11, 29, 12), fetched_on: "2026-11-20")).to eq [
+        "the pkgs.k8s.io signing key (rhizome/kubernetes/keys) expires on 2026-12-29 (29 days); then no Kubernetes version is offered and node creates, scale-ups and upgrades fail; commit the refreshed key and its sha256 in lib/byoh_k8s_pins.rb",
+      ]
+    end
+
+    it "names an expired key and stale noble-updates pins" do
+      expect(described_class.warnings(now: Time.utc(2027, 1, 5))).to eq [
+        "the pkgs.k8s.io signing key (rhizome/kubernetes/keys) expired on 2026-12-29, so no Kubernetes version is offered and node installs fail; commit the refreshed key and its sha256 in lib/byoh_k8s_pins.rb",
+        "the node pins in lib/byoh_k8s_pins.rb were fetched on 2026-10-22 (75 days ago); noble-updates drops a superseded kernel or containerd, and node installs then fail, so refresh NOBLE",
+      ]
+    end
+
+    it "names pins older than a kernel SRU cycle" do
+      expect(described_class.warnings(now: Time.utc(2026, 11, 12), key: described_class::KEY.merge("expires" => "2028-01-01"))).to eq []
+      expect(described_class.warnings(now: Time.utc(2026, 11, 13), key: described_class::KEY.merge("expires" => "2028-01-01")).first).to include "(22 days ago)"
+    end
   end
 
   it "lists the minors that have a pin set" do

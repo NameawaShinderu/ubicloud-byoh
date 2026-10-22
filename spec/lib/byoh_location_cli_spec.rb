@@ -320,6 +320,7 @@ RSpec.describe ByohLocationCli do
 
     it "turns Kubernetes on with its settings, audits it and shows it" do
       ready!
+      allow(ByohK8sPins).to receive(:warnings).and_return([])
       status, output, error = cli("set", location.name, "--kubernetes", "--k8s-service-cidr", "172.31.0.0/16", "--k8s-endpoint", "pool", "--k8s-hostname-suffix", "k8s.example.com")
       expect([status, output]).to eq [0, "Updated location byoh-1.\nKubernetes in location byoh-1: on (endpoint pool, service CIDR 172.31.0.0/16, hostname suffix k8s.example.com).\n"]
       expect(error).to eq "warning: location byoh-1 offers Kubernetes, but no version in #{Option.selectable_kubernetes_versions.join(", ")} has pinned node packages (lib/byoh_k8s_pins.rb), so no cluster can be created there yet\n"

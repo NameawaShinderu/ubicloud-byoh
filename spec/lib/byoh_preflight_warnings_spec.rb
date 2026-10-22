@@ -88,6 +88,7 @@ RSpec.describe ByohPreflightWarnings do
 
       before do
         location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+        allow(ByohK8sPins).to receive(:warnings).and_return([])
       end
 
       def add_pool(cidr, exposure)
@@ -125,6 +126,13 @@ RSpec.describe ByohPreflightWarnings do
           "location byoh-1 offers Kubernetes, but its service network 10.96.0.0/12 overlaps underlay_cidrs 10.98.0.0/16",
           "location byoh-1 offers Kubernetes, but its service network 10.96.0.0/12 overlaps an IPv4 pool 10.98.2.0/30",
         ]
+      end
+
+      it "passes on what the pins say must be refreshed" do
+        allow(Config).to receive(:kubernetes_service_project_id).and_return(Project.create(name: "k8s-service").id)
+        add_pool("5.9.10.0/30", "public")
+        allow(ByohK8sPins).to receive_messages(pinned_versions: [Option.selectable_kubernetes_versions.first], warnings: ["the signing key expires soon"])
+        expect(warnings_with(full_rates + k8s_rates)).to eq ["location byoh-1 offers Kubernetes, but the signing key expires soon"]
       end
 
       it "is quiet with the service project, the rates and a pinned version" do

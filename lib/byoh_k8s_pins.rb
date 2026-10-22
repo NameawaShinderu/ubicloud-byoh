@@ -30,6 +30,12 @@
 # refuses an expired key, and the fix is committing the refreshed key
 # file with its new sha256 (the fingerprint stays).
 #
+# Neither limit shows until a node install fails, so warnings (printed
+# by bin/byoh-k8s status and bin/byoh-config-check) names the key from
+# KEY_WARN_DAYS before it expires and the noble-updates pins once
+# FETCHED_ON is older than ARCHIVE_WARN_DAYS (a kernel SRU cycle), and
+# pinned? stops offering every minor once the key has expired.
+#
 # A set with a nil value refuses: complete? is false, so no location
 # offers that minor and no node installs it.
 module ByohK8sPins
@@ -42,6 +48,11 @@ module ByohK8sPins
   HELD = "nodes still take kubeadm's 10.96.0.0/12, not the location's service network"
 
   ARCH = "amd64"
+
+  # The day every value below was fetched.
+  FETCHED_ON = "2026-10-22"
+  KEY_WARN_DAYS = 30
+  ARCHIVE_WARN_DAYS = 21
 
   # pkgs.k8s.io serves the same key file for every minor.
   KEY = {
@@ -110,12 +121,41 @@ module ByohK8sPins
     !packages.nil? && packages.values.all? { it.is_a?(Array) && it.length == 2 && it.none?(&:nil?) }
   end
 
-  def self.pinned?(version, held: HELD)
-    held.nil? && complete?(PINS[version])
+  def self.pinned?(version, held: HELD, now: Time.now)
+    held.nil? && complete?(PINS[version]) && !key_expired?(now)
   end
 
-  def self.pinned_versions(held: HELD)
-    PINS.keys.select { pinned?(it, held:) }
+  def self.pinned_versions(held: HELD, now: Time.now)
+    PINS.keys.select { pinned?(it, held:, now:) }
+  end
+
+  def self.utc_day(date)
+    Time.utc(*date.split("-").map { Integer(it, 10) })
+  end
+
+  def self.days_until(date, now)
+    ((utc_day(date) - now) / 86400).floor
+  end
+
+  # From the start of the day: gpg puts the expiry at a time of day.
+  def self.key_expired?(now = Time.now, key: KEY)
+    now >= utc_day(key["expires"])
+  end
+
+  # What the operator must refresh before node installs start failing.
+  def self.warnings(now: Time.now, key: KEY, fetched_on: FETCHED_ON)
+    warnings = []
+    days = days_until(key["expires"], now)
+    if key_expired?(now, key:)
+      warnings << "the pkgs.k8s.io signing key (rhizome/kubernetes/keys) expired on #{key["expires"]}, so no Kubernetes version is offered and node installs fail; commit the refreshed key and its sha256 in lib/byoh_k8s_pins.rb"
+    elsif days < KEY_WARN_DAYS
+      warnings << "the pkgs.k8s.io signing key (rhizome/kubernetes/keys) expires on #{key["expires"]} (#{days} days); then no Kubernetes version is offered and node creates, scale-ups and upgrades fail; commit the refreshed key and its sha256 in lib/byoh_k8s_pins.rb"
+    end
+    age = -days_until(fetched_on, now)
+    if age > ARCHIVE_WARN_DAYS
+      warnings << "the node pins in lib/byoh_k8s_pins.rb were fetched on #{fetched_on} (#{age} days ago); noble-updates drops a superseded kernel or containerd, and node installs then fail, so refresh NOBLE"
+    end
+    warnings
   end
 
   # What build-node-image --first-boot reads on stdin.
