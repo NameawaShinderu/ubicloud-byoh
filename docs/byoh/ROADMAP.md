@@ -66,7 +66,7 @@ Readers: operators who run the platform and developers who build it.
 | Firewall, LB, private subnets | Code exists (upstream) | LB membership change dropped DNS SNAT (`prog/vnet/update_load_balancer_node.rb`; fixed on `k8s-byoh` for BYOH hosts); private networking on ULA hosts likely broken (UNVERIFIED live) |
 | Capacity | 2-3 standard-2 VMs per m8i | Accounting causes in [COMPUTE.md §1](COMPUTE.md) |
 | Console | `serial.log` written on the host only (`rhizome/host/lib/vm_setup.rb:788`) | No UI, API or CLI |
-| Managed Kubernetes | Built on branch `k8s-byoh` (MK below): clusters, node pools, kubeconfig, Services, volumes, upgrades from the UI, API and `ubi kc` | Not run on a real site (UNVERIFIED); single host per cluster on ULA sites; no stable VIP ([KUBERNETES.md](KUBERNETES.md)) |
+| Managed Kubernetes | Built on branch `k8s-byoh` (MK below): clusters, node pools, kubeconfig, Services, volumes, upgrades from the UI, API and `ubi kc` Real run passed on AWS 2026-10-22 (VERIFY.md §9); single host per cluster on ULA sites; no stable VIP; multi-host, HA and a public endpoint UNVERIFIED ([KUBERNETES.md](KUBERNETES.md)) |
 
 ### 2.3 Commits on `byoh-driver` so far
 
@@ -230,7 +230,7 @@ Not done in M0:
 | Gates | Spec gate green with U1 goldens unchanged (kvm, the QEMU-GPU path, container and emulated). L4-T1 (`pvm-go-no-go.sh`) **GO** on AWS m6i.large: CPU 87%, memory 95-100%, syscalls 47%, fork+exec 32% of the host, recovery-check pass. L4-T2 (`pvm-e2e.sh` on an m6i.2xlarge: host add, VMs, lifecycle, reboots, a power cycle, guest-pin rollout, refusals, stock return, delete, billing, teardown) **passed** in run pvm1 (2026-10-17, VERIFY.md §8), except the guest-pin rollout (NOT RUN, UNVERIFIED): CPU 97%, memory about 100%, ubiblk 4k random I/O 93% of the host. |
 | Customer can | In a hidden location whose operator offers `pvm` and grants the project: create `pvm-*` VMs (`ubuntu-noble`) with VM isolation on cloud instances without nested virtualization. |
 
-#### MK. Managed Kubernetes on BYOH sites (branch `k8s-byoh`) [CODE DONE 2026-10-22; real run UNVERIFIED]
+#### MK. Managed Kubernetes on BYOH sites (branch `k8s-byoh`) [DONE 2026-10-22; real run passed on AWS, VERIFY.md §9]
 
 | Item | Detail |
 |---|---|

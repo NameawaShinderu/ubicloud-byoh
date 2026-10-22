@@ -375,3 +375,20 @@ The run found two script bugs, fixed on `pvm-build`: re-registering the same ins
 
 It also found that a packaged control plane served no API: `clover.rb` routes only `api.*` hosts to the API, and the TLS front served the `--url` host alone, so `ubi` got the HTML login page. `install.sh` now serves `api.<host>` (branch `api-front`, merged into `pvm-build`). Verified on the same control plane after a release switch: a Let's Encrypt certificate for `api.15-206-161-137.sslip.io`, an unauthenticated JSON 401, and `bin/ubi vm list` against `https://api.<host>/cli`.
 
+## 9. Real-infrastructure run k8s1: managed Kubernetes (AWS ap-south-1, 2026-10-22)
+
+A control plane (t3.large, `install.sh --kubernetes`, production mode, `--tls acme`) and one m8i.4xlarge with nested KVM, an extra 80 GiB EBS for VM storage and 5 EIP-backed `fabric`/`nat` pool addresses, created and removed by `scripts/byoh/test/aws-e2e/` (run `k8s1`, about 1.7 hours). Branch `k8s-byoh`; `scripts/byoh/test/real/k8s-e2e.sh all`.
+
+| Phase | Result |
+|---|---|
+| preflight, k8s-enable, location | pass: `ubicloud-admin k8s enable` (service project not billable, `KUBERNETES_BYOH_ONLY=true`, scoped monitor running); `site set --kubernetes`; rates copied |
+| create, wait-running | pass: a v1.36.5 cluster (1 control-plane node, 1 worker) running in 1280 s, nodes installed from the sha256 pins on first boot |
+| kubeconfig, show, nodes-ready | pass: the downloaded kubeconfig works (IP endpoint, `tls-server-name`); nodes Ready on `ubuntu-noble`, the pinned kernel and containerd, etcd snapshot timer enabled |
+| deploy, service-lb, pvc | pass: an nginx Deployment; a Service through the services load balancer on the pool addresses; a PVC on `ubicloud-standard`. The public-EIP Service check NOT RUN (no data-plane ingress before host_guard, M7) |
+| upgrade | pass in 1656 s: v1.36.5 → v1.37.1, the control-plane node and worker replaced, PV data kept |
+| scale, etcd-snapshot, billing, destroy, teardown | pass: the node pool scaled up; an etcd snapshot in the encrypted control-plane backup; billing records for the cluster; the cluster and everything of it deleted |
+
+The run found two bugs, fixed on `k8s-byoh` before the cluster phases: `ubicloud-admin k8s enable` rejected the JSON log line `bin/byoh-k8s` prints when it creates the service project (so `install.sh --kubernetes` failed on every fresh install), and `KUBERNETES_BYOH_ONLY` could never be set because Config's bool cast turns an unset variable into false (now `bool_or_nil`).
+
+Still UNVERIFIED (the report's never-run list): clusters over several hosts (M10), a 3-node control plane, a node failure, an etcd restore, the snapshot timer firing, the web UI, the hostname-suffix mode and `k8s dns`, the ULA return route, metrics-server, and the public endpoint.
+

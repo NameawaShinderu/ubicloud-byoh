@@ -2,7 +2,7 @@
 
 Upstream Ubicloud's managed Kubernetes runs on BYOH sites that opt in. It includes clusters, node pools, a downloadable kubeconfig, a services load balancer, the `ubicloud-standard` storage class, upgrades and deletion, from the web UI, the API and the `ubi` CLI. Phase 1 covers KVM-tier hosts only. This page is the operator and customer guide (branch `k8s-byoh`).
 
-**Status: UNVERIFIED.** Nothing on this page has run on a real site yet. The code is covered by specs, and the shell scripts were checked with stub harnesses. A pass of the real-run script `scripts/byoh/test/real/k8s-e2e.sh` on AWS (§16) verifies only what its phases check; everything its report lists as never run stays UNVERIFIED after that pass, including the web UI, the hostname-suffix mode and `ubicloud-admin k8s dns`, the hourly etcd snapshot timer firing, the ULA return route, metrics-server, multi-host clusters and high availability.
+**Status: the real-run script passed on AWS on 2026-10-22** (`scripts/byoh/test/real/k8s-e2e.sh`, run k8s1, VERIFY.md §9): create, kubeconfig, nodes Ready, a Deployment, a Service through the load balancer, a PVC, an upgrade v1.36 → v1.37, a scale-up, an etcd snapshot, billing and deletion on one nested-KVM host. That pass verifies only what its phases check; everything its report lists as never run stays UNVERIFIED after that pass, including the web UI, the hostname-suffix mode and `ubicloud-admin k8s dns`, the hourly etcd snapshot timer firing, the ULA return route, metrics-server, multi-host clusters and high availability.
 
 | § | Section | For |
 |---|---|---|
