@@ -48,4 +48,13 @@ RSpec.describe ByohKubernetesProfile do
     expect(described_class.new({"enabled" => true, "endpoint" => "pool", "service_cidr4" => "172.31.0.0/16", "hostname_suffix" => "k8s.example.com"}).summary)
       .to eq "on (endpoint pool, service CIDR 172.31.0.0/16, hostname suffix k8s.example.com)"
   end
+
+  it "names a cluster's endpoints only under a hostname suffix" do
+    cluster = instance_double(KubernetesCluster, name: "kc1", ubid: "kc0123456789abcdefghijwxyz")
+    expect(described_class.new({"enabled" => true}).apiserver_hostname(cluster)).to be_nil
+    expect(described_class.new({"enabled" => true}).services_hostname(cluster)).to be_nil
+    profile = described_class.new({"enabled" => true, "hostname_suffix" => "k8s.example.com"})
+    expect(profile.apiserver_hostname(cluster)).to eq "kc1-apiserver-jwxyz.k8s.example.com"
+    expect(profile.services_hostname(cluster)).to eq "kc1-services-jwxyz.k8s.example.com"
+  end
 end

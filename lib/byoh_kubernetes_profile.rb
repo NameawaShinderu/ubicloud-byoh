@@ -96,6 +96,24 @@ class ByohKubernetesProfile
       .empty?
   end
 
+  # The names of a cluster's endpoints under the hostname suffix, built
+  # like upstream's load balancer hostnames
+  # (KubernetesClusterNexus#create_load_balancers); nil without a suffix,
+  # where the clusters use IP endpoints.
+  def apiserver_hostname(cluster)
+    "#{cluster.name}-apiserver-#{cluster.ubid[-5..]}.#{hostname_suffix}" if hostname_suffix
+  end
+
+  def services_hostname(cluster)
+    "#{cluster.name}-services-#{cluster.ubid[-5..]}.#{hostname_suffix}" if hostname_suffix
+  end
+
+  # The IPv4 customers reach a node VM on: its public address, or with
+  # endpoint pool its pool address. Nil while the VM has none.
+  def client_ip4(vm)
+    ((endpoint == "pool") ? vm.ip4 : vm.public_ip4)&.to_s
+  end
+
   # One line for bin/byoh-location show.
   def summary
     return "off" unless enabled?

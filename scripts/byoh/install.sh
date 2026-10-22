@@ -15,7 +15,7 @@
 #     [--smtp-file F|-] [--billing-rates-dir DIR] \
 #     [--backup-target DIR] [--backup-recipient age1...|--backup-recipient-file F] \
 #     [--update-env KEY]... [--skip-check clock|mem|listen]... \
-#     [--stage tools|release|all] [--no-start]
+#     [--kubernetes] [--stage tools|release|all] [--no-start]
 #
 #   sudo bash install.sh --stage release --version v0.2.0 \
 #     --source-git ~/ubicloud --ref <commit>
@@ -52,6 +52,14 @@
 # the URL stays); the exit-2 message names them. The new front comes up
 # first, then the old one is stopped. With --no-start the old front is
 # left running and front.conf unchanged.
+#
+# --kubernetes runs ubicloud-admin k8s enable after the backup step:
+# the service project of managed Kubernetes, KUBERNETES_SERVICE_PROJECT_ID,
+# KUBERNETES_BYOH_ONLY and the scoped monitor (MONITOR_RESOURCE_TYPES)
+# in /etc/ubicloud/env, ubicloud-monitor enabled and a restart (none
+# with --no-start). It is idempotent and has no default: a run without
+# it changes none of these. Sites opt in afterwards with ubicloud-admin
+# site set NAME --kubernetes (docs/byoh/KUBERNETES.md).
 #
 # --stage tools stops after the packages and the tools, which only needs
 # a source (for mise.toml). The default stage, all, also needs --version,
@@ -152,7 +160,7 @@ API_ARG="" NO_API=0 API_HOST="" API_SERVE=1
 SRC_TARBALL="" SRC_REV="" SRC_GIT="" SRC_REF=""
 CERT_FILE="" KEY_FILE="" CF_TOKEN_FILE=""
 SMTP_FILE="" BILLING_DIR="" BACKUP_TARGET="" BACKUP_RECIPIENT="" BACKUP_RECIPIENT_FILE=""
-NO_START=0
+NO_START=0 KUBERNETES=0
 EFFECTIVE_PORT=3000
 declare -A SKIP_CHECK=() UPDATE_ENV=()
 
@@ -188,6 +196,7 @@ parse_args() {
       --skip-check) need_arg "$@"; SKIP_CHECK[$2]=1; shift ;;
       --stage) need_arg "$@"; STAGE=$2; shift ;;
       --no-start) NO_START=1 ;;
+      --kubernetes) KUBERNETES=1 ;;
       --mgmt-endpoint) usage_die "--mgmt-endpoint is available in M8" ;;
       --import-env-rb) usage_die "--import-env-rb is available with scripts/byoh/migrate-from-dev.sh" ;;
       --smtp) usage_die "--smtp would put a password on the command line; use --smtp-file F (mode 0600) or --smtp-file -" ;;
@@ -225,6 +234,7 @@ validate_args() {
     usage_die "give a source: --source-git DIR --ref REF, or --source-tarball F --source-rev REV"
   fi
 
+  [[ $STAGE == all || $KUBERNETES == 0 ]] || usage_die "--kubernetes changes settings, so it goes with the default stage (all), not --stage $STAGE"
   [[ $STAGE == tools ]] && return 0
 
   [[ $VERSION =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ && $VERSION != *.tmp ]] ||
@@ -1712,6 +1722,18 @@ EOF
 
 # --- step 12: install smoke ---------------------------------------------------------------------
 
+# --kubernetes: ubicloud-admin k8s enable, under this script's lock
+# (fd 9, which ubicloud-admin inherits and takes as its own).
+step_kubernetes() {
+  ((KUBERNETES)) || return 0
+  grep -q '^cmd_k8s()' "$ADMIN_BIN" ||
+    die "--kubernetes: the current release's ubicloud-admin has no k8s command; build a release that has it"
+  local args=(k8s enable)
+  ((NO_START == 0)) || args+=(--no-restart)
+  UBICLOUD_ADMIN_LOCK_INHERITED=1 "$ADMIN_BIN" "${args[@]}" ||
+    die "ubicloud-admin k8s enable failed (above); fix the cause, then run install.sh again or ubicloud-admin k8s enable"
+}
+
 # ubicloud-admin smoke: puma and the front answer, the front's unit, web
 # and respirate run, bin/byoh-config-check has no fail, and in
 # production bin/production_check passes. It changes no setting and no
@@ -1788,6 +1810,7 @@ main() {
     step_units
   fi
   step_backup
+  step_kubernetes
   step_smoke
 
   echo
@@ -1798,6 +1821,7 @@ main() {
   echo "  sudo ubicloud-admin account create --email $ADMIN_EMAIL"
   echo "  sudo ubicloud-admin backup now"
   echo "  sudo ubicloud-admin status"
+  ((KUBERNETES == 0)) || echo "  Kubernetes: sudo ubicloud-admin k8s status, then ubicloud-admin site set NAME --kubernetes (docs/byoh/KUBERNETES.md)"
   echo "  Front:    --tls $TLS"
   if [[ $TLS == none ]]; then
     echo "  --tls none serves 127.0.0.1:$EFFECTIVE_PORT only; reach it with ssh -L $EFFECTIVE_PORT:127.0.0.1:$EFFECTIVE_PORT (browser use UNVERIFIED)"

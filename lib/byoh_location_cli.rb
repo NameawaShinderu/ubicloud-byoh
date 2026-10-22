@@ -433,7 +433,7 @@ class ByohLocationCli
 
     if enabling
       project_id = Config.kubernetes_service_project_id
-      raise Error, "cannot turn Kubernetes on: KUBERNETES_SERVICE_PROJECT_ID is unset; set it to the project that owns the cluster nodes (docs/byoh/KUBERNETES.md)" unless project_id
+      raise Error, "cannot turn Kubernetes on: KUBERNETES_SERVICE_PROJECT_ID is unset; run ubicloud-admin k8s enable (in a development checkout: bin/byoh-k8s enable --format env-rb), which creates the project that owns the cluster nodes" unless project_id
       raise Error, "cannot turn Kubernetes on: KUBERNETES_SERVICE_PROJECT_ID names no project (#{project_id})" unless Project[project_id]
 
       missing = ByohPreflightWarnings.missing_rates(location.name, required: ByohPreflightWarnings::KUBERNETES_RATES)

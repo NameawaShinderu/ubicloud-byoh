@@ -12,8 +12,8 @@
 #   run.sh SCENARIO...         run scenarios, each in a fresh container
 #
 # Scenarios: parity envfmt verify fresh rerun flags smoke kill restart
-# reboot tls-provided tunnel backup admin devshim gate-journal migrate
-# migrate-preM1 upgrade-manual (or "all").
+# reboot tls-provided tunnel backup admin k8s-enable devshim gate-journal
+# migrate migrate-preM1 upgrade-manual (or "all").
 # Logs go to $UBI_M3_LOGS (default: a fresh temp dir, printed at the
 # end). UBI_M3_KEEP=1 keeps the containers for inspection.
 set -euo pipefail
@@ -1351,7 +1351,7 @@ sc_tls_provided() {
   out=$(dx tlsp curl -sk -o /dev/null -w '%{http_code} %{content_type}' --resolve "api.cp.test:443:$ip" https://api.cp.test/project) || true
   [[ $out == "000 " ]] || fail "tls-provided: caddy answers https://api.cp.test without a certificate for it: $out"
   rc=$(adm_rc tlsp status)
-  adm_last | grep -q '^warn    api: caddy does not serve api.cp.test' || fail "tls-provided: status does not report the unserved API (exit $rc): $(adm_last | grep api)"
+  grep -q '^warn    api: caddy does not serve api.cp.test' <<<"$(adm_last)" || fail "tls-provided: status does not report the unserved API (exit $rc): $(adm_last | grep api)"
   say "tls-provided: a certificate without api.cp.test warns, leaves the API unserved (no TLS for that name), and status and smoke say so"
 
   # Files and settings.
@@ -1426,7 +1426,7 @@ sc_tls_provided() {
     fail "tls-provided: smoke does not see the API: $(grep smoke "$LOGS/tlsp-api.log")"
   grep -q '^  API:      https://api.cp.test (ubi: UBI_URL=https://api.cp.test/cli' "$LOGS/tlsp-api.log" || fail "tls-provided: the summary does not name the API URL"
   rc=$(adm_rc tlsp status)
-  adm_last | grep -q '^ok      api: caddy serves the API at https://api.cp.test (HTTP 401 JSON)$' ||
+  grep -q '^ok      api: caddy serves the API at https://api.cp.test (HTTP 401 JSON)$' <<<"$(adm_last)" ||
     fail "tls-provided: status does not see the API (exit $rc): $(adm_last | grep api)"
   local -a avia=(--cacert /root/tls/cert.pem --resolve "api.cp.test:443:$ip")
   out=$(dx tlsp curl -s -w ' %{http_code} %{content_type}' "${avia[@]}" https://api.cp.test/project) || true
@@ -3395,6 +3395,76 @@ EOS
   say "$n: release prune --keep 1 removed t1, t2 and t9.tmp and kept t4 (newest) and t3 as previous, then as current; status ok on t3"
 }
 
+# --- k8s enable (BYOH Kubernetes WP5) ------------------------------------------------
+
+# env_has NAME KEY VALUE: whether the env file sets KEY='VALUE'.
+env_has() { dx "$1" grep -qxF "$2='$3'" /etc/ubicloud/env; }
+
+# ubicloud-admin k8s and install.sh --kubernetes on a real systemd: the
+# stub cases first, then enable writes the three keys, enables and
+# starts a scoped monitor that applies its scope, and a second enable
+# (and install.sh --kubernetes) changes and restarts nothing; status
+# passes; disable refuses while a location offers Kubernetes, then
+# removes the keys and disables the monitor.
+sc_k8s_enable() {
+  local out pid sums project since t
+  bash "$HARNESS_DIR/k8s-admin-stubs.sh" >>"$LOGS/harness.log" 2>&1 || fail "k8s-enable: k8s-admin-stubs.sh failed (harness.log)"
+  boot_cp k8s
+  since=$(dx k8s date '+%F %T')
+  [[ $(adm_rc k8s k8s status) == 0 ]] || fail "k8s-enable: status before enable: $(adm_last)"
+  grep -qE '^off +service project: KUBERNETES_SERVICE_PROJECT_ID is unset' <<<"$(adm_last)" || fail "k8s-enable: status before enable: $(adm_last)"
+
+  pid=$(main_pid k8s ubicloud-web)
+  [[ $(adm_rc k8s k8s enable) == 0 ]] || fail "k8s-enable: enable: $(adm_last)"
+  project=$(psql_q k8s "SELECT id FROM project WHERE name = 'ubicloud-kubernetes-service' AND NOT billable")
+  [[ $project =~ ^[0-9a-f-]{36}$ ]] || fail "k8s-enable: no service project in the database ($project)"
+  env_has k8s KUBERNETES_SERVICE_PROJECT_ID "$project" || fail "k8s-enable: KUBERNETES_SERVICE_PROJECT_ID not written"
+  env_has k8s KUBERNETES_BYOH_ONLY true || fail "k8s-enable: KUBERNETES_BYOH_ONLY not written"
+  env_has k8s MONITOR_RESOURCE_TYPES LoadBalancerVmPort,KubernetesCluster,KubernetesNode || fail "k8s-enable: MONITOR_RESOURCE_TYPES not written"
+  [[ $(dx k8s stat -c '%U:%G %a' /etc/ubicloud/env) == "root:root 600" ]] || fail "k8s-enable: the env file's mode changed"
+  [[ $(main_pid k8s ubicloud-web) != "$pid" ]] || fail "k8s-enable: enable did not restart web"
+  [[ $(dx k8s systemctl is-enabled ubicloud-monitor || true) == enabled ]] || fail "k8s-enable: ubicloud-monitor not enabled"
+  t=$(wait_for 120 dx k8s bash -c 'journalctl -u ubicloud-monitor --no-pager -o cat | grep -q "monitor scoped"') ||
+    fail "k8s-enable: the monitor never logged its scope"
+  say "k8s-enable: enable wrote the three keys, created project $project, restarted web and the monitor applied its scope after ${t}s"
+
+  [[ $(adm_rc k8s k8s status) == 0 ]] || fail "k8s-enable: status after enable: $(adm_last)"
+  out=$(adm_last)
+  grep -qE "^ok +service project: pj[0-9a-z]{24} \(ubicloud-kubernetes-service\)" <<<"$out" || fail "k8s-enable: status: $out"
+  grep -qE '^ok +unit: ubicloud-monitor active, scoped: LoadBalancerVmPort,KubernetesCluster,KubernetesNode' <<<"$out" || fail "k8s-enable: status monitor line: $out"
+
+  sums=$(dx k8s sha256sum /etc/ubicloud/env)
+  pid=$(service_pids k8s)
+  [[ $(adm_rc k8s k8s enable) == 0 ]] || fail "k8s-enable: enable again: $(adm_last)"
+  grep -q 'services: nothing changed, nothing restarted' <<<"$(adm_last)" || fail "k8s-enable: enable again: $(adm_last)"
+  install_cp k8s --kubernetes >"$LOGS/k8s-install.log" 2>&1 || fail "k8s-enable: install.sh --kubernetes failed, see $LOGS/k8s-install.log"
+  grep -q 'services: nothing changed, nothing restarted' "$LOGS/k8s-install.log" || fail "k8s-enable: install.sh --kubernetes did not run k8s enable"
+  [[ $(dx k8s sha256sum /etc/ubicloud/env) == "$sums" ]] || fail "k8s-enable: a second enable changed the env file"
+  [[ $(service_pids k8s) == "$pid" ]] || fail "k8s-enable: a second enable restarted a service"
+  [[ $(psql_q k8s "SELECT count(*) FROM project WHERE name = 'ubicloud-kubernetes-service'") == 1 ]] || fail "k8s-enable: a second enable made another project"
+  say "k8s-enable: enable and install.sh --kubernetes again: nothing changed or restarted, one project"
+
+  # disable refuses while a location offers Kubernetes.
+  psql_q k8s "INSERT INTO location (id, name, display_name, ui_name, visible, provider, byoh_network, byoh_kubernetes) VALUES (gen_random_uuid(), 'k8s-site', 'k8s-site', 'K8s Site', false, 'generic', '{}', '{\"enabled\": true}')" >/dev/null
+  sums=$(dx k8s sha256sum /etc/ubicloud/env)
+  [[ $(adm_rc k8s k8s disable) == 2 ]] || fail "k8s-enable: disable with a location offering Kubernetes: $(adm_last)"
+  grep -q 'locations k8s-site offer Kubernetes' <<<"$(adm_last)" || fail "k8s-enable: disable refusal: $(adm_last)"
+  [[ $(dx k8s sha256sum /etc/ubicloud/env) == "$sums" ]] || fail "k8s-enable: a refused disable changed the env file"
+  psql_q k8s "DELETE FROM location WHERE name = 'k8s-site'" >/dev/null
+
+  [[ $(adm_rc k8s k8s disable) == 0 ]] || fail "k8s-enable: disable: $(adm_last)"
+  for out in KUBERNETES_SERVICE_PROJECT_ID KUBERNETES_BYOH_ONLY MONITOR_RESOURCE_TYPES; do
+    dx k8s grep -q "^$out=" /etc/ubicloud/env && fail "k8s-enable: disable left $out"
+  done
+  [[ $(dx k8s systemctl is-enabled ubicloud-monitor || true) == disabled ]] || fail "k8s-enable: disable left the monitor enabled"
+  [[ $(dx k8s systemctl is-active ubicloud-monitor || true) == inactive ]] || fail "k8s-enable: disable left the monitor running"
+  [[ -n $(psql_q k8s "SELECT 1 FROM project WHERE id = '$project'") ]] || fail "k8s-enable: disable deleted the project"
+  wait_for 120 web_up k8s >/dev/null || fail "k8s-enable: web down after disable"
+  [[ $(adm_rc k8s status) == 0 ]] || fail "k8s-enable: status after disable: $(adm_last)"
+  journal_clean k8s "$since"
+  say "k8s-enable: disable refused with an opted-in location, then removed the keys, stopped the monitor and kept the project"
+}
+
 sc_reboot() {
   local t since
   boot_cp reboot
@@ -3421,8 +3491,8 @@ for arg in "$@"; do
     --prepare-image) prepare_image ;;
     --prepare-tools) prepare_tools ;;
     --prepare-release) prepare_release ;;
-    all) for s in parity envfmt verify fresh rerun flags smoke kill restart reboot tls_provided tunnel backup admin devshim gate_journal migrate migrate_preM1 upgrade_manual; do "sc_$s"; cleanup; done ;;
-    parity | envfmt | verify | fresh | rerun | flags | smoke | kill | restart | reboot | tls-provided | tunnel | backup | admin | devshim | gate-journal | migrate | migrate-preM1 | upgrade-manual)
+    all) for s in parity envfmt verify fresh rerun flags smoke kill restart reboot tls_provided tunnel backup admin k8s_enable devshim gate_journal migrate migrate_preM1 upgrade_manual; do "sc_$s"; cleanup; done ;;
+    parity | envfmt | verify | fresh | rerun | flags | smoke | kill | restart | reboot | tls-provided | tunnel | backup | admin | k8s-enable | devshim | gate-journal | migrate | migrate-preM1 | upgrade-manual)
       "sc_${arg//-/_}"
       cleanup
       ;;

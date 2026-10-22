@@ -19,7 +19,7 @@ docker network create ubi-test-net              # once, if missing
 scripts/byoh/test/run.sh --prepare-image        # ubi-m3-systemd
 scripts/byoh/test/run.sh --prepare-tools        # ubi-m3-tools: install.sh --stage tools (~4-10 min)
 scripts/byoh/test/run.sh --prepare-release      # ubi-m3-release: install.sh of the working tree
-scripts/byoh/test/run.sh all                    # or: parity envfmt verify fresh rerun flags smoke kill restart reboot tls-provided tunnel backup admin devshim gate-journal migrate migrate-preM1 upgrade-manual
+scripts/byoh/test/run.sh all                    # or: parity envfmt verify fresh rerun flags smoke kill restart reboot tls-provided tunnel backup admin k8s-enable devshim gate-journal migrate migrate-preM1 upgrade-manual
 ```
 
 `--prepare-tools` runs `scripts/byoh/install.sh --stage tools` (packages,
@@ -180,6 +180,52 @@ well-formed unknown name, unset) and in `run.sh`'s `rerun` (install.sh
 with a scoped and an unscoped enabled monitor) and `devshim` (the
 bootstrap refusal, an existing and a new `.env.rb`). Those three need the
 privileged harness and are UNVERIFIED for these cases.
+
+### ubicloud-admin k8s and install.sh --kubernetes
+
+```
+scripts/byoh/test/k8s-admin-stubs.sh
+```
+
+Needs only bash, coreutils and util-linux (`flock`), no container and
+no root; `run.sh k8s-enable` runs it first. It cuts `k8s_plan`,
+`k8s_env_write`, `kv_read` and `take_lock` out of `ubicloud-admin` and
+checks:
+
+- `k8s_plan` takes the `--format env` lines of `bin/byoh-k8s enable` and
+  `disable`, and refuses any other key (`BASE_URL`, `unset
+  CLOVER_DATABASE_URL`), a project id that is not a UUID, a
+  `KUBERNETES_BYOH_ONLY` other than true or false, a malformed
+  `MONITOR_RESOURCE_TYPES`, any other line and an empty output.
+- `k8s_env_write` replaces a key in place, adds new keys at the end,
+  keeps comments, writes 0600 and keeps the old file in
+  `$WORK/env.before`; the same settings again report no change; the
+  disable lines remove the keys; unsetting a missing key is no change.
+- `take_lock` with `UBICLOUD_ADMIN_LOCK_INHERITED=1` keeps an inherited,
+  held lock on fd 9 (the lock file made unwritable proves it does not
+  reopen it), and with the flag but no lock of its own waits and gives
+  up.
+- `cmd_k8s` usage refusals exit 2 (no verb, an unknown verb, extra
+  arguments, `status --no-restart`, `disable` under
+  `UBICLOUD_ADMIN_DRYRUN`); with no packaged layout, `--dev k8s dns`
+  under the dry run prints the `bundle exec bin/byoh-k8s` line and
+  `k8s status` without `--dev` stops with "no control plane here".
+- `install.sh --kubernetes` with `--stage tools` or `--stage release`
+  exits 2, and `main` runs `step_kubernetes`.
+
+Result (2026-10-22): passes.
+
+`run.sh k8s-enable` (the release must be re-prepared from a tree with
+WP5) checks on real systemd: `k8s status` reports off; `k8s enable`
+creates the not-billable project, writes the three keys (env file still
+root 0600), restarts web, enables the monitor, which logs `monitor
+scoped`; `status` passes with the monitor line; a second `k8s enable` and
+`install.sh --kubernetes` change and restart nothing and make no second
+project; `k8s disable` refuses (2) while a location offers Kubernetes
+and changes nothing, then removes the keys, disables and stops the
+monitor and keeps the project; `status` passes and the journal is
+clean. UNVERIFIED: it needs the privileged harness, which this
+machine's rules for the k8s work do not allow.
 
 ### Host preflight fixtures (WP5)
 

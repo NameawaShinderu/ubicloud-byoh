@@ -354,7 +354,7 @@ RSpec.describe ByohLocationCli do
 
     it "refuses to turn it on without the service project" do
       allow(Config).to receive(:kubernetes_service_project_id).and_return(nil)
-      expect(cli("set", location.name, "--kubernetes")[2]).to eq "! cannot turn Kubernetes on: KUBERNETES_SERVICE_PROJECT_ID is unset; set it to the project that owns the cluster nodes (docs/byoh/KUBERNETES.md)\n"
+      expect(cli("set", location.name, "--kubernetes")[2]).to eq "! cannot turn Kubernetes on: KUBERNETES_SERVICE_PROJECT_ID is unset; run ubicloud-admin k8s enable (in a development checkout: bin/byoh-k8s enable --format env-rb), which creates the project that owns the cluster nodes\n"
       allow(Config).to receive(:kubernetes_service_project_id).and_return("8dc4ea56-cf1f-4d8b-8b70-37b7d3a6e5d0")
       expect(cli("set", location.name, "--kubernetes")[2]).to eq "! cannot turn Kubernetes on: KUBERNETES_SERVICE_PROJECT_ID names no project (8dc4ea56-cf1f-4d8b-8b70-37b7d3a6e5d0)\n"
       expect(location.reload.byoh_kubernetes).to be_nil
