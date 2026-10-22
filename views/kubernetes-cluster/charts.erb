@@ -4,7 +4,7 @@
     <p class="text-gray-500 mt-2">This site runs no metrics store. Use <code>kubectl top</code> or monitoring inside the cluster.</p>
   </div>
 <% else %>
-  <% @enable_echarts = true %>
+<% @enable_echarts = true %>
 
-  <%== part("components/metrics_charts", resource: @kc, metrics: Metrics::KUBERNETES_METRICS, running_subject: "cluster", nodes: @kc.all_nodes) %>
+<%== part("components/metrics_charts", resource: @kc, metrics: Metrics::KUBERNETES_METRICS, running_subject: "cluster", nodes: @kc.all_nodes) %>
 <% end %>
