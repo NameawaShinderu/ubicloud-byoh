@@ -36,7 +36,7 @@ Every cluster gets the `ubicsi` CSI driver (source in `kubernetes/csi`, manifest
 |---|---|
 | The pod restarts or is deleted and recreated | It comes back on the same worker, with the data |
 | The worker reboots | The data stays |
-| A planned node replacement: a version upgrade, a node pool scale-down, or any other retire | The node retires its volumes before the drain. When the pod is scheduled on another worker, that worker copies the volume file from the old node with rsync over SSH. The old node is deleted only after every copy has finished (`KubernetesNodeNexus#wait_for_copy`, within the 6-hour retire deadline) |
+| A planned node replacement: a version upgrade, a node pool scale-down, or any other retire | Before the drain, the node marks each of its bound volumes `Retain`, so they are kept and not deleted (`KubernetesNodeNexus#retain_volumes`). When the pod is scheduled on another worker, that worker copies the volume file from the old node with rsync over SSH. The old node is deleted only after every copy has finished (`KubernetesNodeNexus#wait_for_copy`, within the 6-hour retire deadline) |
 | The worker VM is destroyed outside a retire, or its host loses its disk | **The data is lost** |
 | The cluster is deleted | Every volume is deleted with it |
 
@@ -87,7 +87,7 @@ The cluster then rewrites the `ubicsi-config` ConfigMap and restarts the CSI wor
 
 ### Host storage
 
-Every node's disk is a volume on the host's storage devices at its full size: the allocator subtracts it from `available_storage_gib`. For a cluster of one control-plane node and two `standard-2` workers, plan for 3 × 40 GiB, plus 40 GiB for the extra node an upgrade adds while it replaces each node.
+Every node's disk is a volume on the host's storage devices at its full size: the allocator subtracts it from `available_storage_gib`. Control-plane nodes take the cluster's node size and workers their node pool's, so the two can differ. Plan for the sum of every node's default disk (the table above), plus the default disk of the largest node size in the cluster for the extra node an upgrade adds while it replaces each node. For example, a cluster of one `standard-2` control-plane node and two `standard-2` workers needs 3 × 40 GiB plus 40 GiB. With a `standard-8` control plane and the same workers it needs 160 + 2 × 40 GiB, plus 160 GiB for the extra node: 400 GiB.
 
 The headroom check that runs when a cluster or node pool is created on a single-host site counts cores, memory and IPv4 addresses, **not disk**. When the host lacks disk, the cluster is accepted, and its nodes then wait with "no space left on any eligible host" ([TROUBLESHOOTING.md](TROUBLESHOOTING.md) §3). Check free disk first: `SELECT name, available_storage_gib FROM storage_device WHERE vm_host_id = '<host uuid>' AND enabled;`. One node's disk must fit on one device.
 
