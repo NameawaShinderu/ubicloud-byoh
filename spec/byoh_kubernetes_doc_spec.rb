@@ -235,6 +235,43 @@ RSpec.describe "BYOH Kubernetes docs" do
     expect(doc).to include("\"Kubernetes clusters are not supported in this location. Available locations: ...\"")
   end
 
+  # Every quoted message in TROUBLESHOOTING.md §9 is read from the code:
+  # the quote is cut at its placeholders ("...", N, kn..., <state>, a
+  # version, a CIDR, a type/family pair) and at punctuation, and each
+  # piece of 10 or more characters must appear in a source file, with
+  # Ruby's escaped quotes and split literals joined. A quote after "row"
+  # names another table row, not a message.
+  it "quotes TROUBLESHOOTING.md's Kubernetes messages as the code writes them" do
+    text = read("docs/byoh/TROUBLESHOOTING.md")
+    section = text[/^## 9\. Managed Kubernetes\n.*?(?=^## |\z)/m]
+    sources = Dir[File.join(Config.root, "{lib,prog,routes,helpers,model}/**/*.rb"), File.join(Config.root, "{rhizome/kubernetes,kubernetes/csi/lib}/**/*.rb")]
+      .map { File.read(it) }.join.gsub(/" \\\n\s*"/, "").gsub('\"', '"')
+    placeholders = %r{\b(?:kn|kc|vh|pj)\.\.\.|\.\.\.|<[^>]+>|\bN \w+|\b[NXY]\b|[\d.:a-f]*/\d+|\bv?\d[\w.-]*|\b\w+/\w+\b|[:;,()]}
+    pieces = section.scan(/(row )?"((?:\\"|[^"|])+)"/).filter_map { |row, quote| quote.gsub('\"', '"') unless row }
+      .flat_map { |quote| quote.split(placeholders).map { it.strip.delete_prefix("-").delete_suffix(".").strip }.select { it.length >= 10 }.map { [quote, it] } }
+    expect(pieces.map(&:last)).to include("whose nodes need the kvm tier", "has no active control-plane node", "uses IP endpoints and needs no records", "has no pinned node packages in this location", "Cluster is not ready")
+    pieces.each { |quote, piece| expect(sources.include?(piece)).to be(true), "#{quote.inspect}: #{piece.inspect}" }
+  end
+
+  it "gives the host's sshd MaxStartups as bootstrap_rhizome writes it" do
+    value = read("prog/bootstrap_rhizome.rb")[/^MaxStartups (\S+)$/, 1]
+    expect(read("prog/bootstrap_rhizome.rb")).to include("sudo tee /etc/ssh/sshd_config.d/10-clover.conf")
+    [doc, read("docs/byoh/TROUBLESHOOTING.md")].each do |text|
+      expect(text).to include("`#{value}`")
+      expect(text).not_to include("10:30:100")
+      dropins = text.scan(%r{/etc/ssh/sshd_config\.d/(\d\d-[a-z-]+\.conf)}).flatten.uniq - ["10-clover.conf"]
+      expect(dropins).to eq ["05-ubicloud-maxstartups.conf"]
+      expect(dropins.first).to be < "10-clover.conf"
+    end
+  end
+
+  it "states when a node's billing stops" do
+    callers = Dir[File.join(Config.root, "{prog,model,lib,routes}/**/*.rb")].select { File.read(it).match?(/\b(?:kubernetes_)?cluster\.incr_update_billing_records\b/) }
+    expect(callers.map { it.delete_prefix("#{Config.root}/") }).to contain_exactly("prog/kubernetes/provision_kubernetes_node.rb", "prog/kubernetes/kubernetes_node_nexus.rb")
+    expect(read("prog/kubernetes/kubernetes_node_nexus.rb")[/^  label def destroy\n.*?^  end\n/m]).to include("cluster.incr_update_billing_records")
+    expect(doc).to include("the records are rewritten only when a node finishes provisioning or is destroyed")
+  end
+
   it "states upstream's Kubernetes vCPU quota" do
     quota = YAML.load_file(File.join(Config.root, "config/default_quotas.yml")).find { it["resource_type"] == "KubernetesVCpu" }
     expect(doc).to include("#{quota["limited_value"]}, #{quota["new_value"]} for a new project, #{quota["verified_value"]} for a verified one")

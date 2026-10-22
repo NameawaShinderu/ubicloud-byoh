@@ -50,7 +50,7 @@ A site that offers Kubernetes needs all of the following:
 - **A `kvm` host** at `accepting` ([QUICKSTART.md](QUICKSTART.md) §5). Nodes are `standard` VMs, which only `kvm` hosts run; `container`, `pvm` and `emulated` hosts cannot hold nodes (§15).
 - **A `public` or `nat` IPv4 pool** with one free address per node, plus one for the extra node an upgrade creates. Every node is created with `ip4_exposure: internet`. A cluster of one control-plane node and two workers needs four addresses. On AWS, each one is a secondary private IP with its own EIP.
 - **Room on the host**: the cores and memory of every node plus one node of headroom, and the disk of every node plus one (§9). The create form checks cores, memory and addresses on single-host sites (§7), not disk.
-- **Egress from the node VMs** to `pkgs.k8s.io`, the Ubuntu archive, `registry.k8s.io`, Docker Hub (`docker.io`) and `github.com` (the node-exporter and Prometheus releases). The CSI mesh check also needs egress to `ipv4.google.com:443` unless you change it (§9).
+- **Egress from the node VMs** to `pkgs.k8s.io`, the Ubuntu archive, `registry.k8s.io`, Docker Hub (`docker.io`) and `github.com` (the node-exporter and Prometheus releases). The CSI mesh check also needs egress to `ipv4.google.com:443` unless you change it (§9). These are the entry hostnames: the downloads themselves are redirected elsewhere. `pkgs.k8s.io` redirects to `prod-cdn.packages.k8s.io`; `registry.k8s.io` redirects image layers to cloud-provider storage that changes over time, and its maintainers advise against allowlisting `registry.k8s.io` alone; Docker Hub uses `registry-1.docker.io`, `auth.docker.io` and `production.cloudflare.docker.com`; GitHub release assets come from `objects.githubusercontent.com` and `release-assets.githubusercontent.com`. So allow general outbound 443 (and 80 for the Ubuntu archive) from the node VMs, or give them an HTTP(S) proxy, rather than a hostname allowlist. A strict allowlist built from this list makes first-boot installs fail with `ByohK8sNodeInstall`. The exact set of hostnames is UNVERIFIED until `k8s-e2e.sh` runs on AWS.
 - **Billing rates** for the Kubernetes resource types. A site created with `--rates-from hetzner-fsn1` already has them, because `--rates-from` copies every resource type.
 - **A release whose Kubernetes pins are current** (§6). The signing key in this release expires on 2026-12-29.
 
@@ -123,12 +123,15 @@ The firewalls are written when a cluster is created, so a change applies to new 
 
 ### 3.4 Many Services: sshd `MaxStartups` on the host
 
-Each Service port has its own health check (`LoadBalancerVmPort`), and each check opens its own SSH session to the host. Many ports connecting at once can exceed sshd's `MaxStartups` (default `10:30:100`). On a host that will carry many Service ports, raise it:
+Each Service port has its own health check (`LoadBalancerVmPort`), and each check opens its own SSH session to the host. Many ports connecting at once can exceed sshd's `MaxStartups`. On a registered host it is `50:1:150`, set by `/etc/ssh/sshd_config.d/10-clover.conf`, which `bootstrap_rhizome` writes. sshd keeps the first value it reads for a keyword and reads the drop-ins in lexical order, so a drop-in that sorts after `10-clover.conf` is ignored. On a host that will carry many Service ports, raise it with a drop-in that sorts before it:
 
 ```bash
-echo 'MaxStartups 100:30:200' | sudo tee /etc/ssh/sshd_config.d/20-ubicloud-maxstartups.conf
+echo 'MaxStartups 100:30:200' | sudo tee /etc/ssh/sshd_config.d/05-ubicloud-maxstartups.conf
+sudo sshd -T | grep -i maxstartups    # must print: maxstartups 100:30:200
 sudo systemctl reload ssh
 ```
+
+Editing the `MaxStartups` line in `10-clover.conf` works too, but a later `bootstrap_rhizome` of the host (a re-registration) rewrites that file; the `05-` drop-in survives it. The value `100:30:200` is a suggestion, not a measured limit (UNVERIFIED).
 
 ### 3.5 Check
 
@@ -471,7 +474,7 @@ A cluster whose only control-plane VM is gone cannot be restored in place. Creat
 | `KubernetesWorkerVCpu` | `standard` (`burstable`) | each worker's vCPUs |
 | `KubernetesWorkerStorage` | `standard` | each worker's disk, in GiB |
 
-- **Who pays.** The records belong to the customer's project, under the cluster's name, at the site's rates (`bin/byoh-location rates`, the `BILLING_RATES_EXTRA_DIR` overlay). A retiring node stops billing when its retire starts.
+- **Who pays.** The records belong to the customer's project, under the cluster's name, at the site's rates (`bin/byoh-location rates`, the `BILLING_RATES_EXTRA_DIR` overlay). A retiring node is billed until it is deleted, after its drain and any volume copies (§9.2; a copy that cannot finish keeps it billed past the 6-hour retire deadline, which only pages): the records are rewritten only when a node finishes provisioning or is destroyed, so nothing changes them when a retire starts.
 - **What is not billed.** The node VMs themselves, their IPv4 addresses and their disks are in the non-billable service project, so they produce no VM or IPv4 records. Customer load balancers have no rates.
 - **Rates must be loaded.** `site set --kubernetes` refuses while a Kubernetes rate is missing. Web, respirate and monitor load the rates at start, which `site rates` handles by restarting them; a development control plane restarts them by hand. Until web has loaded them, the site is left out of the location lists.
 - **Quota.** `KubernetesVCpu` counts 2 vCPUs per control-plane node plus every worker's vCPUs. The default limits are upstream's: 16, 32 for a new project, 256 for a verified one.
