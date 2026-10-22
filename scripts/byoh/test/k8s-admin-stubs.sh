@@ -1,8 +1,8 @@
 #!/bin/bash
 # Cases for ubicloud-admin k8s and install.sh --kubernetes without
 # systemd, root or a database: k8s_plan (what bin/byoh-k8s may make it
-# write), k8s_env_write against a temp env file, take_lock under an
-# inherited lock, the usage refusals of cmd_k8s, the --dev dry run, and
+# write), k8s_env_write against a temp env file, k8s_change enable and
+# its undo with systemctl stubbed, take_lock under an inherited lock, the usage refusals of cmd_k8s, the --dev dry run, and
 # install.sh's refusal of --kubernetes outside the default stage.
 #
 # The same command on a real systemd runs in run.sh k8s-enable
@@ -41,6 +41,12 @@ LIB=$TMP/lib.sh
   cut_fn k8s_env_write
   cut_fn take_lock
 } >"$LIB"
+LIB_CHANGE=$TMP/lib_change.sh
+{
+  echo 'K8S_ENABLED_MONITOR=0'
+  cut_fn k8s_env_undo
+  cut_fn k8s_change
+} >"$LIB_CHANGE"
 [[ $(grep -c '^readonly' "$LIB") == 5 ]] || {
   echo "FAIL the constants of k8s_plan are not all in $ADMIN" >&2
   exit 1
@@ -114,6 +120,77 @@ check_refused "KUBERNETES_BYOH_ONLY='yes'" "bin/byoh-k8s printed a KUBERNETES_BY
 check_refused "MONITOR_RESOURCE_TYPES='a b'" "bin/byoh-k8s printed a malformed MONITOR_RESOURCE_TYPES"
 check_refused "created service project" "bin/byoh-k8s printed a line that is neither KEY='value' nor unset KEY"
 check_refused "" "bin/byoh-k8s printed no setting"
+
+# change WEB_RC_SEQ ENABLED_BEFORE: runs k8s_change enable against a
+# temp env file with systemctl, bin/byoh-k8s and wait_web stubbed.
+# wait_web returns the codes of WEB_RC_SEQ in turn; the monitor unit is
+# ENABLED_BEFORE (enabled or disabled). Prints the report lines, the
+# systemctl calls and the env file.
+change() {
+  (
+    exec 2>&1
+    stubs
+    ENV_FILE=$TMP/env.change
+    printf "RACK_ENV='production'\n" >"$ENV_FILE"
+    # shellcheck source=/dev/null
+    . "$LIB"
+    # shellcheck source=/dev/null
+    . "$LIB_CHANGE"
+    read -ra web_rcs <<<"$1"
+    printf '%s\n' "${web_rcs[@]}" >"$TMP/web_rcs"
+    : >"$TMP/systemctl.log"
+    # shellcheck disable=SC2329
+    take_lock() { :; }
+    # shellcheck disable=SC2329
+    ruby_as() { printf '%s\n' "$ENABLE_OUT"; }
+    # shellcheck disable=SC2329
+    report() { echo "report $1 $2"; }
+    # shellcheck disable=SC2329
+    unit_state() { echo active; }
+    # shellcheck disable=SC2329
+    wait_web() {
+      local rc
+      rc=$(head -n1 "$TMP/web_rcs")
+      sed -i 1d "$TMP/web_rcs"
+      return "$rc"
+    }
+    # is-enabled answers ENABLED_BEFORE.
+    # shellcheck disable=SC2329
+    systemctl() {
+      echo "systemctl $*" >>"$TMP/systemctl.log"
+      if [[ $1 == is-enabled ]]; then echo "$ENABLED_BEFORE"; fi
+    }
+    ENABLED_BEFORE=$2
+    # die exits; the subshell keeps the lines after it.
+    (k8s_change enable 1) || true
+    echo "--"
+    grep -v is-enabled "$TMP/systemctl.log"
+    echo "--"
+    cat "$ENV_FILE"
+  ) || true
+}
+
+out=$(change "1 0" disabled)
+[[ $out == *"report fail services: web does not answer 120 s after the restart; putting the old $TMP/env.change back"* ]] || fail "undo: no fail report: $out"
+[[ $out == *"die: k8s enable is undone: web did not answer with the new settings"* ]] || fail "undo: no die: $out"
+[[ $out == *"--
+systemctl enable ubicloud-monitor
+systemctl try-restart ubicloud.target
+systemctl disable --now ubicloud-monitor
+systemctl try-restart ubicloud.target
+--
+RACK_ENV='production'" ]] || fail "undo after this run enabled the monitor: $out"
+out=$(change "1 0" enabled)
+[[ $out == *"--
+systemctl try-restart ubicloud.target
+systemctl try-restart ubicloud.target
+--
+RACK_ENV='production'" ]] || fail "undo leaves a monitor that was enabled before: $out"
+out=$(change "0" disabled)
+[[ $out == *"report changed services: restarted ubicloud.target; web answers"* && $out == *"--
+systemctl enable ubicloud-monitor
+systemctl try-restart ubicloud.target
+--"* ]] || fail "enable with web answering: $out"
 
 # write ENV_CONTENT OUTPUT: applies OUTPUT to an env file holding
 # ENV_CONTENT; prints "changed" or "same", then the file.

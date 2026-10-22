@@ -144,9 +144,12 @@
 #          the monitor. A run that changes nothing restarts nothing.
 #          disable refuses (2) while a cluster exists or a location
 #          offers Kubernetes; otherwise it removes the two Kubernetes
-#          keys and the three monitor types (with no type left, the key,
-#          and it disables and stops ubicloud-monitor), keeps the project
-#          and restarts. --no-restart leaves the services to their next
+#          keys and the monitor types KubernetesCluster and
+#          KubernetesNode (LoadBalancerVmPort and Type:metrics entries
+#          stay; with no type left, the key, and it disables and stops
+#          ubicloud-monitor), keeps the project and restarts. When web
+#          does not come back, the old env file returns and a monitor
+#          unit that enable turned on is disabled again. --no-restart leaves the services to their next
 #          start. status prints bin/byoh-k8s status and the monitor
 #          line of status; it exits 1 on a fail. dns prints the A
 #          records of a cluster in a location with a hostname suffix.
@@ -2182,9 +2185,17 @@ k8s_env_write() {
 }
 
 # k8s_env_undo: puts $WORK/env.before back after web failed to start.
+# A monitor unit this run enabled is disabled again: under the old env
+# it could run unscoped at the next start of ubicloud.target, with the
+# VmHost checks that misjudge BYOH disks (PLATFORMS F5).
+K8S_ENABLED_MONITOR=0
 k8s_env_undo() {
   install -m 0600 -o root -g root "$WORK/env.before" "$ENV_FILE.new"
   mv -f "$ENV_FILE.new" "$ENV_FILE"
+  if ((K8S_ENABLED_MONITOR)); then
+    systemctl disable --now ubicloud-monitor >/dev/null 2>&1 || report fail "unit: systemctl disable --now ubicloud-monitor failed; disable it by hand"
+    K8S_ENABLED_MONITOR=0
+  fi
   systemctl try-restart ubicloud.target
   if wait_web 120; then
     die "k8s $1 is undone: web did not answer with the new settings (ubicloud-admin logs web); $ENV_FILE is as before and web answers"
@@ -2213,6 +2224,7 @@ k8s_change() {
   if [[ $verb == enable ]]; then
     if [[ $enabled != enabled ]]; then
       systemctl enable ubicloud-monitor >/dev/null 2>&1 || die "systemctl enable ubicloud-monitor failed"
+      K8S_ENABLED_MONITOR=1
       report changed "unit: ubicloud-monitor enabled (scoped by MONITOR_RESOURCE_TYPES)"
     else
       report ok "unit: ubicloud-monitor enabled"
