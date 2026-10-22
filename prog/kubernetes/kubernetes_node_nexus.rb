@@ -9,10 +9,10 @@ class Prog::Kubernetes::KubernetesNodeNexus < Prog::Base
       cluster = KubernetesCluster[kubernetes_cluster_id]
 
       vm_placement = {}
-      exclude_host_ids = if ByohKubernetesPlacement.single_host?(cluster.location)
-        # Every node joins the host of the first control-plane node; the
-        # exclude list stays empty, since Vm::Nexus refuses forcing a host
-        # it also excludes.
+      exclude_host_ids = if cluster.byoh_single_host
+        # Every node joins the host of the first control-plane node, as
+        # decided when the cluster was created; the exclude list stays
+        # empty, since Vm::Nexus refuses forcing a host it also excludes.
         if (host_id = ByohKubernetesPlacement.host_id(cluster))
           vm_placement[:force_host_id] = host_id
         end

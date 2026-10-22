@@ -79,7 +79,7 @@ RSpec.describe Prog::Kubernetes::KubernetesNodeNexus do
       allow(Validation).to receive(:validate_billing_rate)
       location = create_byoh_location
       host = create_byoh_vm_host(location, net6: "fd00:7::/64")
-      kc.this.update(location_id: location.id)
+      kc.this.update(location_id: location.id, byoh_single_host: true)
       kc.reload
       assemble = ->(name, nodepool_id = nil) {
         described_class.assemble(Config.kubernetes_service_project_id, sshable_unix_user: "ubi", name:, location_id: location.id, size: "standard-2", storage_volumes: [{encrypted: true, size_gib: 40}], boot_image: "ubuntu-noble", enable_ip4: true, kubernetes_cluster_id: kc.id, kubernetes_nodepool_id: nodepool_id).subject.vm.strand.stack[0]
@@ -94,6 +94,11 @@ RSpec.describe Prog::Kubernetes::KubernetesNodeNexus do
       end
       kn = Prog::Kubernetes::KubernetesNodepoolNexus.assemble(name: "np", node_count: 1, kubernetes_cluster_id: kc.id, target_node_size: "standard-2").subject
       expect(assemble["worker", kn.id]).to include("force_host_id" => host.id, "exclude_host_ids" => [])
+
+      # The decision recorded at creation counts, not the location's hosts
+      # now: a spread cluster stays spread.
+      kc.update(byoh_single_host: false)
+      expect(assemble["worker-spread", kn.id]).to include("force_host_id" => nil, "exclude_host_ids" => [])
     end
 
     it "doesn't exclude hosts when creating worker nodes" do

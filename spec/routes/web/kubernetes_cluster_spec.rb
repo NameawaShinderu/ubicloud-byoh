@@ -195,7 +195,8 @@ RSpec.describe Clover, "Kubernetes" do
         # control-plane node.
         cp_nodes = -> { page.all("label.form_location_#{byoh.ubid} input[name=cp_nodes]", visible: false).map(&:value) }
         expect(cp_nodes.call).to eq ["1", "3"]
-        create_byoh_vm_host(byoh, net6: "fd00:7::/64", total_cpus: 16, total_cores: 8, used_cores: 0, total_hugepages_1g: 60, used_hugepages_1g: 0)
+        host = create_byoh_vm_host(byoh, net6: "fd00:7::/64", total_cpus: 16, total_cores: 8, used_cores: 0, total_hugepages_1g: 60, used_hugepages_1g: 0)
+        Address.create(cidr: "198.51.100.0/29", routed_to_host_id: host.id, exposure: "nat").populate_ipv4_addresses
         page.refresh
         expect(cp_nodes.call).to eq ["1"]
         expect(page.all("label.form_location_#{Location::HETZNER_FSN1_UBID} input[name=cp_nodes]", visible: false).map(&:value)).to eq ["1", "3"]

@@ -391,6 +391,7 @@ end
 #  kubeconfig                   | text                     |
 #  csi_config                   | jsonb                    | NOT NULL DEFAULT '{}'::jsonb
 #  byoh_service_cidr4           | cidr                     |
+#  byoh_single_host             | boolean                  |
 # Indexes:
 #  kubernetes_cluster_pkey                             | PRIMARY KEY btree (id)
 #  kubernetes_cluster_project_id_location_id_name_uidx | UNIQUE btree (project_id, location_id, name)

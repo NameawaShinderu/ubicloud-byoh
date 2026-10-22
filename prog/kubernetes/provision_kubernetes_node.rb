@@ -56,11 +56,17 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
 
     # A single-host BYOH cluster puts every later node on the host of its
     # first control-plane node (KubernetesNodeNexus.assemble), so they
-    # wait until that node has one.
-    if ByohKubernetesPlacement.single_host?(kubernetes_cluster.location) &&
-        (kubernetes_nodepool || !kubernetes_cluster.cp_vms_dataset.empty?) &&
-        !ByohKubernetesPlacement.host_id(kubernetes_cluster)
-      nap 10
+    # wait until that node has one, and while that host takes no new VMs:
+    # a forced allocation would not check, and placing nodes there would
+    # defeat a drain.
+    if kubernetes_cluster.byoh_single_host && (kubernetes_nodepool || !kubernetes_cluster.cp_vms_dataset.empty?)
+      nap 10 unless (host = VmHost[ByohKubernetesPlacement.host_id(kubernetes_cluster)])
+      if host.allocation_state != "accepting"
+        Prog::PageNexus.assemble("kubernetes cluster #{kubernetes_cluster.ubid} keeps its nodes on host #{host.ubid}, which is #{host.allocation_state}; new nodes wait until it accepts VMs",
+          ["ByohK8sClusterHost", kubernetes_cluster.ubid], [kubernetes_cluster.ubid, host.ubid], resource_id: kubernetes_cluster.id, severity: "warning")
+        nap 60
+      end
+      Page.from_tag_parts("ByohK8sClusterHost", kubernetes_cluster.ubid)&.incr_resolve
     end
 
     name, vm_size, storage_size_gib = if kubernetes_nodepool
@@ -455,6 +461,7 @@ CONFIG
         Page.from_tag_parts(it, node_ubid)&.incr_resolve
       end
     end
+    Page.from_tag_parts("ByohK8sClusterHost", kubernetes_cluster.ubid)&.incr_resolve if kubernetes_cluster.byoh_single_host
 
     pop "provisioning canceled"
   end

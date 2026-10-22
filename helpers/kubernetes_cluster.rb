@@ -52,8 +52,8 @@ class Clover
 
   # A BYOH location that keeps a cluster on one host refuses nodes that
   # host could not hold (ByohKubernetesPlacement.headroom_error).
-  def validate_byoh_kubernetes_headroom(location, sizes, field, host_id: nil)
-    if (message = ByohKubernetesPlacement.headroom_error(location, sizes, host_id:))
+  def validate_byoh_kubernetes_headroom(location, sizes, field, cluster: nil)
+    if (message = ByohKubernetesPlacement.headroom_error(location, sizes, cluster:))
       fail Validation::ValidationFailed.new({field => message})
     end
   end
@@ -74,7 +74,7 @@ class Clover
     node_size = Validation.validate_vm_size(target_node_size, "x64")
     Validation.validate_vcpu_quota(@project, "KubernetesVCpu", node_count * node_size.vcpus, name: :node_count)
     if @kc.location.byoh?
-      validate_byoh_kubernetes_headroom(@kc.location, [node_size] * node_count, :node_count, host_id: ByohKubernetesPlacement.host_id(@kc))
+      validate_byoh_kubernetes_headroom(@kc.location, [node_size] * node_count, :node_count, cluster: @kc)
     end
 
     unless @kc.nodepools_dataset.where(name:).empty?

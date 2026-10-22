@@ -113,6 +113,7 @@ RSpec.describe Prog::Kubernetes::KubernetesClusterNexus do
       expect(kc.strand.label).to eq "start"
       expect(kc.target_node_size).to eq "standard-8"
       expect(kc.target_node_storage_size_gib).to eq 100
+      expect(kc.byoh_single_host).to be_nil
 
       internal_firewall = kc.internal_cp_vm_firewall
       expect(internal_firewall.project_id).to eq Config.kubernetes_service_project_id
@@ -185,6 +186,12 @@ RSpec.describe Prog::Kubernetes::KubernetesClusterNexus do
 
         location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true, "service_cidr4" => "172.31.0.0/16"}))
         expect(kc.reload.byoh_service_cidr4.to_s).to eq "172.30.0.0/16"
+      end
+
+      it "records whether the cluster keeps its nodes on one host" do
+        expect(described_class.assemble(name: "spread", project_id: customer_project.id, location_id: location.id, cp_node_count: 3).subject.byoh_single_host).to be false
+        create_byoh_vm_host(location, net6: "fd00:7::/64")
+        expect(described_class.assemble(name: "single", project_id: customer_project.id, location_id: location.id, cp_node_count: 1).subject.byoh_single_host).to be true
       end
 
       it "refuses three control-plane nodes on a single-host location" do

@@ -833,7 +833,10 @@ RSpec.describe Prog::Kubernetes::ProvisionKubernetesNode do
     describe "single-host placement" do
       let(:host) { create_byoh_vm_host(byoh_location, net6: "fd00:7::/64") }
 
-      before { host }
+      before do
+        host
+        kubernetes_cluster.update(byoh_single_host: true)
+      end
 
       def created_vm(prog)
         KubernetesNode[prog.strand.stack.first["node_id"]].vm
@@ -854,6 +857,39 @@ RSpec.describe Prog::Kubernetes::ProvisionKubernetesNode do
         DB[:kubernetes_node].where(kubernetes_cluster_id: kubernetes_cluster.id).delete
         expect { prog.create_node }.to hop("bootstrap_rhizome")
         expect(created_vm(prog).strand.stack.first["force_host_id"]).to be_nil
+      end
+
+      it "pages and waits while the cluster's host takes no new VMs, then resolves the page" do
+        kubernetes_cluster.cp_vms.first.update(vm_host_id: host.id)
+        host.update(allocation_state: "draining")
+        nodes = KubernetesNode.count
+        expect { prog.create_node }.to nap(60)
+        page = Page.from_tag_parts("ByohK8sClusterHost", kubernetes_cluster.ubid)
+        expect(page.summary).to eq "kubernetes cluster #{kubernetes_cluster.ubid} keeps its nodes on host #{host.ubid}, which is draining; new nodes wait until it accepts VMs"
+        expect(page.severity).to eq "warning"
+        expect(KubernetesNode.count).to eq nodes
+
+        host.update(allocation_state: "accepting")
+        expect { prog.create_node }.to hop("bootstrap_rhizome")
+        expect(page.reload.resolve_set?).to be true
+        expect(created_vm(prog).strand.stack.first["force_host_id"]).to eq host.id
+      end
+
+      it "places later nodes by the decision the cluster recorded, not the location's hosts now" do
+        kubernetes_cluster.cp_vms.first.update(vm_host_id: host.id)
+        kubernetes_cluster.update(byoh_single_host: false)
+        expect { prog.create_node }.to hop("bootstrap_rhizome")
+        expect(created_vm(prog).strand.stack.first["force_host_id"]).to be_nil
+      end
+
+      it "resolves the cluster host page when provisioning is canceled" do
+        Prog::PageNexus.assemble("existing", ["ByohK8sClusterHost", kubernetes_cluster.ubid], kubernetes_cluster.ubid, resource_id: kubernetes_cluster.id)
+        expect { prog.destroy }.to exit({"msg" => "provisioning canceled"})
+        expect(Page.from_tag_parts("ByohK8sClusterHost", kubernetes_cluster.ubid).resolve_set?).to be true
+      end
+
+      it "exits when canceled with no cluster host page open" do
+        expect { prog.destroy }.to exit({"msg" => "provisioning canceled"})
       end
     end
 

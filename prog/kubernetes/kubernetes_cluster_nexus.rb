@@ -26,6 +26,9 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
         ByohKubernetesPlacement.validate_cp_node_count(location, cp_node_count)
         byoh_service_cidr4 = location.byoh_kubernetes_profile.service_cidr4
         byoh_options[:ipv4_range] = ByohKubernetesPlacement.cluster_subnet4(location, project, byoh_service_cidr4).to_s
+        # Recorded, so later nodes follow it whatever the location's hosts
+        # become.
+        byoh_single_host = ByohKubernetesPlacement.single_host?(location)
       end
 
       ubid = KubernetesCluster.generate_ubid
@@ -63,7 +66,7 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
       )
 
       id = ubid.to_uuid
-      KubernetesCluster.create_with_id(id, name:, version:, cp_node_count:, location_id:, target_node_size:, target_node_storage_size_gib:, project_id: project.id, private_subnet_id: subnet.id, byoh_service_cidr4: byoh_service_cidr4&.to_s)
+      KubernetesCluster.create_with_id(id, name:, version:, cp_node_count:, location_id:, target_node_size:, target_node_storage_size_gib:, project_id: project.id, private_subnet_id: subnet.id, byoh_service_cidr4: byoh_service_cidr4&.to_s, byoh_single_host:)
 
       Strand.create_with_id(id, prog: "Kubernetes::KubernetesClusterNexus", label: "start", stack: [{"machine_image_version_id" => machine_image_version_id, "hostname_version" => hostname_version}])
     end

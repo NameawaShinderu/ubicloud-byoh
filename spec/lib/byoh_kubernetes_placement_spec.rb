@@ -57,6 +57,19 @@ RSpec.describe ByohKubernetesPlacement do
   end
 
   describe ".headroom_error" do
+    let(:pool_numbers) { (1..).each }
+
+    # A /29 nat pool: eight free addresses.
+    def pool(host, exposure: "nat")
+      Address.create(cidr: "198.51.100.#{8 * pool_numbers.next}/29", routed_to_host_id: host.id, exposure:).tap(&:populate_ipv4_addresses)
+    end
+
+    def cluster(single_host:)
+      n = pool_numbers.next
+      KubernetesCluster.create(name: "kc#{n}", version: "v1.37", cp_node_count: 1, location_id: location.id, project_id: project.id, target_node_size: "standard-2", byoh_single_host: single_host,
+        private_subnet_id: PrivateSubnet.create(name: "ps#{n}", location_id: location.id, net6: "fd10:9b0b:6b4b:8fbb::/64", net4: "172.20.0.0/16", state: "waiting", project_id: project.id).id)
+    end
+
     it "is nil off single-host locations and for no nodes" do
       expect(described_class.headroom_error(location, [standard2])).to be_nil
       ula_host
@@ -65,23 +78,51 @@ RSpec.describe ByohKubernetesPlacement do
 
     it "asks for room for the nodes plus one of the largest for upgrades on some accepting KVM host" do
       host = ula_host
-      # standard-2: 1 core, 8 GiB; standard-4: 2 cores, 16 GiB; 8 cores and 50 GiB free.
+      pool(host)
+      # standard-2: 1 core, 8 GiB; standard-4: 2 cores, 16 GiB; 8 cores, 50 GiB and 8 addresses free.
       expect(described_class.headroom_error(location, [standard2, standard4])).to be_nil
-      expect(described_class.headroom_error(location, [standard2] * 3 + [standard4])).to eq "This location keeps every node of a cluster on one host, and any host of this location lacks room for 4 nodes plus one for upgrades: they need 7 cores and 56 GiB, it has 8 cores and 50 GiB free"
+      expect(described_class.headroom_error(location, [standard2] * 3 + [standard4])).to eq "This location keeps every node of a cluster on one host, and any host of this location lacks room for 4 nodes plus one for upgrades: they need 7 cores, 56 GiB and 5 public or nat IPv4 addresses, it has 8 cores, 50 GiB and 8 addresses free"
       host.update(used_cores: 7)
-      expect(described_class.headroom_error(location, [standard2])).to eq "This location keeps every node of a cluster on one host, and any host of this location lacks room for 1 node plus one for upgrades: they need 2 cores and 16 GiB, it has 1 cores and 50 GiB free"
-      ula_host(allocation_state: "draining")
-      ula_host(total_cpus: nil)
+      expect(described_class.headroom_error(location, [standard2])).to eq "This location keeps every node of a cluster on one host, and any host of this location lacks room for 1 node plus one for upgrades: they need 2 cores, 16 GiB and 2 public or nat IPv4 addresses, it has 1 cores, 50 GiB and 8 addresses free"
+      pool(ula_host(allocation_state: "draining"))
+      pool(ula_host(total_cpus: nil))
       expect(described_class.headroom_error(location, [standard2])).to include("it has 1 cores")
       roomy = ula_host
+      pool(roomy)
       expect(described_class.headroom_error(location, [standard2])).to be_nil
-      expect(described_class.headroom_error(location, [standard2], host_id: host.id)).to start_with "This location keeps every node of a cluster on one host, and the cluster's host lacks room"
-      expect(described_class.headroom_error(location, [standard2], host_id: roomy.id)).to be_nil
     end
 
-    it "says so when no host accepts VMs" do
+    it "counts only the host's unassigned, unreserved public or nat pool addresses" do
+      host = ula_host
+      expect(described_class.headroom_error(location, [standard2])).to end_with "it has 8 cores, 50 GiB and 0 addresses free"
+      pool(host, exposure: "internal")
+      expect(described_class.headroom_error(location, [standard2])).to end_with "it has 8 cores, 50 GiB and 0 addresses free"
+      public_pool = pool(host, exposure: "public")
+      ips = DB[:ipv4_address].where(cidr: public_pool.cidr.to_s).select_order_map(:ip)
+      DB[:ipv4_address].where(ip: ips[0..5]).update(reserved: true)
+      AssignedVmAddress.create(ip: ips[6].to_s, address_id: public_pool.id, dst_vm_id: create_vm(vm_host_id: host.id).id)
+      expect(described_class.headroom_error(location, [standard2])).to end_with "it has 8 cores, 50 GiB and 1 addresses free"
+      AssignedVmAddress.where(ip: ips[6].to_s).destroy
+      expect(described_class.headroom_error(location, [standard2])).to be_nil
+    end
+
+    it "checks only the cluster's host, by the placement the cluster recorded" do
+      host, roomy = ula_host, ula_host
+      pool(host)
+      pool(roomy)
+      host.update(used_cores: 7)
+      kc = cluster(single_host: true)
+      expect(described_class.headroom_error(location, [standard2], cluster: kc)).to be_nil
+      KubernetesNode.create(vm_id: create_vm(vm_host_id: host.id).id, kubernetes_cluster_id: kc.id)
+      expect(described_class.headroom_error(location, [standard2], cluster: kc)).to start_with "This location keeps every node of a cluster on one host, and the cluster's host lacks room"
+      expect(described_class.headroom_error(location, [standard2] * 20, cluster: cluster(single_host: false))).to be_nil
+    end
+
+    it "says so when the cluster's host accepts no VMs" do
       host = ula_host(allocation_state: "draining")
-      expect(described_class.headroom_error(location, [standard2], host_id: host.id)).to eq "This location keeps every node of a cluster on one host, and the cluster's host accepts no new VMs"
+      kc = cluster(single_host: true)
+      KubernetesNode.create(vm_id: create_vm(vm_host_id: host.id).id, kubernetes_cluster_id: kc.id)
+      expect(described_class.headroom_error(location, [standard2], cluster: kc)).to eq "This location keeps every node of a cluster on one host, and the cluster's host accepts no new VMs"
     end
   end
 

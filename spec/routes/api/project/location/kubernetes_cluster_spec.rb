@@ -563,6 +563,8 @@ RSpec.describe Clover, "kubernetes-cluster" do
 
         before do
           host
+          # Eight nat pool addresses, one for each node.
+          Address.create(cidr: "198.51.100.0/29", routed_to_host_id: host.id, exposure: "nat").populate_ipv4_addresses
           load_k8s_rates("byoh-1")
           pin_k8s_versions(older)
         end
@@ -580,7 +582,7 @@ RSpec.describe Clover, "kubernetes-cluster" do
         it "refuses nodes no host has room for, with one node of upgrade headroom" do
           post "/project/#{project.ubid}/location/byoh-1/kubernetes-cluster/byoh-cluster", {version: older, worker_size: "standard-2", worker_nodes: 2, cp_nodes: 1}.to_json
           expect(last_response).to have_api_error(400, "Validation failed for following fields: worker_nodes")
-          expect(error_details["worker_nodes"]).to eq "This location keeps every node of a cluster on one host, and any host of this location lacks room for 3 nodes plus one for upgrades: they need 4 cores and 32 GiB, it has 4 cores and 26 GiB free"
+          expect(error_details["worker_nodes"]).to eq "This location keeps every node of a cluster on one host, and any host of this location lacks room for 3 nodes plus one for upgrades: they need 4 cores, 32 GiB and 4 public or nat IPv4 addresses, it has 4 cores, 26 GiB and 8 addresses free"
 
           create_cluster(older)
           expect(last_response.status).to eq(200)
