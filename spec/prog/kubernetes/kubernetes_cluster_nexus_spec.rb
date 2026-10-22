@@ -800,6 +800,16 @@ RSpec.describe Prog::Kubernetes::KubernetesClusterNexus do
       expect(session).to receive(:_exec!).with("sudo kubectl --kubeconfig=/etc/kubernetes/admin.conf --request-timeout=30s apply -f kubernetes/manifests/ubicsi").and_return(response)
       expect { nx.install_csi }.to hop("wait")
     end
+
+    it "installs the ubicsi with its images pinned to their digests on a BYOH location" do
+      location = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME, byoh_network: {})
+      KubernetesCluster.where(id: kubernetes_cluster.id).update(location_id: location.id)
+      kubernetes_cluster.reload
+      expect(kubernetes_cluster.sshable).to receive(:connect).and_return(session)
+      response = Net::SSH::Connection::Session::StringWithExitstatus.new("", 0)
+      expect(session).to receive(:_exec!).with("printf '%s' #{ByohK8sPins.csi_manifests.shellescape} | sudo kubectl --kubeconfig=/etc/kubernetes/admin.conf --request-timeout=30s apply -f -").and_return(response)
+      expect { nx.install_csi }.to hop("wait")
+    end
   end
 
   describe "#sync_csi_config" do

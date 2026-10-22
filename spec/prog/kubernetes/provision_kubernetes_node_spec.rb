@@ -593,4 +593,202 @@ RSpec.describe Prog::Kubernetes::ProvisionKubernetesNode do
       expect { prog.destroy }.to exit({"msg" => "provisioning canceled"})
     end
   end
+
+  describe "on a BYOH location" do
+    let(:byoh_location) {
+      Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME,
+        byoh_network: {}, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+    }
+    let(:version) { Option.selectable_kubernetes_versions.first }
+    let(:sshable) { prog.vm.sshable }
+
+    before do
+      KubernetesCluster.where(id: _kubernetes_cluster.id).update(location_id: byoh_location.id)
+      kubernetes_cluster.reload
+      allow(Validation).to receive(:validate_billing_rate)
+      pin_k8s_versions(*Option.selectable_kubernetes_versions)
+    end
+
+    def new_cp_vm
+      kubernetes_cluster.reload.cp_vms_dataset.first(name: /#{kubernetes_cluster.ubid}-/)
+    end
+
+    describe "#create_node" do
+      it "boots ubuntu-noble and installs the node on first boot" do
+        expect { prog.create_node }.to hop("bootstrap_rhizome")
+        expect(new_cp_vm.boot_image).to eq "ubuntu-noble"
+        expect(new_cp_vm.location_id).to eq byoh_location.id
+        expect(new_cp_vm.strand.stack.first["storage_volumes"].first["size_gib"]).to eq 37
+        expect(prog.strand.stack.first["first_boot_install"]).to be true
+        expect(prog.strand.stack.first).not_to have_key "no_bundler_install"
+      end
+
+      it "also boots ubuntu-noble when the machine image service has no ready image" do
+        kubernetes_cluster.update(target_node_storage_size_gib: nil)
+        allow(Config).to receive(:machine_images_service_project_id).and_return(Project.create(name: "mi").id)
+        expect { prog.create_node }.to hop("bootstrap_rhizome")
+        expect(new_cp_vm.boot_image).to eq "ubuntu-noble"
+        expect(new_cp_vm.strand.stack.first["storage_volumes"].first["size_gib"]).to eq 80
+        expect(prog.strand.stack.first["first_boot_install"]).to be true
+      end
+
+      it "boots a ready machine image of the version when there is one" do
+        metal = create_machine_image_version_metal(name: "kubernetes-#{version.tr(".", "_")}", location_id: byoh_location.id, set_latest_version: true)
+        allow(Config).to receive(:machine_images_service_project_id).and_return(metal.machine_image_version.machine_image.project_id)
+        expect { prog.create_node }.to hop("bootstrap_rhizome")
+        expect(new_cp_vm.boot_image).to eq "kubernetes-#{version.tr(".", "_")}"
+        expect(new_cp_vm.vm_storage_volumes_dataset.first(boot: true).machine_image_version_id).to eq metal.id
+        expect(prog.strand.stack.first["no_bundler_install"]).to be true
+        expect(prog.strand.stack.first).not_to have_key "first_boot_install"
+      end
+
+      it "boots the machine image version it was given" do
+        metal = create_machine_image_version_metal(name: "kubernetes-#{version.tr(".", "_")}", location_id: byoh_location.id)
+        refresh_frame(prog, new_values: {"machine_image_version_id" => metal.id})
+        expect { prog.create_node }.to hop("bootstrap_rhizome")
+        expect(new_cp_vm.vm_storage_volumes_dataset.first(boot: true).machine_image_version_id).to eq metal.id
+        expect(prog.strand.stack.first).not_to have_key "first_boot_install"
+      end
+    end
+
+    describe "first boot" do
+      before { refresh_frame(prog, new_values: {"first_boot_install" => true}) }
+
+      let(:nft_rules) {
+        <<~NFT
+          #!/usr/sbin/nft -f
+          flush ruleset
+
+          table ip nat {
+            chain postrouting {
+              type nat hook postrouting priority 100;
+              ip saddr 172.19.145.64/26 oifname "ens3" masquerade
+            }
+          }
+
+          table ip6 pod_access {
+            chain ingress_egress_control {
+              type filter hook forward priority filter; policy drop;
+              # allow access to the vm itself in order to not break the normal functionality of Clover and SSH
+              ip6 daddr 2001:db8:85a3:73f2:1c4a::2 ct state established,related,new counter accept
+              ip6 saddr 2001:db8:85a3:73f2:1c4a::2 ct state established,related,new counter accept
+
+              # not allow new connections from internet but allow new connections from inside
+              ip6 daddr 2001:db8:85a3:73f2:1c4a::/79 ct state established,related counter accept
+              ip6 saddr 2001:db8:85a3:73f2:1c4a::/79 ct state established,related,new counter accept
+
+              # used for internal private ipv6 communication between pods
+              ip6 saddr #{kubernetes_cluster.private_subnet.net6} ct state established,related,new counter accept
+              ip6 daddr #{kubernetes_cluster.private_subnet.net6} ct state established,related,new counter accept
+            }
+          }
+        NFT
+      }
+
+      it "bootstraps rhizome with the bundler install before enabling any node service" do
+        prog.node.vm.strand.update(label: "wait")
+        operator_key = "ssh-ed25519 AAAAoperator operator@ubicloud"
+        allow(Config).to receive(:operator_ssh_public_keys).and_return(operator_key)
+        expect(sshable).to receive(:_cmd).with("tee /home/ubi/.ssh/authorized_keys > /dev/null", stdin: "#{sshable.keys.first.public_key}\n#{operator_key}\n")
+        expect { prog.bootstrap_rhizome }.to hop("wait_bootstrap_rhizome")
+        frame = Strand.where(prog: "BootstrapRhizome").get(:stack)[0]
+        expect(frame).to include("target_folder" => "kubernetes", "user" => "ubi")
+        expect(frame).not_to have_key "no_bundler_install"
+      end
+
+      it "installs the node packages once rhizome is bootstrapped" do
+        st.update(label: "wait_bootstrap_rhizome")
+        expect { prog.wait_bootstrap_rhizome }.to hop("install_node_packages")
+      end
+
+      describe "#install_node_packages" do
+        it "starts the install with the version's pins on stdin" do
+          expect(sshable).to receive(:d_check).with("byoh_k8s_node_install").and_return("NotStarted")
+          expect(sshable).to receive(:d_run).with("byoh_k8s_node_install", "kubernetes/bin/build-node-image", "--first-boot", stdin: JSON.generate(ByohK8sPins.install_spec(version)))
+          expect { prog.install_node_packages }.to nap(15)
+        end
+
+        it "takes a worker's version from its nodepool" do
+          kubernetes_nodepool.update(version: "v1.36")
+          refresh_frame(prog, new_values: {"nodepool_id" => kubernetes_nodepool.id})
+          expect(sshable).to receive(:d_check).and_return("NotStarted")
+          expect(sshable).to receive(:d_run).with("byoh_k8s_node_install", "kubernetes/bin/build-node-image", "--first-boot", stdin: JSON.generate(ByohK8sPins.install_spec("v1.36")))
+          expect { prog.install_node_packages }.to nap(15)
+        end
+
+        it "waits while the install runs" do
+          expect(sshable).to receive(:d_check).and_return("InProgress")
+          expect { prog.install_node_packages }.to nap(15)
+        end
+
+        it "pages and clears a failed install, so the next check starts it again" do
+          expect(sshable).to receive(:d_check).and_return("Failed")
+          expect(sshable).to receive(:d_logs).with("byoh_k8s_node_install", lines: 200).and_return("logs")
+          expect(sshable).to receive(:d_clean).with("byoh_k8s_node_install")
+          expect { prog.install_node_packages }.to nap(60)
+          page = Page.from_tag_parts("ByohK8sNodeInstall", prog.node.ubid)
+          expect(page.summary).to eq "kubernetes node install failed on node #{prog.node.ubid}"
+          expect(page.resource_id).to eq prog.node.id
+        end
+
+        it "naps on an unknown state" do
+          expect(sshable).to receive(:d_check).and_return("Unknown")
+          expect { prog.install_node_packages }.to nap(30)
+        end
+
+        it "enables the node services when the node already runs the pinned kernel" do
+          Prog::PageNexus.assemble("existing", ["ByohK8sNodeInstall", prog.node.ubid], prog.node.ubid, resource_id: prog.node.id)
+          expect(sshable).to receive(:d_check).and_return("Succeeded")
+          expect(sshable).to receive(:d_clean).with("byoh_k8s_node_install")
+          expect(sshable).to receive(:_cmd).with("uname -r").and_return("#{ByohK8sPins::NOBLE["kernel"]}\n")
+          expect { prog.install_node_packages }.to hop("enable_node_services")
+          expect(Page.from_tag_parts("ByohK8sNodeInstall", prog.node.ubid).resolve_set?).to be true
+        end
+
+        it "restarts the node into the pinned kernel" do
+          expect(sshable).to receive(:d_check).and_return("Succeeded")
+          expect(sshable).to receive(:d_clean).with("byoh_k8s_node_install")
+          expect(sshable).to receive(:_cmd).with("uname -r").and_return("6.8.0-59-generic\n")
+          expect(sshable).to receive(:_cmd).with("cat /proc/sys/kernel/random/boot_id").and_return("boot-1\n")
+          expect { prog.install_node_packages }.to hop("wait_node_reboot")
+          expect(prog.vm.restart_set?).to be true
+          expect(prog.strand.stack.first["node_boot_id"]).to eq "boot-1"
+        end
+      end
+
+      describe "#wait_node_reboot" do
+        before { refresh_frame(prog, new_values: {"node_boot_id" => "boot-1"}) }
+
+        it "waits until the node answers" do
+          expect(sshable).to receive(:available?).and_return(false)
+          expect { prog.wait_node_reboot }.to nap(5)
+        end
+
+        it "waits until the node has booted again" do
+          expect(sshable).to receive(:available?).and_return(true)
+          expect(sshable).to receive(:_cmd).with("cat /proc/sys/kernel/random/boot_id").and_return("boot-1\n")
+          expect { prog.wait_node_reboot }.to nap(5)
+        end
+
+        it "enables the node services after the reboot" do
+          expect(sshable).to receive(:available?).and_return(true)
+          expect(sshable).to receive(:_cmd).with("cat /proc/sys/kernel/random/boot_id").and_return("boot-2\n")
+          expect { prog.wait_node_reboot }.to hop("enable_node_services")
+        end
+      end
+
+      it "enables the firewall and kubelet, then assigns the role" do
+        expect(sshable).to receive(:_cmd).with("sudo tee /etc/nftables.conf > /dev/null", stdin: nft_rules).ordered
+        expect(sshable).to receive(:_cmd).with("sudo systemctl enable --now nftables").ordered
+        expect(sshable).to receive(:_cmd).with("sudo systemctl enable --now kubelet").ordered
+        expect { prog.enable_node_services }.to hop("assign_role")
+      end
+
+      it "resolves the install page too when provisioning is canceled" do
+        Prog::PageNexus.assemble("existing", ["ByohK8sNodeInstall", node.ubid], node.ubid, resource_id: node.id)
+        expect { prog.destroy }.to exit({"msg" => "provisioning canceled"})
+        expect(Page.from_tag_parts("ByohK8sNodeInstall", node.ubid).resolve_set?).to be true
+      end
+    end
+  end
 end

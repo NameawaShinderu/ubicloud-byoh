@@ -485,7 +485,11 @@ class ByohHostPreflight
     if Prog::DownloadBootImage::BOOT_IMAGE_SHA256.dig(name, arch).to_h.empty?
       "#{name} is not a known boot image for #{arch}"
     elsif Prog::DownloadBootImage.blob_storage_only?(name) && !Prog::DownloadBootImage.production_sources?
-      "#{name} is served only from Ubicloud's blob storage"
+      if name.start_with?("kubernetes-")
+        "#{name} is served only from Ubicloud's blob storage; BYOH Kubernetes nodes boot ubuntu-noble and install their pinned packages on first boot, so the host needs no #{name} (docs/byoh/KUBERNETES.md)"
+      else
+        "#{name} is served only from Ubicloud's blob storage"
+      end
     end
   end
 

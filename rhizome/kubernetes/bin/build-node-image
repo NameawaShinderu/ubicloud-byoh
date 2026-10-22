@@ -3,4 +3,4 @@
 
 require_relative "../lib/kubernetes_build_node_image"
 
-KubernetesBuildNodeImage.new(ARGV).run
+KubernetesBuildNodeImage.from_argv(ARGV, $stdin).run

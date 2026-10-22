@@ -457,6 +457,10 @@ RSpec.describe ByohHostPreflight do
         expect(check(evaluate(boot_images: ["github-ubuntu-2404"]), "PF20").detail).to eq "github-ubuntu-2404 is served only from Ubicloud's blob storage"
       end
 
+      it "points a kubernetes image at the first-boot install" do
+        expect(check(evaluate(boot_images: ["kubernetes-v1_36"]), "PF20").detail).to eq "kubernetes-v1_36 is served only from Ubicloud's blob storage; BYOH Kubernetes nodes boot ubuntu-noble and install their pinned packages on first boot, so the host needs no kubernetes-v1_36 (docs/byoh/KUBERNETES.md)"
+      end
+
       it "checks arm64 images" do
         expect(check(evaluate(from_fixture("arm-biglittle"), main_ip: "203.0.113.10"), "PF20").detail).to eq "location byoh-pf, boot image(s) ubuntu-noble for arm64"
       end

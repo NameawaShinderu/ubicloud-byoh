@@ -1,10 +1,15 @@
 # frozen_string_literal: true
 
 RSpec.describe ByohK8sPins do
-  it "pins no minor until its node packages have been fetched and checked" do
+  it "offers no minor while the pins are held" do
+    expect(described_class::HELD).not_to be_nil
     expect(described_class.pinned_versions).to eq []
     expect(described_class.pinned?("v1.37")).to be false
-    expect(described_class.pinned?("v1.0")).to be false
+  end
+
+  it "offers each minor with a complete pin set once released" do
+    expect(described_class.pinned_versions(held: nil)).to eq ["v1.37", "v1.36"]
+    expect(described_class.pinned?("v1.0", held: nil)).to be false
   end
 
   it "lists the minors that have a pin set" do
@@ -14,11 +19,80 @@ RSpec.describe ByohK8sPins do
 
   # bin/byoh-location set --k8s-service-cidr stores a location's service
   # network and checks it against the site, but nodes still get kubeadm's
-  # default. Once a minor is pinned, BYOH clusters can be created, so the
-  # nodes must take the stored network by then.
-  it "pins no minor while nodes ignore the location's service network" do
+  # default. Once a minor is offered, BYOH clusters can be created, so
+  # the nodes must take the stored network by then.
+  it "holds the pins while nodes ignore the location's service network" do
     hard_coded = File.read("rhizome/kubernetes/bin/init-cluster").include?('"serviceSubnet" => "10.96.0.0/12,') ||
       File.read("rhizome/kubernetes/lib/ubi_cni.rb").include?("10.96.0.10")
-    expect(described_class::PINS.values.compact).to eq [] if hard_coded
+    expect(described_class::HELD).not_to be_nil if hard_coded
+  end
+
+  it "pins every selectable minor, with every package's version and sha256" do
+    Option.selectable_kubernetes_versions.each do |version|
+      set = described_class::PINS.fetch(version)
+      expect(described_class.complete?(set)).to be true
+      expect(set["kubernetes_version"]).to start_with("#{version}.")
+      expect(set["packages"].keys).to eq %w[kubelet kubeadm kubectl cri-tools kubernetes-cni]
+      set["packages"].merge(described_class::NOBLE["packages"]).each_value do |(package_version, sha256)|
+        expect(package_version).to match(/\A[0-9][0-9A-Za-z.+~:-]*\z/)
+        expect(sha256).to match(/\A\h{64}\z/)
+      end
+    end
+  end
+
+  it "ships the pinned signing key for every minor" do
+    described_class::PINS.each_key do |version|
+      expect(OpenSSL::Digest::SHA256.file("rhizome/kubernetes/keys/#{version}.asc").hexdigest).to eq described_class::KEY["sha256"]
+    end
+  end
+
+  it "refuses a set with a nil placeholder" do
+    set = described_class::PINS["v1.36"]
+    expect(described_class.complete?(nil)).to be false
+    expect(described_class.complete?(set.merge("kubernetes_version" => nil))).to be false
+    expect(described_class.complete?(set.merge("packages" => nil))).to be false
+    expect(described_class.complete?(set.merge("packages" => set["packages"].merge("kubelet" => nil)))).to be false
+    expect(described_class.complete?(set.merge("packages" => set["packages"].merge("kubelet" => ["1.36.5-1.1", nil])))).to be false
+    expect(described_class.complete?(set.merge("packages" => set["packages"].merge("kubelet" => ["1.36.5-1.1"])))).to be false
+    expect(described_class.complete?(set, key: described_class::KEY.merge("sha256" => nil))).to be false
+  end
+
+  it "refuses a kernel pin with a nil placeholder" do
+    set = described_class::PINS["v1.36"]
+    expect(described_class.complete?(set, noble: described_class::NOBLE.merge("kernel" => nil))).to be false
+    expect(described_class.complete?(set, noble: {"kernel" => "6.8.0-147-generic", "packages" => {"containerd" => [nil, nil]}})).to be false
+  end
+
+  describe ".install_spec" do
+    it "gives the node the minor's packages, the kernel and the key" do
+      spec = described_class.install_spec("v1.36")
+      expect(spec).to include("minor" => "v1.36", "kubernetes_version" => "v1.36.5", "arch" => "amd64", "kernel" => "6.8.0-147-generic",
+        "key" => {"file" => "v1.36.asc", "sha256" => described_class::KEY["sha256"], "fingerprint" => described_class::KEY["fingerprint"]})
+      expect(spec["packages"].keys).to eq %w[kubelet kubeadm kubectl cri-tools kubernetes-cni containerd
+        linux-image-6.8.0-147-generic linux-modules-6.8.0-147-generic linux-modules-extra-6.8.0-147-generic]
+      expect(spec["packages"]["kubelet"]).to eq("version" => "1.36.5-1.1", "sha256" => "dd46254567ee60672c0737a4b5392fae7f3419a876ab6885c48178501ac2fd64")
+    end
+
+    it "refuses a minor without a complete pin set" do
+      expect { described_class.install_spec("v1.20") }.to raise_error RuntimeError, "no complete node pin set for Kubernetes v1.20 (lib/byoh_k8s_pins.rb)"
+    end
+  end
+
+  describe ".csi_manifests" do
+    it "pins every image the CSI manifests name to its digest" do
+      images = Dir["rhizome/kubernetes/manifests/ubicsi/*.yaml"].flat_map { File.read(it).scan(/^\s*image:\s*(\S+)$/).flatten }.uniq.sort
+      expect(images).to eq described_class::IMAGE_DIGESTS.keys.sort
+
+      manifests = described_class.csi_manifests
+      described_class::IMAGE_DIGESTS.each do |image, digest|
+        expect(manifests).to include "image: #{image}@#{digest}\n"
+      end
+      expect(manifests.scan(/^\s*image:\s*(\S+)$/).flatten).to all(include("@sha256:"))
+      expect(YAML.load_stream(manifests).compact.map { it["kind"] }).to include("Deployment", "DaemonSet", "StorageClass")
+    end
+
+    it "keeps the tag of an image without a known digest" do
+      expect(described_class.csi_manifests(digests: {})).to include "image: ubicloud/ubicsi:v0.16.0\n"
+    end
   end
 end

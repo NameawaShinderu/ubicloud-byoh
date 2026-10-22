@@ -4,7 +4,9 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
   subject_is :kubernetes_cluster
 
   frame_reader :nodepool_id, :machine_image_version_id
-  frame_accessor :node_id, :no_bundler_install
+  frame_accessor :node_id, :no_bundler_install, :first_boot_install, :node_boot_id
+
+  NODE_INSTALL_UNIT = "byoh_k8s_node_install"
 
   def node
     @node ||= KubernetesNode[node_id]
@@ -62,11 +64,24 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
         kubernetes_cluster.target_node_storage_size_gib]
     end
 
-    if storage_size_gib || machine_image_version_id
-      storage_volumes = [{encrypted: true, size_gib: storage_size_gib, machine_image_version_id:}.compact]
+    boot_image = "kubernetes-#{(kubernetes_nodepool || kubernetes_cluster).version.tr(".", "_")}"
+
+    # BYOH hosts have no kubernetes-* boot image (only Ubicloud's blob
+    # storage serves those): a node boots a ready machine image of that
+    # name when one exists, else ubuntu-noble and installs its pinned
+    # packages on first boot (lib/byoh_k8s_pins.rb).
+    mi_version_id = machine_image_version_id
+    if kubernetes_cluster.location.byoh? && !mi_version_id
+      mi_version_id = byoh_machine_image_version_id(boot_image, vm_size, storage_size_gib)
+      unless mi_version_id
+        boot_image = "ubuntu-noble"
+        self.first_boot_install = true
+      end
     end
 
-    boot_image = "kubernetes-#{(kubernetes_nodepool || kubernetes_cluster).version.tr(".", "_")}"
+    if storage_size_gib || mi_version_id
+      storage_volumes = [{encrypted: true, size_gib: storage_size_gib, machine_image_version_id: mi_version_id}.compact]
+    end
 
     node = Prog::Kubernetes::KubernetesNodeNexus.assemble(
       Config.kubernetes_service_project_id,
@@ -92,9 +107,16 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
     hop_bootstrap_rhizome
   end
 
-  label def bootstrap_rhizome
-    nap 5 unless vm.strand.label == "wait"
+  def byoh_machine_image_version_id(boot_image, vm_size, storage_size_gib)
+    return unless (mi_project_id = Config.machine_images_service_project_id)
 
+    size_gib = storage_size_gib || Validation.validate_vm_size(vm_size, "x64").storage_size_options.first
+    Prog::Vm::Nexus.lookup_machine_image_version(mi_project_id, kubernetes_cluster.location.id, boot_image, "latest", size_gib, true)&.id
+  end
+
+  # The node's firewall, then its services. A first-boot node runs this
+  # after its packages are installed (enable_node_services).
+  def configure_node_services
     nft_rules = <<~NFT
       #!/usr/sbin/nft -f
       flush ruleset
@@ -126,6 +148,12 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
     vm.sshable.cmd("sudo tee /etc/nftables.conf > /dev/null", stdin: nft_rules)
     vm.sshable.cmd("sudo systemctl enable --now nftables")
     vm.sshable.cmd "sudo systemctl enable --now kubelet"
+  end
+
+  label def bootstrap_rhizome
+    nap 5 unless vm.strand.label == "wait"
+
+    configure_node_services unless first_boot_install
 
     if kubernetes_nodepool.nil? && Config.operator_ssh_public_keys
       all_keys_str = "#{vm.sshable.keys.first.public_key}\n#{Config.operator_ssh_public_keys}\n"
@@ -138,7 +166,59 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
   end
 
   label def wait_bootstrap_rhizome
-    reap(:assign_role)
+    reap(first_boot_install ? :install_node_packages : :assign_role)
+  end
+
+  # BYOH first boot: build-node-image --first-boot, daemonized, with the
+  # pin set on stdin. Each check stays far below respirate's apoptosis.
+  label def install_node_packages
+    case (state = vm.sshable.d_check(NODE_INSTALL_UNIT))
+    when "Succeeded"
+      Page.from_tag_parts("ByohK8sNodeInstall", node.ubid)&.incr_resolve
+      vm.sshable.d_clean(NODE_INSTALL_UNIT)
+      hop_enable_node_services if vm.sshable.cmd("uname -r").strip == install_spec["kernel"]
+
+      self.node_boot_id = vm.sshable.cmd("cat /proc/sys/kernel/random/boot_id").strip
+      vm.incr_restart
+      hop_wait_node_reboot
+    when "NotStarted"
+      vm.sshable.d_run(NODE_INSTALL_UNIT, "kubernetes/bin/build-node-image", "--first-boot", stdin: JSON.generate(install_spec))
+      nap 15
+    when "InProgress"
+      nap 15
+    when "Failed"
+      Clog.emit("byoh kubernetes node install failed", {logs: vm.sshable.d_logs(NODE_INSTALL_UNIT, lines: 200)})
+      Prog::PageNexus.assemble(
+        "kubernetes node install failed on node #{node.ubid}",
+        ["ByohK8sNodeInstall", node.ubid],
+        node.ubid,
+        resource_id: node.id,
+      )
+      # Cleared, the next check starts the install again with the pins
+      # as they are then.
+      vm.sshable.d_clean(NODE_INSTALL_UNIT)
+      nap 60
+    else
+      Clog.emit("got unknown state from daemonizer2 check: #{state}")
+      nap 30
+    end
+  end
+
+  def install_spec
+    ByohK8sPins.install_spec((kubernetes_nodepool || kubernetes_cluster).version)
+  end
+
+  # Into the pinned kernel, once.
+  label def wait_node_reboot
+    nap 5 unless vm.sshable.available?
+    nap 5 if vm.sshable.cmd("cat /proc/sys/kernel/random/boot_id").strip == node_boot_id
+
+    hop_enable_node_services
+  end
+
+  label def enable_node_services
+    configure_node_services
+    hop_assign_role
   end
 
   label def assign_role
@@ -309,7 +389,9 @@ CONFIG
   label def destroy
     if node_id
       node_ubid = UBID.to_ubid(node_id)
-      %w[KubernetesNodeInitClusterFailed KubernetesNodeJoinControlPlaneFailed KubernetesNodeJoinWorkerFailed].each do
+      tags = %w[KubernetesNodeInitClusterFailed KubernetesNodeJoinControlPlaneFailed KubernetesNodeJoinWorkerFailed]
+      tags += ["ByohK8sNodeInstall"] if first_boot_install
+      tags.each do
         Page.from_tag_parts(it, node_ubid)&.incr_resolve
       end
     end

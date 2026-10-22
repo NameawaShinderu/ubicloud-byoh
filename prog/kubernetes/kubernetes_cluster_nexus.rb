@@ -352,7 +352,13 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
 
   label def install_csi
     decr_install_csi
-    kubernetes_cluster.client.kubectl("apply -f kubernetes/manifests/ubicsi")
+    if kubernetes_cluster.location.byoh?
+      # The same manifests, with the images pinned to their digests
+      # (lib/byoh_k8s_pins.rb).
+      kubernetes_cluster.client.kubectl("apply -f -", stdin: ByohK8sPins.csi_manifests)
+    else
+      kubernetes_cluster.client.kubectl("apply -f kubernetes/manifests/ubicsi")
+    end
     hop_wait
   end
 
