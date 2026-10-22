@@ -1025,7 +1025,7 @@ backup_etcd_snapshots() {
     echo null
     return 0
   fi
-  tar -C "$STATE" -cf - etcd-snapshots | age -R "$BACKUP_RECIPIENTS" -o "$partial/etcd-snapshots.tar.age" ||
+  tar -C "$STATE" --exclude='*.partial' --exclude='*.partial.sha256' -cf - etcd-snapshots | age -R "$BACKUP_RECIPIENTS" -o "$partial/etcd-snapshots.tar.age" ||
     die "encrypting $d with age failed"
   chmod 0600 "$partial/etcd-snapshots.tar.age"
   jq -n --arg s "$(sha_of "$partial/etcd-snapshots.tar.age")" '{file: "etcd-snapshots.tar.age", sha256: $s}'
@@ -2298,13 +2298,16 @@ k8s_change() {
 
 # k8s_etcd_snapshot ARGS: bin/byoh-k8s etcd-snapshot as user ubicloud
 # into $STATE/etcd-snapshots, which backup now archives; the directory
-# is fixed so that every pulled snapshot reaches the backups.
+# is fixed so that every pulled snapshot reaches the backups. It holds
+# the lock, as backup now does, so that a pull never writes or prunes
+# in the directory while backup reads it.
 k8s_etcd_snapshot() {
   local a
   for a in "$@"; do
     [[ $a != --dir && $a != --dir=* ]] || usage_die "k8s etcd-snapshot writes into $STATE/etcd-snapshots; it takes no --dir"
   done
   if [[ ${UBICLOUD_ADMIN_DRYRUN:-0} != 1 ]]; then
+    take_lock 7200
     [[ ! -L $STATE/etcd-snapshots ]] || die "$STATE/etcd-snapshots is a symlink; it must be a directory"
     install -d -m 0700 -o ubicloud -g ubicloud "$STATE/etcd-snapshots"
   fi

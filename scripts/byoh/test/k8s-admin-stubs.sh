@@ -313,6 +313,8 @@ snap() {
     }
     # shellcheck disable=SC2329
     tool_run() { echo "tool_run $*"; }
+    # shellcheck disable=SC2329
+    take_lock() { echo "take_lock $1"; }
     # shellcheck source=/dev/null
     . "$LIB_SNAP"
     k8s_etcd_snapshot "$@"
@@ -320,7 +322,8 @@ snap() {
   ) 2>&1 || true
 }
 out=$(snap --cluster kc0123 --keep 3)
-[[ $out == "tool_run byoh-k8s etcd-snapshot --cluster kc0123 --keep 3 --dir $TMP/state/etcd-snapshots
+[[ $out == "take_lock 7200
+tool_run byoh-k8s etcd-snapshot --cluster kc0123 --keep 3 --dir $TMP/state/etcd-snapshots
 700" ]] || fail "k8s_etcd_snapshot: $out"
 out=$(snap --cluster kc0123 --dir /tmp/x)
 [[ $out == "usage_die: k8s etcd-snapshot writes into $TMP/state/etcd-snapshots; it takes no --dir" ]] || fail "k8s_etcd_snapshot --dir: $out"
@@ -329,7 +332,8 @@ out=$(snap --dir=/tmp/x)
 rm -rf "$TMP/state/etcd-snapshots"
 ln -s /tmp "$TMP/state/etcd-snapshots"
 out=$(snap --cluster kc0123)
-[[ $out == "die: $TMP/state/etcd-snapshots is a symlink; it must be a directory" ]] || fail "k8s_etcd_snapshot symlink: $out"
+[[ $out == "take_lock 7200
+die: $TMP/state/etcd-snapshots is a symlink; it must be a directory" ]] || fail "k8s_etcd_snapshot symlink: $out"
 rm -f "$TMP/state/etcd-snapshots"
 
 # backup_etcd_snapshots PARTIAL: prints the manifest entry, or null.
@@ -363,12 +367,17 @@ null" ]] || fail "backup_etcd_snapshots without a recipient: $out"
 if command -v age-keygen >/dev/null && command -v age >/dev/null; then
   age-keygen -o "$TMP/age-key" 2>/dev/null
   age-keygen -y "$TMP/age-key" >"$TMP/recipients"
+  # A pull in progress: left out, so tar never reads a growing file.
+  printf 'half' >"$TMP/state/etcd-snapshots/kc0123/etcd-snapshot-20261022T140000Z-vm0123.db.partial"
+  printf 'x' >"$TMP/state/etcd-snapshots/kc0123/etcd-snapshot-20261022T140000Z-vm0123.db.partial.sha256"
   out=$(archive)
   want_sha=$(sha256sum "$TMP/partial/etcd-snapshots.tar.age" | cut -d' ' -f1)
   [[ $(jq -c . <<<"$out") == "{\"file\":\"etcd-snapshots.tar.age\",\"sha256\":\"$want_sha\"}" ]] || fail "backup_etcd_snapshots entry: $out"
   [[ $(stat -c '%a' "$TMP/partial/etcd-snapshots.tar.age") == 600 ]] || fail "backup_etcd_snapshots: the archive is not 0600"
   [[ $(age -d -i "$TMP/age-key" "$TMP/partial/etcd-snapshots.tar.age" | tar -xOf - etcd-snapshots/kc0123/etcd-snapshot-20261022T130509Z-vm0123.db) == snap ]] ||
     fail "backup_etcd_snapshots: the archive does not decrypt to the snapshot"
+  listing=$(age -d -i "$TMP/age-key" "$TMP/partial/etcd-snapshots.tar.age" | tar -tf -)
+  [[ $listing != *partial* ]] || fail "backup_etcd_snapshots: the archive holds a .partial file: $listing"
 else
   echo "skip the age case of backup_etcd_snapshots: no age here"
 fi
