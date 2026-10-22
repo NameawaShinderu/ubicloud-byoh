@@ -5,8 +5,9 @@
 # node, since a nodepool must always keep at least one node.
 node_retirable = @kn.strand.label == "wait" && @kn.node_count > 1
 
-# A node on a BYOH site shows the address customers reach it at.
-byoh = @kc.location.byoh?
+# A node on a BYOH site shows the address customers reach it at, the
+# same one the cluster page, the API and the Service ingress use.
+byoh_profile = @kc.location.byoh_kubernetes_profile || ByohKubernetesProfile.new({}) if @kc.location.byoh?
 
 nodes =
   @kn.nodes_dataset.eager(vm: [:assigned_vm_address, :strand, :semaphores]).all.map do |node|
@@ -26,7 +27,7 @@ nodes =
           )
         end
       end
-    { name: vm.name, state: vm.display_state, hostname: byoh ? vm.public_ip4_string : vm.ip4_string, retire: }
+    { name: vm.name, state: vm.display_state, hostname: byoh_profile&.client_ip4(vm) || vm.ip4_string, retire: }
   end
 
 headers = %w[Name State Hostname]
