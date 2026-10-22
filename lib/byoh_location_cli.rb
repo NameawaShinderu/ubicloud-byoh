@@ -270,6 +270,7 @@ class ByohLocationCli
     require_rates!(location.name, "stays hidden") if opts[:visible]
     check_tenancy!(location, new_virt || ByohVirtTiers.policy(location), visible: opts[:visible].nil? ? location.visible : opts[:visible])
     new_k8s = kubernetes_settings(location, opts)
+    new_k8s = with_free_service_cidr4(location, opts, new_k8s, new_profile) if new_k8s
     check_kubernetes!(location, opts, new_k8s, new_profile, new_virt)
     # Last, so that nothing is downloaded for a change refused anyway, and
     # before anything is stored.
@@ -398,7 +399,7 @@ class ByohLocationCli
     o.on("--[no-]kubernetes", "Offer managed Kubernetes clusters in the location") { opts[:kubernetes] = it }
     o.on("--k8s-endpoint MODE", "Address of a node in kubeconfigs and Service ingress: #{ByohKubernetesProfile::ENDPOINTS.join(" or ")} (default public)") { (opts[:k8s] ||= {})["endpoint"] = it }
     o.on("--k8s-hostname-suffix NAME", "DNS suffix you serve cluster names under (\"\" clears: IP endpoints)") { (opts[:k8s] ||= {})["hostname_suffix"] = it }
-    o.on("--k8s-service-cidr CIDR", "Service network of new clusters (default #{ByohKubernetesProfile::DEFAULT_SERVICE_CIDR4}; \"\" restores it)") { (opts[:k8s] ||= {})["service_cidr4"] = it }
+    o.on("--k8s-service-cidr CIDR", "Service network of new clusters (default #{ByohKubernetesProfile::DEFAULT_SERVICE_CIDR4}, or the first free /16 when that overlaps the site's networks; \"\" restores it)") { (opts[:k8s] ||= {})["service_cidr4"] = it }
     o.on("--strict", "Refuse, rather than warn, when turning Kubernetes on would open node SSH to the world") { opts[:strict] = true }
   end
 
@@ -415,6 +416,21 @@ class ByohLocationCli
     new unless new == old
   end
 
+  # Kubernetes with the default service network, where that overlaps the
+  # site's networks (10.96.0.0/12 holds the AWS underlay 10.98.0.0/16),
+  # gets the first free /16 instead, stored so that it stays put.
+  def with_free_service_cidr4(location, opts, new_k8s, new_profile)
+    profile = ByohKubernetesProfile.new(new_k8s)
+    return new_k8s unless profile.enabled? && profile.service_cidr4_default?
+
+    network = ByohNetworkProfile.new(new_profile)
+    return new_k8s if profile.site_overlaps(location, network).empty?
+    return new_k8s unless (free = ByohKubernetesProfile.free_service_cidr4(location, network))
+
+    opts[:picked_service_cidr4] = free
+    new_k8s.merge("service_cidr4" => free.to_s)
+  end
+
   # Refuses a change that would leave the location offering Kubernetes
   # without what its clusters need. Turning it on also needs the service
   # project and the rates; any change while it is on keeps KVM and a
@@ -425,6 +441,15 @@ class ByohLocationCli
     clusters = KubernetesCluster.where(location_id: location.id).count
     if new_k8s && clusters > 0 && new.hostname_suffix != old&.hostname_suffix
       raise Error, "the hostname suffix cannot change while location #{location.name} has #{clusters} Kubernetes clusters: their certificates name the old one"
+    end
+    # Existing clusters keep the service network they were created with,
+    # whether or not the location still offers Kubernetes.
+    if new_profile != location.byoh_network.to_h
+      overlap = ByohKubernetesProfile.cluster_site_overlaps(location, ByohNetworkProfile.new(new_profile)).first
+      if overlap
+        service, what, clash = overlap
+        raise Error, "#{what} #{clash} would overlap the service network #{service} of existing Kubernetes clusters in location #{location.name}"
+      end
     end
     return unless new&.enabled?
 
@@ -465,6 +490,9 @@ class ByohLocationCli
   def print_kubernetes_change(location, opts, new_k8s)
     profile = ByohKubernetesProfile.new(new_k8s)
     @out.puts "Kubernetes in location #{location.name}: #{profile.summary}."
+    if (picked = opts[:picked_service_cidr4])
+      @out.puts "The default service network #{ByohKubernetesProfile::DEFAULT_SERVICE_CIDR4} overlaps the site's networks, so new clusters use #{picked}; --k8s-service-cidr picks another."
+    end
     clusters = KubernetesCluster.where(location_id: location.id).count
     if !profile.enabled? && clusters > 0
       @out.puts "Its #{clusters} Kubernetes clusters keep running; no new cluster can be created there."

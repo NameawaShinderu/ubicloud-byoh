@@ -331,8 +331,11 @@ RSpec.describe ByohLocationCli do
       expect(audit_rows.last[:args].to_h["byoh_kubernetes"]).to eq settings
       expect(cli("show", location.name)[1]).to include "Kubernetes    on (endpoint pool, service CIDR 172.31.0.0/16, hostname suffix k8s.example.com)\n"
 
-      # Empty values restore the defaults; turning it off keeps the settings.
-      expect(cli("set", location.name, "--k8s-service-cidr", "", "--k8s-hostname-suffix", "")[0]).to eq 1
+      # Empty values restore the defaults, here the first free /16 instead
+      # of 10.96.0.0/12, which overlaps the underlay; turning it off keeps
+      # the settings.
+      expect(cli("set", location.name, "--k8s-service-cidr", "", "--k8s-hostname-suffix", "")[0]).to eq 0
+      expect(location.reload.byoh_kubernetes.to_h).to eq("enabled" => true, "service_cidr4" => "10.96.0.0/16", "endpoint" => "pool")
       expect(cli("set", location.name, "--k8s-service-cidr", "172.30.0.0/16", "--k8s-hostname-suffix", "")[0]).to eq 0
       expect(location.reload.byoh_kubernetes.to_h).to eq("enabled" => true, "service_cidr4" => "172.30.0.0/16", "endpoint" => "pool")
       status, output, = cli("set", location.name, "--no-kubernetes")
@@ -393,16 +396,52 @@ RSpec.describe ByohLocationCli do
 
     it "refuses a service network that overlaps the site's own networks" do
       ready!
-      expect(cli("set", location.name, "--kubernetes")[2]).to eq "! the Kubernetes service network 10.96.0.0/12 (the default) overlaps underlay_cidrs 10.98.0.0/16; pick another with --k8s-service-cidr\n"
       expect(cli("set", location.name, "--kubernetes", "--k8s-service-cidr", "172.20.0.0/16")[2]).to eq "! the Kubernetes service network 172.20.0.0/16 overlaps overlay_ipv4_cidrs 172.20.0.0/14\n"
-      location.update(byoh_network: Sequel.pg_jsonb(location.byoh_network.to_h.merge("underlay_cidrs" => [])))
-      expect(cli("set", location.name, "--kubernetes")[2]).to eq "! the Kubernetes service network 10.96.0.0/12 (the default) overlaps cp_source_cidrs 10.98.1.10/32; pick another with --k8s-service-cidr\n"
       add_pool("192.168.50.0/30")
       expect(cli("set", location.name, "--kubernetes", "--k8s-service-cidr", "192.168.0.0/16")[2]).to eq "! the Kubernetes service network 192.168.0.0/16 overlaps an IPv4 pool 192.168.50.0/30\n"
       expect(cli("set", location.name, "--kubernetes", "--k8s-service-cidr", "172.31.0.0/16")[0]).to eq 0
       # While it is on, a profile change is checked too; others are not.
       expect(cli("set", location.name, "--underlay", "172.31.4.0/24")[2]).to eq "! the Kubernetes service network 172.31.0.0/16 overlaps underlay_cidrs 172.31.4.0/24\n"
       expect(cli("set", location.name, "--ui-name", "Site 1")[0]).to eq 0
+      # A profile change alone picks no service network for the default.
+      location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+      expect(cli("set", location.name, "--cp-source", "10.98.1.11/32")[2]).to eq "! the Kubernetes service network 10.96.0.0/12 (the default) overlaps underlay_cidrs 10.98.0.0/16; pick another with --k8s-service-cidr\n"
+    end
+
+    it "picks the first free /16 when the default service network overlaps the site's networks" do
+      ready!
+      status, output, = cli("set", location.name, "--kubernetes")
+      expect([status, output]).to eq [0, "Updated location byoh-1.\nKubernetes in location byoh-1: on (endpoint public, service CIDR 10.96.0.0/16, hostname suffix none (IP endpoints)).\n" \
+        "The default service network 10.96.0.0/12 overlaps the site's networks, so new clusters use 10.96.0.0/16; --k8s-service-cidr picks another.\n"]
+      expect(location.reload.byoh_kubernetes.to_h).to eq("enabled" => true, "service_cidr4" => "10.96.0.0/16")
+
+      # Without a free one the default stays, and is refused.
+      location.update(byoh_kubernetes: nil, byoh_network: Sequel.pg_jsonb(location.byoh_network.to_h.merge("underlay_cidrs" => ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"], "overlay_ipv4_cidrs" => [])))
+      expect(cli("set", location.name, "--kubernetes")[2]).to eq "! the Kubernetes service network 10.96.0.0/12 (the default) overlaps underlay_cidrs 10.0.0.0/8; pick another with --k8s-service-cidr\n"
+    end
+
+    it "keeps the default service network where it overlaps nothing" do
+      allow(Config).to receive_messages(billing_rates_extra_dir: dir, kubernetes_service_project_id: service_project.id, control_plane_outbound_cidrs: ["192.168.1.10/32"])
+      write_rates(dir, location.name, full_rates(location.name) + k8s_rates(location.name))
+      location.update(byoh_network: Sequel.pg_jsonb({"ula48" => "fd00:1:2::/48", "overlay_ipv4_cidrs" => ["172.20.0.0/14"], "cp_source_cidrs" => ["192.168.1.10/32"]}))
+      add_pool("192.168.7.0/30")
+      status, output, = cli("set", location.name, "--kubernetes")
+      expect([status, output]).to eq [0, "Updated location byoh-1.\nKubernetes in location byoh-1: on (endpoint public, service CIDR 10.96.0.0/12 (default), hostname suffix none (IP endpoints)).\n"]
+      expect(location.reload.byoh_kubernetes.to_h).to eq("enabled" => true)
+    end
+
+    it "keeps the site's networks off the service networks existing clusters recorded" do
+      ready!
+      expect(cli("set", location.name, "--kubernetes", "--k8s-service-cidr", "172.31.0.0/16")[0]).to eq 0
+      subnet = Prog::Vnet::SubnetNexus.assemble(service_project.id, name: "ps", location_id: location.id).subject
+      KubernetesCluster.dataset.insert(id: KubernetesCluster.generate_uuid, name: "kc", version: Option.selectable_kubernetes_versions.first, cp_node_count: 1,
+        location_id: location.id, project_id: service_project.id, private_subnet_id: subnet.id, target_node_size: "standard-2", byoh_service_cidr4: "172.31.0.0/16")
+      expect(cli("set", location.name, "--k8s-service-cidr", "172.30.0.0/16")[0]).to eq 0
+      expect(cli("set", location.name, "--underlay", "10.98.0.0/16,172.31.4.0/24")[2]).to eq "! underlay_cidrs 172.31.4.0/24 would overlap the service network 172.31.0.0/16 of existing Kubernetes clusters in location byoh-1\n"
+      # Also while the location no longer offers Kubernetes.
+      expect(cli("set", location.name, "--no-kubernetes")[0]).to eq 0
+      expect(cli("set", location.name, "--cp-source", "172.31.9.9/32")[2]).to eq "! cp_source_cidrs 172.31.9.9/32 would overlap the service network 172.31.0.0/16 of existing Kubernetes clusters in location byoh-1\n"
+      expect(cli("set", location.name, "--underlay", "10.98.0.0/16,172.29.0.0/24")[0]).to eq 0
     end
 
     it "warns about open node SSH, and refuses it with --strict" do

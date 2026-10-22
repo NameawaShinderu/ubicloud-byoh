@@ -431,6 +431,23 @@ RSpec.describe ByohPoolDeclaration do
       ].join("\n")
     end
 
+    it "keeps pools off the service networks existing Kubernetes clusters recorded" do
+      project = Project.create(name: "kc-owner")
+      location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true, "service_cidr4" => "172.31.0.0/16"}))
+      ["10.96.0.0/16", "172.31.0.0/16"].each_with_index do |cidr, i|
+        subnet = PrivateSubnet.create(name: "kc#{i}", location_id: location.id, net6: "fd10:9b0b:6b4b:8fb#{i}::/64", net4: "10.250.#{i}.0/24", state: "waiting", project_id: project.id)
+        KubernetesCluster.dataset.insert(id: KubernetesCluster.generate_uuid, name: "kc#{i}", version: Option.selectable_kubernetes_versions.first, cp_node_count: 1,
+          location_id: location.id, project_id: project.id, private_subnet_id: subnet.id, target_node_size: "standard-2", byoh_service_cidr4: cidr)
+      end
+      expect(validate_error(["10.96.2.0/30,exposure=internal", "172.31.0.0/30,exposure=internal"])).to eq [
+        "10.96.2.0/30 overlaps the service network 10.96.0.0/16 of existing Kubernetes clusters in this location",
+        "172.31.0.0/30 overlaps the Kubernetes service network 172.31.0.0/16 of this location",
+      ].join("\n")
+      location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => false}))
+      expect(validate_error(["172.31.0.0/30,exposure=internal"])).to eq "172.31.0.0/30 overlaps the service network 172.31.0.0/16 of existing Kubernetes clusters in this location"
+      expect(validate(["10.97.0.0/30,exposure=internal"])).to eq []
+    end
+
     it "keeps pools off the service network of a location that offers Kubernetes" do
       location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
       expect(validate_error(["10.98.2.0/30,exposure=internal", "2001:db8::/64"])).to eq "10.98.2.0/30 overlaps the Kubernetes service network 10.96.0.0/12 of this location"

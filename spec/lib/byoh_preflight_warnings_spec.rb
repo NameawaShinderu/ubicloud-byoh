@@ -129,6 +129,29 @@ RSpec.describe ByohPreflightWarnings do
         ]
       end
 
+      it "warns about site networks that overlap the service networks existing clusters recorded" do
+        allow(Config).to receive(:kubernetes_service_project_id).and_return(Project.create(name: "k8s-service").id)
+        allow(ByohK8sPins).to receive(:pinned_versions).and_return([Option.selectable_kubernetes_versions.first])
+        add_pool("192.168.2.0/30", "nat")
+        project = Project.create(name: "kc-owner")
+        location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true, "service_cidr4" => "172.31.0.0/16"}),
+          byoh_network: Sequel.pg_jsonb(location.byoh_network.to_h.merge("underlay_cidrs" => ["10.96.0.0/24", "172.31.0.0/24"])))
+        ["10.96.0.0/16", "172.31.0.0/16"].each_with_index do |cidr, i|
+          subnet = PrivateSubnet.create(name: "kc#{i}", location_id: location.id, net6: "fd10:9b0b:6b4b:8fb#{i}::/64", net4: "10.250.#{i}.0/24", state: "waiting", project_id: project.id)
+          KubernetesCluster.dataset.insert(id: KubernetesCluster.generate_uuid, name: "kc#{i}", version: Option.selectable_kubernetes_versions.first, cp_node_count: 1,
+            location_id: location.id, project_id: project.id, private_subnet_id: subnet.id, target_node_size: "standard-2", byoh_service_cidr4: cidr)
+        end
+        expect(warnings_with(full_rates + k8s_rates)).to eq [
+          "location byoh-1 offers Kubernetes, but its service network 172.31.0.0/16 overlaps underlay_cidrs 172.31.0.0/24",
+          "location byoh-1: existing Kubernetes clusters use the service network 10.96.0.0/16, which overlaps underlay_cidrs 10.96.0.0/24",
+        ]
+        location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => false}))
+        expect(warnings_with(full_rates)).to eq [
+          "location byoh-1: existing Kubernetes clusters use the service network 10.96.0.0/16, which overlaps underlay_cidrs 10.96.0.0/24",
+          "location byoh-1: existing Kubernetes clusters use the service network 172.31.0.0/16, which overlaps underlay_cidrs 172.31.0.0/24",
+        ]
+      end
+
       it "passes on what the pins say must be refreshed" do
         allow(Config).to receive(:kubernetes_service_project_id).and_return(Project.create(name: "k8s-service").id)
         add_pool("5.9.10.0/30", "public")

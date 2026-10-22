@@ -77,6 +77,10 @@ module ByohPreflightWarnings
       end
 
       warnings.concat(kubernetes_warnings(location, rates)) if location.byoh_kubernetes?
+      current = location.byoh_kubernetes_profile.service_cidr4 if location.byoh_kubernetes?
+      ByohKubernetesProfile.cluster_site_overlaps(location, except: current).each do |service, what, cidr|
+        warnings << "location #{location.name}: existing Kubernetes clusters use the service network #{service}, which overlaps #{what} #{cidr}"
+      end
     end
 
     warnings
