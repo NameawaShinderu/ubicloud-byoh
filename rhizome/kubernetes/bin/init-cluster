@@ -2,98 +2,24 @@
 # frozen_string_literal: true
 
 require "json"
-require "yaml"
 require_relative "../../common/lib/util"
+require_relative "../lib/kubernetes_init_config"
 
 params = JSON.parse($stdin.read)
 
 begin
-  cluster_name = params.fetch("cluster_name")
-  lb_hostname = params.fetch("lb_hostname")
-  port = params.fetch("port")
-  private_subnet_cidr4 = params.fetch("private_subnet_cidr4")
-  private_subnet_cidr6 = params.fetch("private_subnet_cidr6")
   node_name = params.fetch("node_name")
   node_ipv4 = params.fetch("node_ipv4")
-  node_ipv6 = params.fetch("node_ipv6")
-  service_subnet_cidr6 = params.fetch("service_subnet_cidr6")
+  config = KubernetesInitConfig.yaml(params)
 rescue KeyError => e
   puts "Needed #{e.key} in parameters"
   exit 1
 end
-# BYOH clusters bring their location's service network; kubeadm's default
-# otherwise.
-service_subnet_cidr4 = params.fetch("service_subnet_cidr4", "10.96.0.0/12")
 service_account_name = "k8s-access"
 secret_name = service_account_name
 
-init_config = {
-  "apiVersion" => "kubeadm.k8s.io/v1beta4",
-  "kind" => "InitConfiguration",
-  "timeouts" => {
-    "kubernetesAPICall" => "5m0s",
-  },
-  "nodeRegistration" => {
-    "name" => node_name,
-    "kubeletExtraArgs" => [
-      {
-        "name" => "node-ip",
-        "value" => "#{node_ipv4},#{node_ipv6}",
-      },
-    ],
-  },
-}
-
-cluster_config = {
-  "apiVersion" => "kubeadm.k8s.io/v1beta4",
-  "kind" => "ClusterConfiguration",
-  "clusterName" => cluster_name,
-  "controlPlaneEndpoint" => "#{lb_hostname}:#{port}",
-  "apiServer" => {
-    "certSANs" => [lb_hostname],
-    "extraArgs" => [
-      {
-        "name" => "bind-address",
-        "value" => "::",
-      },
-    ],
-  },
-  "networking" => {
-    "podSubnet" => "#{private_subnet_cidr4},#{private_subnet_cidr6}",
-    "serviceSubnet" => "#{service_subnet_cidr4},#{service_subnet_cidr6}",
-  },
-  "controllerManager" => {
-    "extraArgs" => [
-      {
-        "name" => "allocate-node-cidrs",
-        "value" => "false",
-      },
-    ],
-  },
-  "etcd" => {
-    "local" => {
-      "dataDir" => "/var/lib/etcd",
-    },
-  },
-}
-
-kubelet_config = {
-  "apiVersion" => "kubelet.config.k8s.io/v1beta1",
-  "kind" => "KubeletConfiguration",
-  "serverTLSBootstrap" => true,
-  "imageGCHighThresholdPercent" => 60,
-  "imageGCLowThresholdPercent" => 50,
-  "imageMaximumGCAge" => "168h",
-}
-
 config_path = "/tmp/kubeadm-config.yaml"
-File.open(config_path, "w") do |file|
-  file.write(init_config.to_yaml)
-  file.write("---\n")
-  file.write(cluster_config.to_yaml)
-  file.write("---\n")
-  file.write(kubelet_config.to_yaml)
-end
+File.write(config_path, config)
 
 puts r("sudo", "kubeadm", "init", "--config", config_path, "--node-name", node_name)
 r("sudo /home/ubi/kubernetes/bin/setup-cni")

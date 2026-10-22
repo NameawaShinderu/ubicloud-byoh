@@ -52,7 +52,8 @@ RSpec.describe ByohK8sPins do
   # init-cluster from its parameters and the CNI from its configuration.
   it "offers the pins only while nodes take the cluster's service network" do
     expect(described_class::HELD).to be_nil
-    expect(File.read("rhizome/kubernetes/bin/init-cluster")).to include('service_subnet_cidr4 = params.fetch("service_subnet_cidr4", "10.96.0.0/12")')
+    expect(File.read("rhizome/kubernetes/bin/init-cluster")).to include("KubernetesInitConfig.yaml(params)")
+    expect(File.read("rhizome/kubernetes/lib/kubernetes_init_config.rb")).to include('params.fetch("service_subnet_cidr4", DEFAULT_SERVICE_SUBNET_CIDR4)')
     expect(File.read("rhizome/kubernetes/lib/ubi_cni.rb")).to include('@input_data["dns_nameserver"] || DEFAULT_NAMESERVER')
   end
 
