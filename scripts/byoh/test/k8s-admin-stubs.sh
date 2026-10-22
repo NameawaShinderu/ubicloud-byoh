@@ -2,8 +2,10 @@
 # Cases for ubicloud-admin k8s and install.sh --kubernetes without
 # systemd, root or a database: k8s_plan (what bin/byoh-k8s may make it
 # write), k8s_env_write against a temp env file, k8s_change enable and
-# its undo with systemctl stubbed, take_lock under an inherited lock, the usage refusals of cmd_k8s, the --dev dry run, and
-# install.sh's refusal of --kubernetes outside the default stage.
+# its undo with systemctl stubbed, take_lock under an inherited lock, the usage refusals of cmd_k8s, the --dev dry run,
+# k8s etcd-snapshot's fixed directory, backup_etcd_snapshots with a
+# real age, and install.sh's refusal of --kubernetes outside the
+# default stage.
 #
 # The same command on a real systemd runs in run.sh k8s-enable
 # (privileged harness containers).
@@ -276,17 +278,99 @@ adm_rc() {
 }
 [[ $(adm_rc bash "$ADMIN" k8s) == 2 ]] || fail "k8s with no verb"
 [[ $(adm_rc bash "$ADMIN" k8s bogus) == 2 ]] || fail "k8s bogus"
-grep -q 'k8s does not take bogus; it takes one of: enable status disable dns' "$TMP/adm.out" || fail "k8s bogus message: $(cat "$TMP/adm.out")"
+grep -q 'k8s does not take bogus; it takes one of: enable status disable dns etcd-snapshot' "$TMP/adm.out" || fail "k8s bogus message: $(cat "$TMP/adm.out")"
+[[ $(adm_rc bash "$ADMIN" k8s etcd-snapshot --no-restart) == 2 ]] || fail "k8s etcd-snapshot --no-restart"
 [[ $(adm_rc bash "$ADMIN" k8s enable extra) == 2 ]] || fail "k8s enable extra"
 [[ $(adm_rc bash "$ADMIN" k8s status --no-restart) == 2 ]] || fail "k8s status --no-restart"
 [[ $(adm_rc env UBICLOUD_ADMIN_DRYRUN=1 bash "$ADMIN" k8s disable) == 2 ]] || fail "k8s disable under UBICLOUD_ADMIN_DRYRUN"
 if [[ ! -e /etc/ubicloud && ! -e /opt/ubicloud ]]; then
   out=$(cd "$TMP" && UBICLOUD_ADMIN_DRYRUN=1 bash "$ADMIN" --dev k8s dns --cluster kc0123 2>&1) || fail "--dev k8s dns dry run: $out"
   [[ $out == *"  bundle exec bin/byoh-k8s dns --cluster kc0123" ]] || fail "--dev k8s dns dry run: $out"
+  out=$(cd "$TMP" && UBICLOUD_ADMIN_DRYRUN=1 bash "$ADMIN" --dev k8s etcd-snapshot --cluster kc0123 --dir snaps 2>&1) || fail "--dev k8s etcd-snapshot dry run: $out"
+  [[ $out == *"  bundle exec bin/byoh-k8s etcd-snapshot --cluster kc0123 --dir snaps" ]] || fail "--dev k8s etcd-snapshot dry run: $out"
   out=$(cd "$TMP" && UBICLOUD_ADMIN_DRYRUN=1 bash "$ADMIN" k8s status 2>&1) && fail "k8s status with no layout and no --dev ran"
   [[ $out == *"no control plane here"* ]] || fail "k8s status with no layout: $out"
 else
   echo "skip the --dev cases: this machine has a packaged layout"
+fi
+
+# k8s_etcd_snapshot: the packaged layout always writes into
+# $STATE/etcd-snapshots, which backup now archives.
+LIB_SNAP=$TMP/lib_snap.sh
+{
+  cut_fn k8s_etcd_snapshot
+  cut_fn backup_etcd_snapshots
+} >"$LIB_SNAP"
+snap() {
+  (
+    stubs
+    STATE=$TMP/state
+    mkdir -p "$STATE"
+    # shellcheck disable=SC2329
+    usage_die() {
+      echo "usage_die: $1"
+      exit 2
+    }
+    # shellcheck disable=SC2329
+    tool_run() { echo "tool_run $*"; }
+    # shellcheck source=/dev/null
+    . "$LIB_SNAP"
+    k8s_etcd_snapshot "$@"
+    stat -c '%a' "$STATE/etcd-snapshots"
+  ) 2>&1 || true
+}
+out=$(snap --cluster kc0123 --keep 3)
+[[ $out == "tool_run byoh-k8s etcd-snapshot --cluster kc0123 --keep 3 --dir $TMP/state/etcd-snapshots
+700" ]] || fail "k8s_etcd_snapshot: $out"
+out=$(snap --cluster kc0123 --dir /tmp/x)
+[[ $out == "usage_die: k8s etcd-snapshot writes into $TMP/state/etcd-snapshots; it takes no --dir" ]] || fail "k8s_etcd_snapshot --dir: $out"
+out=$(snap --dir=/tmp/x)
+[[ $out == usage_die:* ]] || fail "k8s_etcd_snapshot --dir=: $out"
+rm -rf "$TMP/state/etcd-snapshots"
+ln -s /tmp "$TMP/state/etcd-snapshots"
+out=$(snap --cluster kc0123)
+[[ $out == "die: $TMP/state/etcd-snapshots is a symlink; it must be a directory" ]] || fail "k8s_etcd_snapshot symlink: $out"
+rm -f "$TMP/state/etcd-snapshots"
+
+# backup_etcd_snapshots PARTIAL: prints the manifest entry, or null.
+archive() {
+  (
+    stubs
+    STATE=$TMP/state
+    # Read by the sourced backup_etcd_snapshots.
+    # shellcheck disable=SC2034
+    BACKUP_RECIPIENTS=$TMP/recipients
+    # shellcheck disable=SC2329
+    report() { printf '%-7s %s\n' "$1" "$2"; }
+    # shellcheck disable=SC2329
+    sha_of() { sha256sum "$1" | cut -d' ' -f1; }
+    # shellcheck source=/dev/null
+    . "$LIB_SNAP"
+    rm -rf "$TMP/partial"
+    mkdir -p "$TMP/partial"
+    backup_etcd_snapshots "$TMP/partial"
+  ) 2>&1 || true
+}
+: >"$TMP/recipients"
+[[ $(archive) == null ]] || fail "backup_etcd_snapshots without a directory: $(archive)"
+mkdir -p "$TMP/state/etcd-snapshots/kc0123"
+echo note >"$TMP/state/etcd-snapshots/kc0123/README"
+[[ $(archive) == null ]] || fail "backup_etcd_snapshots without a snapshot: $(archive)"
+printf 'snap' >"$TMP/state/etcd-snapshots/kc0123/etcd-snapshot-20261022T130509Z-vm0123.db"
+out=$(archive)
+[[ $out == "warn    backup: no recipient in $TMP/recipients, so the etcd snapshots in $TMP/state/etcd-snapshots are NOT in this backup
+null" ]] || fail "backup_etcd_snapshots without a recipient: $out"
+if command -v age-keygen >/dev/null && command -v age >/dev/null; then
+  age-keygen -o "$TMP/age-key" 2>/dev/null
+  age-keygen -y "$TMP/age-key" >"$TMP/recipients"
+  out=$(archive)
+  want_sha=$(sha256sum "$TMP/partial/etcd-snapshots.tar.age" | cut -d' ' -f1)
+  [[ $(jq -c . <<<"$out") == "{\"file\":\"etcd-snapshots.tar.age\",\"sha256\":\"$want_sha\"}" ]] || fail "backup_etcd_snapshots entry: $out"
+  [[ $(stat -c '%a' "$TMP/partial/etcd-snapshots.tar.age") == 600 ]] || fail "backup_etcd_snapshots: the archive is not 0600"
+  [[ $(age -d -i "$TMP/age-key" "$TMP/partial/etcd-snapshots.tar.age" | tar -xOf - etcd-snapshots/kc0123/etcd-snapshot-20261022T130509Z-vm0123.db) == snap ]] ||
+    fail "backup_etcd_snapshots: the archive does not decrypt to the snapshot"
+else
+  echo "skip the age case of backup_etcd_snapshots: no age here"
 fi
 
 # install.sh: --kubernetes only with the default stage.

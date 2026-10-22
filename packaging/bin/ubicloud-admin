@@ -21,6 +21,7 @@
 #   ubicloud-admin [--dev] k8s enable|disable [--no-restart]
 #   ubicloud-admin [--dev] k8s status
 #   ubicloud-admin [--dev] k8s dns --cluster UBID [--format zone|json] [--ttl SECONDS]
+#   ubicloud-admin [--dev] k8s etcd-snapshot --cluster UBID [--keep N]   (--dev: and --dir DIR)
 #   ubicloud-admin run TOOL [ARGS...]
 #   ubicloud-admin console [-e CODE|-e -]
 #   ubicloud-admin release list
@@ -53,7 +54,10 @@
 #          globals.sql, billing-rates.tar and manifest.json, and
 #          <target>/secrets/<timestamp>.age, a tar of /etc/ubicloud
 #          encrypted to the recipients in /etc/ubicloud/backup-recipients
-#          (skipped, with a warning, when there are none). prune keeps the
+#          (skipped, with a warning, when there are none). Pulled etcd
+#          snapshots (k8s etcd-snapshot) go into
+#          <timestamp>/etcd-snapshots.tar.age, encrypted the same way and
+#          skipped, with a warning, without recipients. prune keeps the
 #          newest N and never touches other directories (pre-migration-*).
 #          The target is BACKUP_TARGET in /etc/ubicloud/backup.conf.
 # restore  Checks the backup (sha256, pg_restore --list, no migration the
@@ -153,6 +157,11 @@
 #          start. status prints bin/byoh-k8s status and the monitor
 #          line of status; it exits 1 on a fail. dns prints the A
 #          records of a cluster in a location with a hostname suffix.
+#          etcd-snapshot takes a fresh etcd snapshot on a BYOH
+#          cluster's control-plane node and copies it, with its sha256,
+#          into /var/lib/ubicloud/etcd-snapshots/<cluster>/ (newest N
+#          kept, default 24), which backup now encrypts into each
+#          backup. Restore is manual (docs/byoh/KUBERNETES.md).
 #          Then turn it on per site: site set NAME --kubernetes. With
 #          --dev, enable and disable print the .env.rb lines and change
 #          nothing else (the project is still created).
@@ -955,6 +964,8 @@ backup_now() {
   runuser -u postgres -- pg_dump -Fc "$DB_NAME" >"$partial/db.dump" || die "pg_dump failed"
   runuser -u postgres -- pg_dumpall --globals-only --no-role-passwords >"$partial/globals.sql" || die "pg_dumpall --globals-only failed"
   tar -C "$STATE" -cf "$partial/billing-rates.tar" billing_rates.d || die "cannot archive $STATE/billing_rates.d"
+  local etcd_json
+  etcd_json=$(backup_etcd_snapshots "$partial") || exit 1
 
   local sm smp key secrets_json=null
   sm=$(psql_value -d "$DB_NAME" -c "SELECT coalesce(json_agg(filename ORDER BY filename), '[]') FROM schema_migrations") ||
@@ -982,16 +993,42 @@ backup_now() {
     --arg dump "$(sha_of "$partial/db.dump")" --arg globals "$(sha_of "$partial/globals.sql")" \
     --arg rates "$(sha_of "$partial/billing-rates.tar")" \
     --arg keyfp "$(key_fingerprint "$key")" --argjson secrets "$secrets_json" \
+    --argjson etcd "$etcd_json" \
     '{format: $format, timestamp: $ts, host: $host, version: $version, rev: $rev,
       schema_migrations: $sm, schema_migrations_password: $smp,
       files: {"db.dump": $dump, "globals.sql": $globals, "billing-rates.tar": $rates},
-      column_key_sha256: $keyfp, secrets: $secrets}' >"$partial/manifest.json"
+      column_key_sha256: $keyfp, secrets: $secrets}
+     + (if $etcd == null then {} else {etcd_snapshots: $etcd} end)' >"$partial/manifest.json"
   chmod 0600 "$partial"/*
   [[ $secrets_json == null ]] || mv -T "$target/secrets/.$ts.age.partial" "$target/secrets/$ts.age"
   mv -T "$partial" "$dir"
   trap cleanup_work EXIT
   report ok "backup: $dir ($(du -sh "$dir" | cut -f1))"
   [[ $secrets_json == null ]] || report ok "backup: $target/secrets/$ts.age"
+}
+
+# backup_etcd_snapshots PARTIAL: the etcd snapshots k8s etcd-snapshot
+# pulled, as PARTIAL/etcd-snapshots.tar.age encrypted to the backup
+# recipients; prints its manifest entry, or null when there is nothing
+# to archive or no recipient (a snapshot holds every Secret of its
+# cluster, so it never goes into a backup in the clear). The manifest
+# entry is apart from files, which restore checks: restoring a snapshot
+# is manual.
+backup_etcd_snapshots() {
+  local partial=$1 d=$STATE/etcd-snapshots
+  if [[ ! -d $d || -L $d ]] || [[ -z $(find -P "$d" -mindepth 2 -maxdepth 2 -type f -name 'etcd-snapshot-*.db' -print -quit) ]]; then
+    echo null
+    return 0
+  fi
+  if ! [[ -s $BACKUP_RECIPIENTS ]] || ! grep -q '^age1' "$BACKUP_RECIPIENTS"; then
+    report warn "backup: no recipient in $BACKUP_RECIPIENTS, so the etcd snapshots in $d are NOT in this backup" >&2
+    echo null
+    return 0
+  fi
+  tar -C "$STATE" -cf - etcd-snapshots | age -R "$BACKUP_RECIPIENTS" -o "$partial/etcd-snapshots.tar.age" ||
+    die "encrypting $d with age failed"
+  chmod 0600 "$partial/etcd-snapshots.tar.age"
+  jq -n --arg s "$(sha_of "$partial/etcd-snapshots.tar.age")" '{file: "etcd-snapshots.tar.age", sha256: $s}'
 }
 
 backup_list() {
@@ -2109,7 +2146,7 @@ host_add() {
 
 # --- k8s (managed Kubernetes) -------------------------------------------------------------
 
-readonly K8S_VERBS=(enable status disable dns)
+readonly K8S_VERBS=(enable status disable dns etcd-snapshot)
 # The keys bin/byoh-k8s enable and disable print, and k8s writes.
 readonly K8S_KEY_RE='^(KUBERNETES_SERVICE_PROJECT_ID|KUBERNETES_BYOH_ONLY|MONITOR_RESOURCE_TYPES)$'
 readonly UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -2259,6 +2296,21 @@ k8s_change() {
   fi
 }
 
+# k8s_etcd_snapshot ARGS: bin/byoh-k8s etcd-snapshot as user ubicloud
+# into $STATE/etcd-snapshots, which backup now archives; the directory
+# is fixed so that every pulled snapshot reaches the backups.
+k8s_etcd_snapshot() {
+  local a
+  for a in "$@"; do
+    [[ $a != --dir && $a != --dir=* ]] || usage_die "k8s etcd-snapshot writes into $STATE/etcd-snapshots; it takes no --dir"
+  done
+  if [[ ${UBICLOUD_ADMIN_DRYRUN:-0} != 1 ]]; then
+    [[ ! -L $STATE/etcd-snapshots ]] || die "$STATE/etcd-snapshots is a symlink; it must be a directory"
+    install -d -m 0700 -o ubicloud -g ubicloud "$STATE/etcd-snapshots"
+  fi
+  tool_run byoh-k8s etcd-snapshot "$@" --dir "$STATE/etcd-snapshots"
+}
+
 cmd_k8s() {
   local verb=${1:-} restart=1 args=() a
   shift || true
@@ -2274,7 +2326,7 @@ cmd_k8s() {
       ((${#args[@]} == 0)) || usage_die "k8s $verb takes only --no-restart"
       [[ ${UBICLOUD_ADMIN_DRYRUN:-0} != 1 ]] || usage_die "k8s $verb has no dry run; ubicloud-admin k8s status shows the state"
       ;;
-    status | dns) ((restart)) || usage_die "--no-restart goes with k8s enable and disable" ;;
+    status | dns | etcd-snapshot) ((restart)) || usage_die "--no-restart goes with k8s enable and disable" ;;
     "") usage_die "k8s takes one of: ${K8S_VERBS[*]}" ;;
     *) usage_die "k8s does not take $verb; it takes one of: ${K8S_VERBS[*]}" ;;
   esac
@@ -2302,6 +2354,10 @@ cmd_k8s() {
       ;;
     dns)
       tool_run byoh-k8s dns "${args[@]}"
+      return "$TOOL_RC"
+      ;;
+    etcd-snapshot)
+      k8s_etcd_snapshot "${args[@]}"
       return "$TOOL_RC"
       ;;
   esac

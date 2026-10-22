@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "stringio"
+require "tmpdir"
 
 RSpec.describe ByohK8sAdmin do
   # Runs one command; returns its exit status, stdout and stderr.
@@ -305,6 +306,129 @@ RSpec.describe ByohK8sAdmin do
           {"name" => "*.kc1-services-#{suffix}.k8s.example.com", "type" => "A", "data" => "10.98.1.11"},
         ],
       )
+    end
+  end
+
+  describe "etcd-snapshot" do
+    let(:service) { Project.create(name: described_class::PROJECT_NAME, billable: false) }
+    let(:dir) { Dir.mktmpdir }
+    let(:data) { "etcd\xffsnapshot".b }
+    let(:remote) { "/var/lib/ubicloud-etcd-snapshots/etcd-snapshot-20261022T130509Z.db" }
+    let(:sha) { OpenSSL::Digest::SHA256.hexdigest(data) }
+    let(:sshable) { Sshable.new }
+    let(:kc) { byoh_cluster(opted_in_location) }
+    let(:vm) { create_vm(project_id: service.id, name: "cp1") }
+
+    before { allow(Config).to receive(:kubernetes_service_project_id).and_return(service.id) }
+
+    after { FileUtils.rm_rf(dir) }
+
+    # The cluster with one active control-plane node whose SSH is sshable.
+    def with_node
+      node = KubernetesNode.create(vm_id: vm.id, kubernetes_cluster_id: kc.id, state: "active")
+      allow(KubernetesCluster).to receive(:[]).with(kc.ubid).and_return(kc)
+      allow(kc).to receive(:functional_nodes).and_return([node])
+      allow(node).to receive(:sshable).and_return(sshable)
+      node
+    end
+
+    def expect_save(output)
+      expect(sshable).to receive(:_cmd).with("sudo /home/ubi/kubernetes/bin/etcd-snapshot save").and_return(output)
+    end
+
+    def expect_cat(output = data)
+      expect(sshable).to receive(:_cmd).with("sudo cat #{remote}", log: false, timeout: 600).and_return(output)
+    end
+
+    def saved(bytes: data.bytesize, sha256: sha)
+      "Snapshot saved\n" + JSON.generate({"path" => remote, "sha256" => sha256, "bytes" => bytes}) + "\n"
+    end
+
+    it "refuses missing options, a bad keep, a non-BYOH cluster and a cluster without an active control-plane node" do
+      expect(cli("etcd-snapshot")).to eq [1, "", "! --cluster is required\n"]
+      expect(cli("etcd-snapshot", "--cluster", "x")).to eq [1, "", "! --dir is required\n"]
+      expect(cli("etcd-snapshot", "--cluster", "x", "--dir", dir, "--keep", "0")).to eq [1, "", "! --keep must be 1 to 1000\n"]
+      expect(cli("etcd-snapshot", "--cluster", "x", "--dir", dir)).to eq [1, "", "! no cluster x\n"]
+
+      upstream = Prog::Kubernetes::KubernetesClusterNexus.assemble(name: "kc1", version: Option.selectable_kubernetes_versions.first, location_id: Location::HETZNER_FSN1_ID, cp_node_count: 1, project_id: Project.create(name: "c").id, target_node_size: "standard-2").subject
+      status, _, err = cli("etcd-snapshot", "--cluster", upstream.ubid, "--dir", dir)
+      expect(status).to eq 2
+      expect(err).to include "which is not a BYOH location; its etcd backups go to blob storage"
+
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)).to eq [2, "", "! cluster #{kc.ubid} has no active control-plane node\n"]
+    end
+
+    it "copies a fresh snapshot with its sha256, only for the caller, and keeps the newest" do
+      with_node
+      cluster_dir = File.join(dir, kc.ubid)
+      FileUtils.mkdir_p(cluster_dir)
+      older = %w[20261022T100000Z 20261022T110000Z 20261022T120000Z].map { "etcd-snapshot-#{it}-#{vm.ubid}.db" }
+      older.each do
+        File.write(File.join(cluster_dir, it), "old")
+        File.write(File.join(cluster_dir, "#{it}.sha256"), "x")
+      end
+      File.write(File.join(cluster_dir, "README"), "kept")
+      expect_save(saved)
+      expect_cat
+
+      name = "etcd-snapshot-20261022T130509Z-#{vm.ubid}.db"
+      path = File.join(cluster_dir, name)
+      status, out, err = cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir, "--keep", "2")
+      expect([status, out]).to eq [0, "#{path}\n"]
+      expect(err).to eq "pulled #{data.bytesize} bytes from cp1 (#{remote}), sha256 #{sha}, removed 2 older\n"
+      expect(File.binread(path)).to eq data
+      expect(File.read("#{path}.sha256")).to eq "#{sha}  #{name}\n"
+      expect(File.stat(path).mode & 0o777).to eq 0o600
+      expect(File.stat(cluster_dir).mode & 0o777).to eq 0o700
+      expect(Dir.children(cluster_dir).sort).to eq ["README", older.last, "#{older.last}.sha256", name, "#{name}.sha256"].sort
+      row = DB[:byoh_operator_action].first(command: "byoh-k8s etcd-snapshot")
+      expect(row[:target_id]).to eq kc.id
+      expect(row[:args].to_h).to eq("node" => vm.ubid, "file" => name, "sha256" => sha, "bytes" => data.bytesize)
+    end
+
+    it "keeps 24 by default and says nothing of pruning when none was removed" do
+      with_node
+      expect_save(saved)
+      expect_cat
+      status, _, err = cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)
+      expect(status).to eq 0
+      expect(err).to eq "pulled #{data.bytesize} bytes from cp1 (#{remote}), sha256 #{sha}\n"
+    end
+
+    it "keeps nothing when the copy differs from what the node reported" do
+      with_node
+      expect_save(saved(bytes: data.bytesize + 1))
+      expect_cat
+      status, _, err = cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)
+      expect(status).to eq 1
+      expect(err).to include "has #{data.bytesize} bytes and sha256 #{sha}, the node reported #{data.bytesize + 1} and #{sha}; nothing was kept"
+      expect(Dir.children(dir)).to eq []
+
+      expect_save(saved(sha256: "0" * 64))
+      expect_cat
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)[2]).to include "the node reported #{data.bytesize} and #{"0" * 64}"
+    end
+
+    it "refuses an unexpected or missing description" do
+      with_node
+      expect_save(JSON.generate({"path" => "/etc/shadow", "sha256" => sha, "bytes" => 1}))
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)[2]).to start_with "! cp1 printed an unexpected snapshot description: "
+      expect_save(JSON.generate({"path" => remote, "sha256" => "nope", "bytes" => 1}))
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)[2]).to start_with "! cp1 printed an unexpected snapshot description: "
+      expect_save(JSON.generate({"path" => remote, "sha256" => sha, "bytes" => "1"}))
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)[0]).to eq 1
+      expect_save("")
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)).to eq [1, "", "! cp1 printed no snapshot description\n"]
+    end
+
+    it "reports a failed snapshot and an unreachable node" do
+      with_node
+      expect(sshable).to receive(:_cmd).and_raise(Sshable::SshError.new("save", "", "warning\nno running etcd container\n", 1, nil))
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)).to eq [1, "", "! etcd snapshot on cp1 (#{vm.ubid}) failed: no running etcd container\n"]
+      expect(sshable).to receive(:_cmd).and_raise(Sshable::SshError.new("save", "", "", 1, nil))
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)[2]).to start_with "! etcd snapshot on cp1 (#{vm.ubid}) failed: "
+      expect(sshable).to receive(:_cmd).and_raise(Net::SSH::ConnectionTimeout, "timed out")
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)).to eq [1, "", "! cannot reach cp1 (#{vm.ubid}) over SSH: timed out\n"]
     end
   end
 end

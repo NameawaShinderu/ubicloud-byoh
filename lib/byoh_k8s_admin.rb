@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "fileutils"
+require "openssl"
 require "optparse"
 
 # bin/byoh-k8s: the control plane side of managed Kubernetes on a BYOH
@@ -8,8 +10,9 @@ require "optparse"
 # firewalls (KUBERNETES_SERVICE_PROJECT_ID) and prints the settings the
 # services need; ubicloud-admin k8s writes them into /etc/ubicloud/env.
 # status reports what a cluster still lacks, disable says whether the
-# settings can go, and dns prints the records of the hostname suffix
-# mode.
+# settings can go, dns prints the records of the hostname suffix mode,
+# and etcd-snapshot copies a fresh etcd snapshot off a control-plane
+# node.
 class ByohK8sAdmin
   class Error < StandardError; end
 
@@ -24,12 +27,16 @@ class ByohK8sAdmin
       status
       disable  [--format text|env|env-rb]
       dns      --cluster UBID [--format zone|json] [--ttl SECONDS]
+      etcd-snapshot --cluster UBID --dir DIR [--keep N]
 
     enable creates the service project ubicloud-kubernetes-service (not billable,
     no member accounts) or reuses the one KUBERNETES_SERVICE_PROJECT_ID
     names, and prints the settings web, respirate and monitor need.
     disable refuses while a cluster exists or a location offers
     Kubernetes, and prints the settings to remove; it keeps the project.
+    etcd-snapshot takes a snapshot on the cluster's first active
+    control-plane node and copies it to DIR/<cluster ubid>/, keeping the
+    newest N (default 24).
   USAGE
 
   PROJECT_NAME = "ubicloud-kubernetes-service"
@@ -57,8 +64,8 @@ class ByohK8sAdmin
     argv = argv.dup
     command = argv.shift
     case command
-    when "enable", "status", "disable", "dns"
-      send(:"cmd_#{command}", argv)
+    when "enable", "status", "disable", "dns", "etcd-snapshot"
+      send(:"cmd_#{command.tr("-", "_")}", argv)
     when nil, "help", "-h", "--help"
       @out.puts USAGE
       0
@@ -275,7 +282,7 @@ class ByohK8sAdmin
     end
     key = opts[:cluster] || raise(Error, "--cluster is required")
     raise Error, "--ttl must be 30 to 86400" unless (30..86400).cover?(opts[:ttl])
-    cluster = (KubernetesCluster[key] if key.match?(/\Akc[0-9a-z]{24}\z/)) || raise(Error, "no cluster #{key}")
+    cluster = find_cluster(key)
     location = cluster.location
     raise Refused, "cluster #{cluster.ubid} is in #{location.name}, which is not a BYOH location; its records come from Ubicloud's DNS" unless location.byoh?
     profile = location.byoh_kubernetes_profile
@@ -298,6 +305,72 @@ class ByohK8sAdmin
       @out.puts "; no worker node has an address yet, so #{services} has no record" if worker_ips.empty?
       records.each { |name, ip| @out.puts "#{name}. #{opts[:ttl]} IN A #{ip}" }
     end
+    0
+  end
+
+  def find_cluster(key)
+    (KubernetesCluster[key] if key.match?(/\Akc[0-9a-z]{24}\z/)) || raise(Error, "no cluster #{key}")
+  end
+
+  # What rhizome/kubernetes/bin/etcd-snapshot save may print as the path.
+  SNAPSHOT_PATH = %r{\A/var/lib/ubicloud-etcd-snapshots/etcd-snapshot-(\d{8}T\d{6}Z)\.db\z}
+  SNAPSHOT_FILE = /\Aetcd-snapshot-\d{8}T\d{6}Z-vm[0-9a-z]{24}\.db\z/
+
+  # The node keeps its own hourly snapshots; this one is fresh, and the
+  # copy outlives the node VM. The file holds every Secret of the
+  # cluster, so it and its directory are only the caller's.
+  def cmd_etcd_snapshot(argv)
+    opts = parse(argv, "etcd-snapshot --cluster UBID --dir DIR [--keep N]") do |o, h|
+      o.on("--cluster UBID", "KubernetesCluster ubid (kc...)") { h[:cluster] = it }
+      o.on("--dir DIR", "Directory for <cluster ubid>/etcd-snapshot-*.db") { h[:dir] = it }
+      h[:keep] = 24
+      o.on("--keep N", Integer, "Snapshots to keep for the cluster (default 24)") { h[:keep] = it }
+    end
+    key = opts[:cluster] || raise(Error, "--cluster is required")
+    dir = opts[:dir] || raise(Error, "--dir is required")
+    raise Error, "--keep must be 1 to 1000" unless (1..1000).cover?(opts[:keep])
+    cluster = find_cluster(key)
+    raise Refused, "cluster #{cluster.ubid} is in #{cluster.location.name}, which is not a BYOH location; its etcd backups go to blob storage" unless cluster.location.byoh?
+    node = cluster.functional_nodes.first || raise(Refused, "cluster #{cluster.ubid} has no active control-plane node")
+    vm = node.vm
+
+    begin
+      info = JSON.parse(node.sshable.cmd("sudo /home/ubi/kubernetes/bin/etcd-snapshot save").lines.last.to_s)
+      stamp = SNAPSHOT_PATH.match(info["path"].to_s)&.[](1)
+      unless stamp && /\A\h{64}\z/.match?(info["sha256"].to_s) && info["bytes"].is_a?(Integer)
+        raise Error, "#{vm.name} printed an unexpected snapshot description: #{info.inspect}"
+      end
+      data = node.sshable.cmd("sudo cat :path", path: info["path"], log: false, timeout: 600)
+    rescue Sshable::SshError => e
+      raise Error, "etcd snapshot on #{vm.name} (#{vm.ubid}) failed: #{e.stderr.strip.lines.last&.strip || e.message}"
+    rescue JSON::ParserError
+      raise Error, "#{vm.name} printed no snapshot description"
+    rescue *Sshable::SSH_CONNECTION_ERRORS => e
+      raise Error, "cannot reach #{vm.name} (#{vm.ubid}) over SSH: #{e.message}"
+    end
+    sha256 = OpenSSL::Digest::SHA256.hexdigest(data)
+    unless data.bytesize == info["bytes"] && sha256 == info["sha256"]
+      raise Error, "the copy of #{info["path"]} from #{vm.name} has #{data.bytesize} bytes and sha256 #{sha256}, the node reported #{info["bytes"]} and #{info["sha256"]}; nothing was kept"
+    end
+
+    cluster_dir = File.join(dir, cluster.ubid)
+    FileUtils.mkdir_p(cluster_dir, mode: 0o700)
+    File.chmod(0o700, cluster_dir)
+    name = "etcd-snapshot-#{stamp}-#{vm.ubid}.db"
+    path = File.join(cluster_dir, name)
+    partial = "#{path}.partial"
+    File.open(partial, File::WRONLY | File::CREAT | File::TRUNC | File::BINARY, 0o600) { it.write(data) }
+    File.write("#{partial}.sha256", "#{sha256}  #{name}\n", perm: 0o600)
+    File.rename("#{partial}.sha256", "#{path}.sha256")
+    File.rename(partial, path)
+
+    snapshots = Dir.children(cluster_dir).select { SNAPSHOT_FILE.match?(it) }.sort
+    pruned = snapshots.first([snapshots.size - opts[:keep], 0].max)
+    pruned.each { |f| FileUtils.rm_f([File.join(cluster_dir, f), File.join(cluster_dir, "#{f}.sha256")]) }
+
+    ByohOperatorLog.record(command: "byoh-k8s etcd-snapshot", target_id: cluster.id, args: {"node" => vm.ubid, "file" => name, "sha256" => sha256, "bytes" => data.bytesize}, result: "pulled")
+    @err.puts "pulled #{data.bytesize} bytes from #{vm.name} (#{info["path"]}), sha256 #{sha256}#{", removed #{pruned.size} older" unless pruned.empty?}"
+    @out.puts path
     0
   end
 end

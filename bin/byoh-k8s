@@ -2,8 +2,8 @@
 # frozen_string_literal: true
 
 # The control plane side of managed Kubernetes on a BYOH install: the
-# service project (enable, disable), status and the DNS records of the
-# hostname suffix mode. The logic lives in lib/byoh_k8s_admin.rb; run
+# service project (enable, disable), status, the DNS records of the
+# hostname suffix mode and etcd snapshots pulled off control-plane nodes. The logic lives in lib/byoh_k8s_admin.rb; run
 # with --help for the commands. On a packaged control plane, use
 # ubicloud-admin k8s, which also writes /etc/ubicloud/env and restarts
 # the services.

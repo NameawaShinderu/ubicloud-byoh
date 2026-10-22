@@ -1,0 +1,13 @@
+#!/bin/env ruby
+# frozen_string_literal: true
+
+# Usage: sudo etcd-snapshot save
+#
+# Takes a local etcd snapshot on a BYOH control-plane node into
+# /var/lib/ubicloud-etcd-snapshots, keeps the newest 24 and prints
+# {"path", "sha256", "bytes"} as JSON. Run hourly by
+# ubicloud-etcd-snapshot.timer and by bin/byoh-k8s etcd-snapshot.
+
+require_relative "../lib/kubernetes_etcd_snapshot"
+
+KubernetesEtcdSnapshot.new.run(ARGV)
