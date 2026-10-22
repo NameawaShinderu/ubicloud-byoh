@@ -49,6 +49,7 @@ class Clover
 
       r.get "metrics", r.accepts_json? do
         authorize("KubernetesCluster:view", kc)
+        raise CloverError.new(404, "NotFound", BYOH_KUBERNETES_METRICS_UNAVAILABLE) if kc.byoh_metrics_unavailable?
 
         metrics_response(Metrics::KUBERNETES_METRICS, kc.ubid, VictoriaMetricsResource.client_for_project(Config.kubernetes_service_project_id))
       end

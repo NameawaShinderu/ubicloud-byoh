@@ -83,6 +83,35 @@ RSpec.describe Clover, "kubernetes-cluster" do
         expect(last_response).to have_api_error(404, "Metrics are not configured for this instance")
       end
 
+      describe "on a BYOH location" do
+        let(:byoh) {
+          Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME,
+            byoh_network: {}, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+        }
+        let(:path) { "/project/#{project.ubid}/location/byoh-1/kubernetes-cluster/#{kc.name}/metrics" }
+
+        before { kc.update(location_id: byoh.id) }
+
+        it "says metrics are not available when the site runs no metrics store" do
+          expect(VictoriaMetricsResource).not_to receive(:client_for_project)
+          get path
+          expect(last_response).to have_api_error(404, Clover::BYOH_KUBERNETES_METRICS_UNAVAILABLE)
+        end
+
+        it "queries the operator's metrics store, set by endpoint or as a resource" do
+          allow(VictoriaMetricsResource).to receive(:client_for_project).with(k8s_project.id).and_return(nil)
+          allow(Config).to receive(:victoria_metrics_endpoint_override).and_return("http://metrics.example:8428")
+          get path
+          expect(last_response).to have_api_error(404, "Metrics are not configured for this instance")
+
+          allow(Config).to receive(:victoria_metrics_endpoint_override).and_return(nil)
+          VictoriaMetricsResource.create(project_id: k8s_project.id, location_id: byoh.id, name: "vmr", admin_user: "admin", admin_password: "pass",
+            target_vm_size: "standard-2", target_storage_size_gib: 100, root_cert_1: "cert")
+          get path
+          expect(last_response).to have_api_error(404, "Metrics are not configured for this instance")
+        end
+      end
+
       it "fails when the metric name is invalid" do
         allow(VictoriaMetricsResource).to receive(:client_for_project).with(k8s_project.id).and_return(tsdb_client)
 

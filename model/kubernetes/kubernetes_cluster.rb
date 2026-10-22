@@ -156,6 +156,14 @@ class KubernetesCluster < Sequel::Model
     nodepools(eager: {vms: :assigned_vm_address}).flat_map(&:vms).filter_map { profile.client_ip4(it) }.uniq.sort
   end
 
+  # A BYOH site runs no VictoriaMetrics unless its operator sets one up
+  # (docs/byoh/KUBERNETES.md), so the charts could only fail; in
+  # development the client would fall back to localhost:8428.
+  def byoh_metrics_unavailable?
+    location.byoh? && !Config.victoria_metrics_endpoint_override &&
+      VictoriaMetricsResource.where(project_id: [Config.kubernetes_service_project_id, Config.victoria_metrics_service_project_id].compact).empty?
+  end
+
   def client(session: sshable.connect)
     Kubernetes::Client.new(self, session)
   end

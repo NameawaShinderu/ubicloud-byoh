@@ -1,3 +1,10 @@
-<% @enable_echarts = true %>
+<% if @kc.byoh_metrics_unavailable? %>
+  <div id="metrics-unavailable" class="p-6 flex flex-col items-center justify-center h-full">
+    <h2 class="text-2xl font-semibold text-gray-900">Metrics are not available on this site</h2>
+    <p class="text-gray-500 mt-2">This site runs no metrics store. Use <code>kubectl top</code> or monitoring inside the cluster.</p>
+  </div>
+<% else %>
+  <% @enable_echarts = true %>
 
-<%== part("components/metrics_charts", resource: @kc, metrics: Metrics::KUBERNETES_METRICS, running_subject: "cluster", nodes: @kc.all_nodes) %>
+  <%== part("components/metrics_charts", resource: @kc, metrics: Metrics::KUBERNETES_METRICS, running_subject: "cluster", nodes: @kc.all_nodes) %>
+<% end %>

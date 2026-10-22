@@ -570,6 +570,16 @@ RSpec.describe Clover, "Kubernetes" do
 
         expect(page).to have_content "No metrics available"
       end
+
+      it "tells the user a BYOH site without a metrics store has no metrics" do
+        kc.strand.update(label: "wait")
+        kc.update(location_id: Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME,
+          byoh_network: {}, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true})).id)
+        visit "#{project.path}#{kc.path}/charts"
+
+        expect(page).to have_content "Metrics are not available on this site"
+        expect(page).to have_no_css "#metrics-container"
+      end
     end
 
     describe "nodepools" do

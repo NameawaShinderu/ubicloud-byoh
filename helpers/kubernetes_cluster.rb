@@ -58,6 +58,8 @@ class Clover
     end
   end
 
+  BYOH_KUBERNETES_METRICS_UNAVAILABLE = "Metrics are not available on this site, which runs no metrics store; use kubectl top or monitoring inside the cluster"
+
   def fail_kubernetes_unprocessable(message)
     raise CloverError.new(422, "UnprocessableContent", message)
   end
