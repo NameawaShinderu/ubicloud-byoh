@@ -20,7 +20,7 @@ class KubernetesCluster < Sequel::Model
   dataset_module Pagination
 
   plugin ResourceMethods, encrypted_columns: :kubeconfig
-  plugin SemaphoreMethods, :destroy, :sync_kubernetes_services, :upgrade, :upgrade_nodepools, :install_metrics_server, :sync_worker_mesh, :install_csi, :sync_csi_config, :update_billing_records, :sync_internal_dns_config, :sync_kubeconfig, :install_prometheus_rbac
+  plugin SemaphoreMethods, :destroy, :sync_kubernetes_services, :upgrade, :upgrade_nodepools, :install_metrics_server, :sync_worker_mesh, :install_csi, :sync_csi_config, :update_billing_records, :sync_internal_dns_config, :sync_kubeconfig, :install_prometheus_rbac, :sync_endpoint_hosts
   include HealthMonitorMethods
 
   def validate
@@ -76,8 +76,53 @@ class KubernetesCluster < Sequel::Model
     "/location/#{display_location}/kubernetes-cluster/#{name}"
   end
 
+  # The apiserver endpoint the nodes use. BYOH sites run no Ubicloud DNS
+  # and their nodes do not reach the apiserver load balancer, so there it
+  # is a name each node maps to the control-plane VMs in /etc/hosts
+  # (#endpoint_hosts_entry), served on the apiservers' own port.
   def endpoint
-    api_server_lb.hostname
+    location.byoh? ? internal_endpoint_name : api_server_lb.hostname
+  end
+
+  # On a BYOH location: the name under the location's hostname suffix,
+  # which create_load_balancers stores on the apiserver load balancer, or
+  # a name under the reserved .internal TLD. Read from the load balancer,
+  # so a later change of the suffix never renames a cluster: the name is
+  # in its certificates and in every node's kubelet.conf.
+  def internal_endpoint_name
+    api_server_lb.custom_hostname || "#{ubid}.k8s.internal"
+  end
+
+  BYOH_APISERVER_PORT = 6443
+
+  # The /etc/hosts entry of a node on a BYOH location: the private IPv4s
+  # of the control-plane nodes that are not leaving. Clients try them in
+  # order, so the node's own address goes last: a control-plane node that
+  # is joining has no apiserver yet. Nodes join one control-plane node at
+  # a time, so only the newest address may belong to a VM that has not
+  # booted.
+  def endpoint_hosts_entry(vm)
+    cp_vms = functional_nodes(eager: {vm: :nics}).map(&:vm)
+    ordered = cp_vms.reject { it.id == vm.id }
+    ordered << vm if ordered.length < cp_vms.length
+    {"name" => internal_endpoint_name, "ips" => ordered.map(&:private_ipv4_string)}
+  end
+
+  def write_endpoint_hosts(vm)
+    vm.sshable.cmd("sudo kubernetes/bin/sync-hosts-entry", stdin: JSON.generate(endpoint_hosts_entry(vm)))
+  end
+
+  # The address customers reach the apiserver load balancer on: a current
+  # control-plane VM whose apiserver port is up, else any current one. It
+  # is the VM's public IPv4, or its pool IPv4 when the location's
+  # Kubernetes endpoint is pool. Nil while no such VM has one.
+  def client_endpoint_ip
+    profile = location.byoh_kubernetes_profile || ByohKubernetesProfile.new({})
+    up_vm_ids = LoadBalancerVm
+      .where(load_balancer_id: api_server_lb_id, id: LoadBalancerVmPort.where(state: "up").select(:load_balancer_vm_id))
+      .select_map(:vm_id)
+    up, others = functional_nodes(eager: {vm: :assigned_vm_address}).map(&:vm).partition { up_vm_ids.include?(it.id) }
+    (up + others).lazy.filter_map { profile.client_ip4(it) }.first
   end
 
   def client(session: sshable.connect)
@@ -109,9 +154,28 @@ class KubernetesCluster < Sequel::Model
   end
 
   def generate_kubeconfig(swallow_connection_exception: false)
-    self.class.kubeconfig(cp_vms.first)
+    return self.class.kubeconfig(cp_vms.first) unless location.byoh?
+
+    byoh_client_kubeconfig(self.class.kubeconfig(functional_nodes.first&.vm || cp_vms.first))
   rescue *Sshable::SSH_CONNECTION_ERRORS
     raise unless swallow_connection_exception
+  end
+
+  # admin.conf names the internal endpoint, which only the nodes resolve.
+  # Customers reach the apiserver load balancer on a control-plane VM's
+  # address, or on the suffix name when the operator publishes it
+  # (bin/byoh-k8s dns), port 443. tls-server-name keeps the check on the
+  # internal name, which every apiserver certificate carries, so the file
+  # works whichever control-plane VM answers. It names a current one:
+  # sync_endpoint_hosts regenerates it on each control-plane change.
+  def byoh_client_kubeconfig(admin_kubeconfig)
+    kubeconfig = YAML.safe_load(admin_kubeconfig)
+    server = "https://#{api_server_lb.custom_hostname || client_endpoint_ip || internal_endpoint_name}:443"
+    kubeconfig["clusters"].each do |cluster|
+      cluster["cluster"]["server"] = server
+      cluster["cluster"]["tls-server-name"] = internal_endpoint_name
+    end
+    kubeconfig.to_yaml
   end
 
   def internal_cp_vm_firewall

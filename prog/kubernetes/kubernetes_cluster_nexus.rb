@@ -79,8 +79,12 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
   end
 
   label def create_load_balancers
+    byoh = kubernetes_cluster.location.byoh?
     domain = (hostname_version == 2) ? Config.kubernetes_service_hostname_v2 : Config.kubernetes_service_hostname
-    custom_hostname_dns_zone_id = DnsZone[name: domain]&.id
+    # BYOH operators run no Ubicloud DNS zone: the hostnames under the
+    # location's suffix are stored below without one, so nothing writes
+    # DNS records (bin/byoh-k8s dns prints them instead).
+    custom_hostname_dns_zone_id = DnsZone[name: domain]&.id unless byoh
     custom_apiserver_hostname_prefix = if custom_hostname_dns_zone_id
       "#{kubernetes_cluster.name}-apiserver-#{kubernetes_cluster.ubid.to_s[-5...]}"
     end
@@ -112,9 +116,14 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
       custom_hostname_prefix: custom_services_hostname_prefix,
     ).subject
 
+    if byoh && (profile = kubernetes_cluster.location.byoh_kubernetes_profile)&.hostname_suffix
+      api_server_lb.update(custom_hostname: profile.apiserver_hostname(kubernetes_cluster))
+      services_lb.update(custom_hostname: profile.services_hostname(kubernetes_cluster))
+    end
+
     kubernetes_cluster.update(api_server_lb_id: api_server_lb.id, services_lb_id: services_lb.id)
 
-    services_lb.dns_zone&.insert_record(record_name: "*.#{services_lb.hostname}.", type: "CNAME", ttl: 3600, data: "#{services_lb.hostname}.")
+    services_lb.dns_zone&.insert_record(record_name: "*.#{services_lb.hostname}.", type: "CNAME", ttl: 3600, data: "#{services_lb.hostname}.") unless byoh
 
     hop_bootstrap_control_plane_nodes
   end
@@ -240,6 +249,10 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
 
     when_sync_internal_dns_config_set? do
       hop_sync_internal_dns_config
+    end
+
+    when_sync_endpoint_hosts_set? do
+      hop_sync_endpoint_hosts
     end
 
     when_sync_kubeconfig_set? do
@@ -402,6 +415,24 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
   label def sync_kubeconfig
     decr_sync_kubeconfig
     kubernetes_cluster.update(kubeconfig: kubernetes_cluster.generate_kubeconfig)
+    hop_wait
+  end
+
+  # BYOH: after a control-plane node joins or starts leaving, every node
+  # maps the internal endpoint to the current control-plane nodes, and
+  # the stored kubeconfig names a current one. A node that does not
+  # answer keeps its old entry until the next change; it still reaches
+  # the control-plane nodes that remain.
+  label def sync_endpoint_hosts
+    decr_sync_endpoint_hosts
+
+    kubernetes_cluster.all_functional_nodes(eager: :vm).each do |node|
+      kubernetes_cluster.write_endpoint_hosts(node.vm)
+    rescue *Sshable::SSH_CONNECTION_ERRORS, Sshable::SshError => e
+      Clog.emit("could not update the kubernetes endpoint hosts entry", {kubernetes_endpoint_hosts_failed: {ubid: node.ubid, name: node.name, exception: Util.exception_to_hash(e)}})
+    end
+
+    incr_sync_kubeconfig
     hop_wait
   end
 

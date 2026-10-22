@@ -261,6 +261,47 @@ RSpec.describe Prog::Kubernetes::KubernetesClusterNexus do
       expect(kubernetes_cluster.services_lb.private_subnet_id).to eq subnet.id
       expect(kubernetes_cluster.services_lb.custom_hostname).to be_nil
     end
+
+    describe "on a BYOH location" do
+      def move_to_byoh(kubernetes = {"enabled" => true})
+        location = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME,
+          byoh_network: {}, byoh_kubernetes: Sequel.pg_jsonb(kubernetes))
+        KubernetesCluster.where(id: kubernetes_cluster.id).update(location_id: location.id)
+        kubernetes_cluster.reload
+      end
+
+      it "gives the load balancers no hostname and writes no DNS record without a hostname suffix" do
+        allow(Config).to receive(:kubernetes_service_hostname).and_return("k8s.ubicloud.com")
+        move_to_byoh
+        expect { nx.create_load_balancers }.to hop("bootstrap_control_plane_nodes")
+        expect(kubernetes_cluster.api_server_lb.custom_hostname).to be_nil
+        expect(kubernetes_cluster.api_server_lb.custom_hostname_dns_zone_id).to be_nil
+        expect(kubernetes_cluster.services_lb.custom_hostname).to be_nil
+        expect(DnsZone[name: "k8s.ubicloud.com"].records_dataset.count).to eq 0
+        expect(kubernetes_cluster.endpoint).to eq "#{kubernetes_cluster.ubid}.k8s.internal"
+      end
+
+      it "names the load balancers under the location's hostname suffix without a DNS zone" do
+        move_to_byoh({"enabled" => true, "hostname_suffix" => "k8s.example.com"})
+        allow(Config).to receive(:kubernetes_service_hostname).and_return("k8s.ubicloud.com")
+        expect { nx.create_load_balancers }.to hop("bootstrap_control_plane_nodes")
+        suffix = kubernetes_cluster.ubid[-5...]
+        expect(kubernetes_cluster.api_server_lb.custom_hostname).to eq "cluster-apiserver-#{suffix}.k8s.example.com"
+        expect(kubernetes_cluster.api_server_lb.custom_hostname_dns_zone_id).to be_nil
+        expect(kubernetes_cluster.services_lb.custom_hostname).to eq "cluster-services-#{suffix}.k8s.example.com"
+        expect(kubernetes_cluster.services_lb.custom_hostname_dns_zone_id).to be_nil
+        expect(DnsZone[name: "k8s.ubicloud.com"].records_dataset.count).to eq 0
+        expect(kubernetes_cluster.endpoint).to eq "cluster-apiserver-#{suffix}.k8s.example.com"
+      end
+
+      it "names nothing when the location's Kubernetes settings are gone" do
+        location = Location.create(name: "byoh-2", display_name: "byoh-2", ui_name: "byoh-2", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME, byoh_network: {})
+        KubernetesCluster.where(id: kubernetes_cluster.id).update(location_id: location.id)
+        kubernetes_cluster.reload
+        expect { nx.create_load_balancers }.to hop("bootstrap_control_plane_nodes")
+        expect(kubernetes_cluster.api_server_lb.custom_hostname).to be_nil
+      end
+    end
   end
 
   describe "#bootstrap_control_plane_nodes" do
@@ -540,6 +581,11 @@ RSpec.describe Prog::Kubernetes::KubernetesClusterNexus do
     it "hops to sync_internal_dns_config when its semaphore is set" do
       nx.incr_sync_internal_dns_config
       expect { nx.wait }.to hop("sync_internal_dns_config")
+    end
+
+    it "hops to sync_endpoint_hosts when its semaphore is set" do
+      nx.incr_sync_endpoint_hosts
+      expect { nx.wait }.to hop("sync_endpoint_hosts")
     end
 
     it "hops to sync_kubeconfig when its semaphore is set" do
@@ -918,6 +964,19 @@ RSpec.describe Prog::Kubernetes::KubernetesClusterNexus do
 
       stored = YAML.safe_load(kubernetes_cluster.reload.kubeconfig)
       expect(stored["users"].first["user"]["token"]).to eq("mocked_rbac_token")
+    end
+  end
+
+  describe "#sync_endpoint_hosts" do
+    it "updates every node's entry, skips a node that does not answer and regenerates the kubeconfig" do
+      nx.incr_sync_endpoint_hosts
+      first, second = kubernetes_cluster.nodes.map(&:vm)
+      expect(kubernetes_cluster).to receive(:write_endpoint_hosts).with(having_attributes(id: first.id)).and_raise(Net::SSH::Disconnect)
+      expect(kubernetes_cluster).to receive(:write_endpoint_hosts).with(having_attributes(id: second.id))
+      expect(Clog).to receive(:emit).with("could not update the kubernetes endpoint hosts entry", instance_of(Hash)).and_call_original
+      expect { nx.sync_endpoint_hosts }.to hop("wait")
+      expect(kubernetes_cluster.reload.sync_kubeconfig_set?).to be true
+      expect(Semaphore.where(strand_id: kubernetes_cluster.id, name: "sync_endpoint_hosts").count).to eq 0
     end
   end
 

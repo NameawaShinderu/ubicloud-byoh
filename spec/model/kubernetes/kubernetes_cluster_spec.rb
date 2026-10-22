@@ -226,6 +226,138 @@ RSpec.describe KubernetesCluster do
       kc.update(version: older)
       expect(kc.unpinned_upgrade_version).to be_nil
     end
+
+    describe "endpoints" do
+      let(:api_lb) {
+        lb = LoadBalancer.create(private_subnet_id: byoh_kc.private_subnet_id, name: byoh_kc.apiserver_load_balancer_name, health_check_endpoint: "/healthz", project_id: project.id)
+        LoadBalancerPort.create(load_balancer_id: lb.id, src_port: 443, dst_port: 6443)
+        byoh_kc.update(api_server_lb_id: lb.id)
+        lb
+      }
+
+      before { pin_k8s_versions(older) }
+
+      def cp_node(ip, age, state: "active", nodepool: nil)
+        vm = create_vm(name: "vm-#{ip.tr(".", "-")}", project_id: project.id, location_id: byoh_kc.location_id, created_at: Time.now - age)
+        nic = Prog::Vnet::NicNexus.assemble(byoh_kc.private_subnet_id, ipv4_addr: "#{ip}/32").subject
+        nic.update(vm_id: vm.id)
+        KubernetesNode.create(vm_id: vm.id, kubernetes_cluster_id: byoh_kc.id, kubernetes_nodepool_id: nodepool&.id, state:, created_at: Time.now - age)
+      end
+
+      def net4(node, ip)
+        AssignedVmAddress.create(dst_vm_id: node.vm_id, ip:)
+      end
+
+      it "names the endpoint under .internal without a hostname suffix" do
+        api_lb
+        expect(byoh_kc.reload.endpoint).to eq "#{byoh_kc.ubid}.k8s.internal"
+        expect(byoh_kc.internal_endpoint_name).to eq "#{byoh_kc.ubid}.k8s.internal"
+      end
+
+      it "names the endpoint after the apiserver load balancer's hostname" do
+        api_lb.update(custom_hostname: "byoh-kc-apiserver-abcde.k8s.example.com")
+        expect(byoh_kc.reload.endpoint).to eq "byoh-kc-apiserver-abcde.k8s.example.com"
+      end
+
+      it "keeps upstream's load balancer hostname elsewhere" do
+        lb = LoadBalancer.create(private_subnet_id: kc.private_subnet_id, name: "api", health_check_endpoint: "/healthz", project_id: project.id, custom_hostname: "kc-apiserver.k8s.ubicloud.com")
+        kc.update(api_server_lb_id: lb.id)
+        expect(kc.endpoint).to eq "kc-apiserver.k8s.ubicloud.com"
+      end
+
+      it "maps the endpoint to the staying control-plane nodes, the node itself last" do
+        api_lb
+        first = cp_node("10.0.0.5", 30)
+        joining = cp_node("10.0.0.9", 10)
+        cp_node("10.0.0.7", 40, state: "draining")
+        worker = cp_node("10.0.1.2", 5, nodepool: Prog::Kubernetes::KubernetesNodepoolNexus.assemble(name: "np", node_count: 1, kubernetes_cluster_id: byoh_kc.id).subject)
+        byoh_kc.reload
+        name = "#{byoh_kc.ubid}.k8s.internal"
+        expect(byoh_kc.endpoint_hosts_entry(joining.vm)).to eq({"name" => name, "ips" => ["10.0.0.5", "10.0.0.9"]})
+        expect(byoh_kc.endpoint_hosts_entry(first.vm)).to eq({"name" => name, "ips" => ["10.0.0.9", "10.0.0.5"]})
+        expect(byoh_kc.endpoint_hosts_entry(worker.vm)).to eq({"name" => name, "ips" => ["10.0.0.5", "10.0.0.9"]})
+
+        Sshable.create_with_id(worker.vm)
+        expect(worker.vm.sshable).to receive(:_cmd).with("sudo kubernetes/bin/sync-hosts-entry", stdin: JSON.generate({"name" => name, "ips" => ["10.0.0.5", "10.0.0.9"]})).and_return("updated\n")
+        byoh_kc.write_endpoint_hosts(worker.vm)
+      end
+
+      it "prefers a control-plane VM whose apiserver port is up for the client endpoint" do
+        down = cp_node("10.0.0.5", 30)
+        up = cp_node("10.0.0.9", 20)
+        net4(cp_node("10.0.0.7", 40, state: "draining"), "198.51.100.7")
+        net4(down, "198.51.100.5")
+        net4(up, "198.51.100.9")
+        expect(byoh_kc.reload.client_endpoint_ip).to eq "198.51.100.5"
+
+        api_lb.add_vm(down.vm)
+        api_lb.add_vm(up.vm)
+        api_lb.vm_ports_by_vm(up.vm).update(state: "up")
+        expect(byoh_kc.reload.client_endpoint_ip).to eq "198.51.100.9"
+      end
+
+      it "takes the public address, or the pool address with endpoint pool" do
+        node = cp_node("10.0.0.5", 30)
+        expect(byoh_kc.client_endpoint_ip).to be_nil
+        AssignedVmAddress.create(dst_vm_id: node.vm_id, ip: "10.98.1.5", external_ip: "203.0.113.5")
+        expect(byoh_kc.reload.client_endpoint_ip).to eq "203.0.113.5"
+        byoh_kc.location.update(byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true, "endpoint" => "pool"}))
+        expect(byoh_kc.reload.client_endpoint_ip).to eq "10.98.1.5"
+        byoh_kc.location.update(byoh_kubernetes: nil)
+        expect(byoh_kc.reload.client_endpoint_ip).to eq "203.0.113.5"
+      end
+
+      describe "#generate_kubeconfig" do
+        let(:admin_config) {
+          <<~YAML
+            apiVersion: v1
+            kind: Config
+            clusters:
+              - name: byoh-kc
+                cluster:
+                  certificate-authority-data: "ca"
+                  server: https://#{byoh_kc.ubid}.k8s.internal:6443
+            users:
+              - name: admin
+                user:
+                  client-certificate-data: "mocked_cert_data"
+                  client-key-data: "mocked_key_data"
+          YAML
+        }
+
+        def expect_admin_config(node)
+          expect(described_class).to receive(:kubeconfig).with(having_attributes(id: node.vm_id)).and_return(admin_config)
+        end
+
+        def cluster_entry
+          YAML.safe_load(byoh_kc.reload.generate_kubeconfig)["clusters"].first["cluster"]
+        end
+
+        it "points at a current control-plane VM with the internal name as the TLS server name" do
+          api_lb
+          net4(cp_node("10.0.0.7", 40, state: "draining"), "198.51.100.7")
+          node = cp_node("10.0.0.5", 30)
+          net4(node, "198.51.100.5")
+          expect_admin_config(node)
+          expect(cluster_entry).to eq({"certificate-authority-data" => "ca", "server" => "https://198.51.100.5:443", "tls-server-name" => "#{byoh_kc.ubid}.k8s.internal"})
+        end
+
+        it "points at the suffix name when the cluster has one" do
+          api_lb.update(custom_hostname: "byoh-kc-apiserver-abcde.k8s.example.com")
+          node = cp_node("10.0.0.5", 30)
+          net4(node, "198.51.100.5")
+          expect_admin_config(node)
+          expect(cluster_entry).to eq({"certificate-authority-data" => "ca", "server" => "https://byoh-kc-apiserver-abcde.k8s.example.com:443", "tls-server-name" => "byoh-kc-apiserver-abcde.k8s.example.com"})
+        end
+
+        it "falls back to the internal name while no control-plane VM has an address" do
+          api_lb
+          node = cp_node("10.0.0.5", 30, state: "draining")
+          expect_admin_config(node)
+          expect(cluster_entry["server"]).to eq "https://#{byoh_kc.ubid}.k8s.internal:443"
+        end
+      end
+    end
   end
 
   describe "#available_upgrade_version" do

@@ -433,6 +433,29 @@ RSpec.describe Prog::Kubernetes::KubernetesNodeNexus do
       expect { nx.retire }.to hop("retain_volumes")
       expect(kd.reload.state).to eq("draining")
       expect(nx.strand.stack.first["deadline_target"]).to eq("destroy")
+      expect(Semaphore.where(strand_id: kc.id, name: "sync_endpoint_hosts").count).to eq(0)
+    end
+  end
+
+  describe "on a BYOH location" do
+    before do
+      location = Location.create(name: "byoh-1", display_name: "byoh-1", ui_name: "byoh-1", visible: true, provider: HostProvider::GENERIC_PROVIDER_NAME,
+        byoh_network: {}, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
+      KubernetesCluster.where(id: kc.id).update(location_id: location.id)
+    end
+
+    it "resyncs the cluster's endpoint entries when a control-plane node starts leaving and when it is gone" do
+      expect { nx.retire }.to hop("retain_volumes")
+      expect(Semaphore.where(strand_id: kc.id, name: "sync_endpoint_hosts").count).to eq(1)
+      expect { nx.destroy }.to exit({"msg" => "kubernetes node is deleted"})
+      expect(Semaphore.where(strand_id: kc.id, name: "sync_endpoint_hosts").count).to eq(2)
+    end
+
+    it "leaves the entries alone when a worker leaves" do
+      np = Prog::Kubernetes::KubernetesNodepoolNexus.assemble(name: "np", node_count: 1, kubernetes_cluster_id: kc.id).subject
+      kd.update(kubernetes_nodepool_id: np.id)
+      expect { nx.retire }.to hop("retain_volumes")
+      expect(Semaphore.where(strand_id: kc.id, name: "sync_endpoint_hosts").count).to eq(0)
     end
   end
 

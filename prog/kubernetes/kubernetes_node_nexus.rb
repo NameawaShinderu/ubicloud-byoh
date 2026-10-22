@@ -219,6 +219,7 @@ TIMER
   label def retire
     register_deadline("destroy", 6 * 60 * 60)
     kubernetes_node.update(state: "draining")
+    sync_byoh_endpoint_hosts
     hop_retain_volumes
   end
 
@@ -305,7 +306,15 @@ TIMER
     cluster.incr_sync_internal_dns_config
     cluster.incr_sync_worker_mesh
     cluster.incr_update_billing_records
+    sync_byoh_endpoint_hosts
     pop "kubernetes node is deleted"
+  end
+
+  # A control-plane node of a BYOH cluster leaves the nodes' endpoint
+  # entries and the kubeconfig when it starts draining, and again once it
+  # is gone (KubernetesClusterNexus#sync_endpoint_hosts).
+  def sync_byoh_endpoint_hosts
+    cluster.incr_sync_endpoint_hosts if kubernetes_node.control_plane? && cluster.location.byoh?
   end
 
   def available?

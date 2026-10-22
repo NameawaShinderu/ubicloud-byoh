@@ -1,0 +1,12 @@
+#!/bin/env ruby
+# frozen_string_literal: true
+
+# Usage: sudo sync-hosts-entry, with {"name": NAME, "ips": [IPV4, ...]}
+# on stdin. Maps NAME to the addresses in the marked /etc/hosts block.
+
+require "json"
+require_relative "../lib/kubernetes_hosts_entry"
+
+params = JSON.parse($stdin.read)
+changed = KubernetesHostsEntry.new(params.fetch("name"), params.fetch("ips")).sync
+puts changed ? "updated" : "unchanged"

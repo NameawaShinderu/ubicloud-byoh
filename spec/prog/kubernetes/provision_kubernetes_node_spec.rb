@@ -111,6 +111,7 @@ RSpec.describe Prog::Kubernetes::ProvisionKubernetesNode do
       expect(new_vm.vcpus).to eq(4)
       expect(new_vm.strand.stack.first["storage_volumes"].first["size_gib"]).to eq(37)
       expect(new_vm.boot_image).to eq("kubernetes-#{Option.selectable_kubernetes_versions.first.tr(".", "_")}")
+      expect(prog.strand.stack.first).not_to have_key("endpoint_hosts")
     end
 
     it "creates a worker node and hops if a nodepool is given" do
@@ -558,6 +559,7 @@ RSpec.describe Prog::Kubernetes::ProvisionKubernetesNode do
       expect(kubernetes_cluster.sync_internal_dns_config_set?(cached: false)).to be true
       expect(kubernetes_cluster.sync_worker_mesh_set?(cached: false)).to be true
       expect(kubernetes_cluster.update_billing_records_set?(cached: false)).to be true
+      expect(kubernetes_cluster.sync_endpoint_hosts_set?(cached: false)).to be false
     end
 
     it "approves the csr when it is pending" do
@@ -814,17 +816,71 @@ RSpec.describe Prog::Kubernetes::ProvisionKubernetesNode do
         end
       end
 
-      it "enables the firewall and kubelet, then assigns the role" do
+      it "enables the firewall and kubelet, then writes the endpoint entry" do
         expect(sshable).to receive(:_cmd).with("sudo tee /etc/nftables.conf > /dev/null", stdin: nft_rules).ordered
         expect(sshable).to receive(:_cmd).with("sudo systemctl enable --now nftables").ordered
         expect(sshable).to receive(:_cmd).with("sudo systemctl enable --now kubelet").ordered
-        expect { prog.enable_node_services }.to hop("assign_role")
+        expect { prog.enable_node_services }.to hop("write_endpoint_hosts")
       end
 
       it "resolves the install page too when provisioning is canceled" do
         Prog::PageNexus.assemble("existing", ["ByohK8sNodeInstall", node.ubid], node.ubid, resource_id: node.id)
         expect { prog.destroy }.to exit({"msg" => "provisioning canceled"})
         expect(Page.from_tag_parts("ByohK8sNodeInstall", node.ubid).resolve_set?).to be true
+      end
+    end
+
+    describe "endpoints" do
+      let(:internal_name) { "#{kubernetes_cluster.ubid}.k8s.internal" }
+
+      it "writes the endpoint entry after rhizome on a node that boots a machine image" do
+        metal = create_machine_image_version_metal(name: "kubernetes-#{version.tr(".", "_")}", location_id: byoh_location.id)
+        refresh_frame(prog, new_values: {"machine_image_version_id" => metal.id})
+        expect { prog.create_node }.to hop("bootstrap_rhizome")
+        expect(prog.strand.stack.first["endpoint_hosts"]).to be true
+        prog.strand.update(label: "wait_bootstrap_rhizome")
+        expect { prog.wait_bootstrap_rhizome }.to hop("write_endpoint_hosts")
+      end
+
+      it "maps the internal endpoint in /etc/hosts, then assigns the role" do
+        expect(kubernetes_cluster).to receive(:write_endpoint_hosts).with(prog.vm)
+        expect { prog.write_endpoint_hosts }.to hop("assign_role")
+      end
+
+      it "inits the cluster on the internal endpoint and the apiserver port" do
+        expect(sshable).to receive(:d_check).with("init_kubernetes_cluster").and_return("NotStarted")
+        expect(sshable).to receive(:d_run) do |unit, script, stdin:, log:|
+          expect([unit, script, log]).to eq ["init_kubernetes_cluster", "/home/ubi/kubernetes/bin/init-cluster", false]
+          expect(JSON.parse(stdin)).to include("lb_hostname" => internal_name, "port" => "6443")
+        end
+        expect { prog.init_cluster }.to nap(30)
+      end
+
+      it "joins control-plane and worker nodes on the internal endpoint and the apiserver port" do
+        cp_sshable = kubernetes_cluster.sshable
+        allow(cp_sshable).to receive(:_cmd).and_return("something\ncertificate key:\nck\ndiscovery-token-ca-cert-hash dtcch")
+        endpoints = []
+        expect(sshable).to receive(:d_check).and_return("NotStarted").twice
+        expect(sshable).to receive(:d_run).twice { |*, stdin:, log:| endpoints << JSON.parse(stdin)["endpoint"] }
+        expect { prog.join_control_plane }.to nap(15)
+        refresh_frame(prog, new_values: {"nodepool_id" => kubernetes_nodepool.id})
+        expect { prog.join_worker }.to nap(15)
+        expect(endpoints).to eq ["#{internal_name}:6443"] * 2
+      end
+
+      it "resyncs the endpoint entries when a control-plane node is ready, not a worker" do
+        session = Net::SSH::Connection::Session.allocate
+        allow(kubernetes_cluster.sshable).to receive(:connect).and_return(session)
+        allow(session).to receive(:_exec!).and_return(Net::SSH::Connection::Session::StringWithExitstatus.new("csr-abc123\n", 0))
+        expect { prog.approve_new_csr }.to exit({node_id: prog.node.id})
+        expect(kubernetes_cluster.sync_endpoint_hosts_set?(cached: false)).to be true
+
+        Semaphore.where(strand_id: kubernetes_cluster.id).destroy
+        refresh_frame(prog, new_values: {"nodepool_id" => kubernetes_nodepool.id})
+        worker_prog = described_class.new(prog.strand)
+        allow(worker_prog.kubernetes_cluster.sshable).to receive(:connect).and_return(session)
+        expect { worker_prog.approve_new_csr }.to exit({node_id: prog.node.id})
+        expect(kubernetes_cluster.sync_endpoint_hosts_set?(cached: false)).to be false
       end
     end
   end

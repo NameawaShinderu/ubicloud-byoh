@@ -4,7 +4,7 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
   subject_is :kubernetes_cluster
 
   frame_reader :nodepool_id, :machine_image_version_id
-  frame_accessor :node_id, :no_bundler_install, :first_boot_install, :node_boot_id
+  frame_accessor :node_id, :no_bundler_install, :first_boot_install, :node_boot_id, :endpoint_hosts
 
   NODE_INSTALL_UNIT = "byoh_k8s_node_install"
 
@@ -71,6 +71,9 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
     # name when one exists, else ubuntu-noble and installs its pinned
     # packages on first boot (lib/byoh_k8s_pins.rb).
     mi_version_id = machine_image_version_id
+    # The node maps the cluster's internal endpoint before its role
+    # (write_endpoint_hosts).
+    self.endpoint_hosts = true if kubernetes_cluster.location.byoh?
     if kubernetes_cluster.location.byoh? && !mi_version_id
       mi_version_id = byoh_machine_image_version_id(boot_image, vm_size, storage_size_gib)
       unless mi_version_id
@@ -169,7 +172,14 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
   end
 
   label def wait_bootstrap_rhizome
-    reap(first_boot_install ? :install_node_packages : :assign_role)
+    next_label = if first_boot_install
+      :install_node_packages
+    elsif endpoint_hosts
+      :write_endpoint_hosts
+    else
+      :assign_role
+    end
+    reap(next_label)
   end
 
   # BYOH first boot: build-node-image --first-boot, daemonized, with the
@@ -239,7 +249,21 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
 
   label def enable_node_services
     configure_node_services
+    hop_write_endpoint_hosts
+  end
+
+  # BYOH: the node reaches the apiservers by the cluster's internal name
+  # (KubernetesCluster#endpoint), which this maps in /etc/hosts before
+  # kubeadm needs it.
+  label def write_endpoint_hosts
+    kubernetes_cluster.write_endpoint_hosts(vm)
     hop_assign_role
+  end
+
+  # Upstream joins through the apiserver load balancer on 443; BYOH nodes
+  # go to the apiservers' own port.
+  def endpoint_port
+    kubernetes_cluster.location.byoh? ? KubernetesCluster::BYOH_APISERVER_PORT : 443
   end
 
   label def assign_role
@@ -261,7 +285,7 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
         node_name: vm.name,
         cluster_name: kubernetes_cluster.name,
         lb_hostname: kubernetes_cluster.endpoint,
-        port: "443",
+        port: endpoint_port.to_s,
         private_subnet_cidr4: kubernetes_cluster.private_subnet.net4,
         private_subnet_cidr6: kubernetes_cluster.private_subnet.net6,
         node_ipv4: vm.private_ipv4,
@@ -305,7 +329,7 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
       params = {
         is_control_plane: true,
         node_name: vm.name,
-        endpoint: "#{kubernetes_cluster.endpoint}:443",
+        endpoint: "#{kubernetes_cluster.endpoint}:#{endpoint_port}",
         join_token: cp_sshable.cmd("sudo kubeadm token create --ttl 24h --usages signing,authentication", log: false).chomp,
         certificate_key: cp_sshable.cmd("sudo kubeadm init phase upload-certs --upload-certs", log: false)[/certificate key:\n(.*)/, 1],
         discovery_token_ca_cert_hash: cp_sshable.cmd("sudo kubeadm token create --print-join-command", log: false)[/discovery-token-ca-cert-hash (\S+)/, 1],
@@ -342,7 +366,7 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
       params = {
         is_control_plane: false,
         node_name: vm.name,
-        endpoint: "#{kubernetes_cluster.endpoint}:443",
+        endpoint: "#{kubernetes_cluster.endpoint}:#{endpoint_port}",
         join_token: cp_sshable.cmd("sudo kubeadm token create --ttl 24h --usages signing,authentication", log: false).tr("\n", ""),
         discovery_token_ca_cert_hash: cp_sshable.cmd("sudo kubeadm token create --print-join-command", log: false)[/discovery-token-ca-cert-hash (\S+)/, 1],
         node_ipv4: vm.private_ipv4,
@@ -403,6 +427,7 @@ CONFIG
     kubernetes_cluster.incr_sync_internal_dns_config
     kubernetes_cluster.incr_sync_worker_mesh
     kubernetes_cluster.incr_update_billing_records
+    kubernetes_cluster.incr_sync_endpoint_hosts if kubernetes_nodepool.nil? && kubernetes_cluster.location.byoh?
     node.incr_configure_metrics
     pop({node_id: node.id})
   end
