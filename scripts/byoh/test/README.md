@@ -449,7 +449,7 @@ the lead's, on AWS (`scripts/byoh/test/aws-e2e/README.md` phase 8), and
 stays UNVERIFIED until then. `spec/lib/byoh_k8s_e2e_script_spec.rb`
 keeps its phases, the README's list, the `m2-checks k8s-site` and
 `k8s-cluster` keys and line formats it reads, and the aws-e2e `k8s`
-role in step; a fake `aws` runs `aws-e2e/up.sh k8s` (five EIPs, the pools.yaml, the `K8S_E2E_PUBLIC=1` rules, a rerun, `E2E_TYPE_K8S`). Result (2026-10-22): 158 checks pass in about 35 s.
+role in step; a fake `aws` runs `aws-e2e/up.sh k8s` (the EIP quota refusal before anything is created, the default roles without k8s, five EIPs, the pools.yaml, the `K8S_E2E_PUBLIC=1` rules, a rerun, `E2E_TYPE_K8S`). Result (2026-10-22): 158 checks pass in about 35 s.
 
 ## Scenarios
 

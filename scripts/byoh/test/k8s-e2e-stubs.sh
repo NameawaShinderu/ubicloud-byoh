@@ -280,8 +280,15 @@ case "$1 $2" in
     elif [[ -e $S/instance ]]; then echo i-k8s; fi
     ;;
   "ec2 describe-network-interfaces") printf '10.98.0.6\t10.98.0.7\t10.98.0.8\t10.98.0.9\t10.98.0.10\n' ;;
+  "service-quotas get-service-quota")
+    [[ -n ${FAKE_EIP_QUOTA:-} ]] || { echo "AccessDeniedException" >&2 && exit 254; }
+    echo "$FAKE_EIP_QUOTA"
+    ;;
   "ec2 describe-addresses")
-    if [[ $all == *" --allocation-ids "* ]]; then cut -d' ' -f2 "$S/alloc-$(val --allocation-ids)"
+    n=$(ls "$S" | grep -c '^alloc-')
+    if [[ $all == *"length(Addresses)"* ]]; then
+      if [[ $all == *"tag:E2E"* ]]; then echo "$n"; else echo $((n + ${FAKE_EIPS_ELSEWHERE:-0})); fi
+    elif [[ $all == *" --allocation-ids "* ]]; then cut -d' ' -f2 "$S/alloc-$(val --allocation-ids)"
     else
       ip=$(filter private-ip-address)
       hit=$(grep -l " $ip\$" "$S"/alloc-* 2>/dev/null | head -1)
@@ -304,7 +311,18 @@ chmod +x "$T/bin/aws"
 mkdir -p "$R/var/aws-e2e/k8s1"
 echo "CTRL_PUB=13.0.0.9" >"$R/var/aws-e2e/k8s1/state"
 
-up
+up FAKE_EIP_QUOTA=5 FAKE_EIPS_ELSEWHERE=1
+rc_is "up.sh k8s refuses when its five EIPs do not fit the quota" 2
+grep -q "need 5 more Elastic IPs, and ap-south-1 has 1 of its 5" "$T/out" && ok "it says how many it needs and has" || bad "no quota refusal: $(cat "$T/out")"
+grep -q -- "--desired-value 6" "$T/out" && ok "and the increase to ask for" || bad "no increase hint: $(cat "$T/out")"
+grep -qE '^aws ec2 (run-instances|create-security-group|allocate-address)' "$A/calls" && bad "it created something before refusing" || ok "nothing is created before the refusal"
+: >"$A/calls"
+
+(cd "$R/scripts/byoh/test/aws-e2e" && E2E_RUN=k8s1 E2E_VPC=vpc-1 E2E_SUBNET=subnet-1 E2E_KEY_NAME=k E2E_KEY=/dev/null E2E_OPERATOR_CIDR=203.0.113.7/32 \
+  bash -c 'source ./lib.sh; default_roles | paste -sd" " -; role_eip_count ctrl; role_eip_count kvm; role_eip_count k8s; role_eip_count emu') >"$T/roles" 2>&1
+[[ $(cat "$T/roles") == "$(printf 'ctrl kvm ct emu pvm pvme\n1\n1\n5\n0')" ]] && ok "the default roles leave k8s out; ctrl, kvm, k8s, emu hold 1, 1, 5, 0 EIPs" || bad "roles: $(cat "$T/roles")"
+
+up FAKE_EIP_QUOTA=5
 rc_is "up.sh k8s runs against the fake aws" 0
 STATE_FILE=$R/var/aws-e2e/k8s1/state
 POOLS=$R/var/aws-e2e/k8s1/k8s-pools.yaml
@@ -323,8 +341,9 @@ if command -v ruby >/dev/null; then
     ok "the pools.yaml parses as YAML" || bad "the pools.yaml does not parse as expected"
 fi
 
-up K8S_E2E_PUBLIC=1
-rc_is "a rerun with K8S_E2E_PUBLIC=1 runs" 0
+up K8S_E2E_PUBLIC=1 FAKE_EIP_QUOTA=5 FAKE_EIPS_ELSEWHERE=3
+rc_is "a rerun with K8S_E2E_PUBLIC=1 runs (it needs no further EIP, so the quota is not asked)" 0
+grep -q '^aws service-quotas' "$A/calls" && [[ $(grep -c '^aws service-quotas' "$A/calls") == 1 ]] && ok "only the first run read the quota" || bad "quota reads: $(grep -c '^aws service-quotas' "$A/calls")"
 [[ $(grep -c '^aws ec2 allocate-address' "$A/calls") == 5 ]] && ok "a rerun allocates no further EIP" || bad "a rerun allocated more"
 [[ $(grep -c '^aws ec2 run-instances' "$A/calls") == 1 ]] && ok "a rerun launches nothing" || bad "a rerun launched again"
 for src in 203.0.113.7/32 13.0.0.9/32; do
@@ -336,7 +355,8 @@ done
 
 rm -rf "$A"/* "$R/var/aws-e2e/k8s1"
 up E2E_TYPE_K8S=m8i.2xlarge
-rc_is "E2E_TYPE_K8S runs" 0
+rc_is "E2E_TYPE_K8S runs (without quota access it only warns)" 0
+grep -q "warning: could not read the Elastic IP quota" "$T/out" && ok "it warns that the quota is unknown" || bad "no warning: $(cat "$T/out")"
 grep -q -- '--instance-type m8i.2xlarge' "$A/run" && ok "E2E_TYPE_K8S overrides the instance type" || bad "instance type: $(cat "$A/run")"
 
 echo "$fails failed"

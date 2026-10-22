@@ -102,6 +102,14 @@ RSpec.describe "scripts/byoh/test/real/k8s-e2e.sh" do # rubocop:disable RSpec/De
     expect(teardown).to include("case $(state_get k8s_was_on) in", "[[ $(state_get granted) == 1 ]]", "[[ $(state_get k8s_was_enabled) != 0 ]]")
   end
 
+  it "leaves the k8s role out of the default aws-e2e roles and checks the EIP quota first" do
+    lib = File.read(File.join(root, "scripts/byoh/test/aws-e2e/lib.sh"))
+    up = File.read(File.join(root, "scripts/byoh/test/aws-e2e/up.sh"))
+    expect(lib).to include("OPT_IN_ROLES=(k8s)")
+    expect(up).to include("mapfile -t roles < <(default_roles)", "--quota-code L-0263D0A3")
+    expect(up.index("--quota-code L-0263D0A3")).to be < up.index("SG_CTRL=$(ensure_sg ctrl)")
+  end
+
   # These run the script, which needs bash. The alpine test image has
   # none unless the run adds it, so they skip there instead of failing.
   context "when run by bash" do

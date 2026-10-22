@@ -38,6 +38,18 @@ ROLE_TABLE=(
   "pvme:m6i.2xlarge:80:no:0:none:0:data"
   "k8s:m8i.4xlarge:160:yes:5:secondary:80:data:5"
 )
+# Roles up.sh launches only when named: k8s alone takes five EIPs, the
+# default regional quota (with ctrl, six). down.sh without roles still
+# removes them with the rest of the run.
+OPT_IN_ROLES=(k8s)
+
+# The roles a run without arguments gets: ROLE_TABLE less OPT_IN_ROLES.
+default_roles() {
+  local r
+  for r in "${ROLE_TABLE[@]}"; do
+    [[ " ${OPT_IN_ROLES[*]} " == *" ${r%%:*} "* ]] || echo "${r%%:*}"
+  done
+}
 
 role_field() { # role field-index
   local r
@@ -59,6 +71,21 @@ role_eips() {
   local n
   n=$(role_field "$1" 8)
   echo "${n:-1}"
+}
+
+# How many EIPs a role holds once up.sh is done: 1 on its primary IP, or
+# one per secondary IP up to its eips field, or none.
+role_eip_count() {
+  local want secondaries
+  case $(role_field "$1" 5) in
+    primary) echo 1 ;;
+    secondary)
+      want=$(role_eips "$1")
+      secondaries=$(role_field "$1" 4)
+      echo $((want < secondaries ? want : secondaries))
+      ;;
+    *) echo 0 ;;
+  esac
 }
 
 name_of() { echo "ubi-e2e-$E2E_RUN-$1"; }

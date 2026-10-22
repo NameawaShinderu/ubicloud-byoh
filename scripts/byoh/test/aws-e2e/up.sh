@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Create (or complete) one end-to-end run on AWS: two security groups,
-# the instances in ROLES (default: all of lib.sh's ROLE_TABLE), and their
-# Elastic IPs. Safe to re-run; it only adds what is missing.
+# the instances in ROLES (default: lib.sh's ROLE_TABLE less its
+# OPT_IN_ROLES, so k8s only when named), and their Elastic IPs. Safe to
+# re-run; it only adds what is missing.
+#
+# Before it creates anything it counts the EIPs the roles still need
+# against the region's quota (L-0263D0A3, 5 by default; the account is
+# shared, so production's EIPs count too) and refuses when they do not
+# fit. Without service-quotas access it only warns.
 #
 #   E2E_RUN=e2e1 ... scripts/byoh/test/aws-e2e/up.sh [role...]
 #
@@ -20,11 +26,36 @@ source "$(dirname "$0")/lib.sh"
 
 roles=("$@")
 if [[ ${#roles[@]} -eq 0 ]]; then
-  for r in "${ROLE_TABLE[@]}"; do roles+=("${r%%:*}"); done
+  mapfile -t roles < <(default_roles)
 fi
 
 vpc_project=$(aws ec2 describe-vpcs --vpc-ids "$E2E_VPC" --query "Vpcs[0].Tags[?Key=='Project'].Value|[0]" --output text)
 [[ $vpc_project == "$PROJECT_TAG" ]] || { echo "refusing: $E2E_VPC is not tagged Project=$PROJECT_TAG" >&2; exit 2; }
+
+# The EIPs the roles still need: each role's count less what the run
+# already holds for it (a rerun needs none).
+need_eips=0
+for role in "${roles[@]}"; do
+  want=$(role_eip_count "$role")
+  ((want > 0)) || continue
+  have=$(aws ec2 describe-addresses --filters "Name=tag:Project,Values=$PROJECT_TAG" "Name=tag:E2E,Values=$E2E_RUN" "Name=tag:Role,Values=$role" \
+    --query 'length(Addresses)' --output text)
+  if ((want > have)); then need_eips=$((need_eips + want - have)); fi
+done
+if ((need_eips > 0)); then
+  quota=$(aws service-quotas get-service-quota --service-code ec2 --quota-code L-0263D0A3 --query Quota.Value --output text 2>/dev/null || true)
+  used=$(aws ec2 describe-addresses --query 'length(Addresses)' --output text)
+  if [[ $quota =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    quota=${quota%.*}
+    if ((used + need_eips > quota)); then
+      echo "refusing: roles ${roles[*]} need $need_eips more Elastic IPs, and $AWS_REGION has $used of its $quota (quota L-0263D0A3, the whole account)." >&2
+      echo "Ask for more (aws service-quotas request-service-quota-increase --service-code ec2 --quota-code L-0263D0A3 --desired-value $((used + need_eips))) or name fewer roles." >&2
+      exit 2
+    fi
+  else
+    echo "warning: could not read the Elastic IP quota (L-0263D0A3); roles ${roles[*]} need $need_eips more and $AWS_REGION has $used; an allocation the quota refuses stops up.sh after the instances are launched" >&2
+  fi
+fi
 
 ensure_sg() { # ctrl|data
   local id
