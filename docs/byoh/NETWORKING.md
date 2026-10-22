@@ -258,6 +258,25 @@ IPv6 uses the same order with the `*6` sets. The exact hook and priority are UNV
 
 Fix for the remaining rows: one shared NAT generator used by `vm_setup.rb` and `update_load_balancer_node.rb`, so both produce the same base rules plus the LB rules. This file is **in** P2's scope.
 
+**Upstream report (draft, not filed).** For the lead to file against github.com/ubicloud/ubicloud; checked against `origin/main` fad16215c, not reproduced on an upstream host:
+
+> **Load-balancer NAT rebuild drops the dnsmasq port-53 SNAT**
+>
+> `rhizome/host/lib/vm_setup.rb` `generate_nat4_rules` ends the VM netns
+> postrouting chain with `ip saddr <vethi_ipv4> udp|tcp dport 53 snat to
+> <public_ipv4>` (7191118e6), so the per-VM dnsmasq can reach an IPv4
+> upstream resolver from the non-routable vethi address.
+> `prog/vnet/update_load_balancer_node.rb` deletes `table ip nat` /
+> `table inet nat` in the same netns and rebuilds it from its own
+> templates in both `update_load_balancer` and `remove_load_balancer`,
+> without those two lines. After a VM joins or leaves a load balancer,
+> its dnsmasq can no longer forward over IPv4. Hosts with IPv6 egress
+> hide this because dnsmasq also has IPv6 upstreams; a host without
+> IPv6 egress loses guest DNS until the VM is recreated. Suggested fix:
+> append the same two lines in the templates' postrouting chain when the
+> VM has its own IPv4 (the fork's change is `basic_nat4_rules` +
+> `byoh_dns_snat4`, gated on its own hosts).
+
 ---
 
 ## 5. Addresses, data model and what customers see
