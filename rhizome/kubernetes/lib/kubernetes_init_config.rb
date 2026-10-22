@@ -22,6 +22,7 @@ module KubernetesInitConfig
     node_ipv6 = params.fetch("node_ipv6")
     service_subnet_cidr6 = params.fetch("service_subnet_cidr6")
     service_subnet_cidr4 = params.fetch("service_subnet_cidr4", DEFAULT_SERVICE_SUBNET_CIDR4)
+    kubernetes_version = params["kubernetes_version"]
 
     init_config = {
       "apiVersion" => "kubeadm.k8s.io/v1beta4",
@@ -72,6 +73,9 @@ module KubernetesInitConfig
         },
       },
     }
+    # BYOH: the pinned patch. Without it kubeadm resolves its stable-1
+    # label on dl.k8s.io and can start a newer, unpinned patch.
+    cluster_config["kubernetesVersion"] = kubernetes_version if kubernetes_version
 
     kubelet_config = {
       "apiVersion" => "kubelet.config.k8s.io/v1beta1",

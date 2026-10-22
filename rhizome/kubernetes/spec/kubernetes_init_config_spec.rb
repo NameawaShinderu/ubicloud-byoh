@@ -69,6 +69,13 @@ RSpec.describe KubernetesInitConfig do
       expect(described_class.yaml(byoh)).to eq upstream_yaml.sub("serviceSubnet: 10.96.0.0/12,fdaa::/108", "serviceSubnet: 10.96.0.0/16,fdaa::/108")
       expect(described_class.documents(byoh)[1]["networking"]).to eq("podSubnet" => "172.20.0.0/16,fd10::/64", "serviceSubnet" => "10.96.0.0/16,fdaa::/108")
     end
+
+    it "pins kubeadm to the given kubernetes_version" do
+      byoh = params.merge("kubernetes_version" => "v1.37.1")
+      expect(described_class.yaml(byoh)).to eq upstream_yaml.sub(%(dataDir: "/var/lib/etcd"\n), %(dataDir: "/var/lib/etcd"\nkubernetesVersion: v1.37.1\n))
+      expect(described_class.documents(byoh)[1]["kubernetesVersion"]).to eq "v1.37.1"
+      expect(described_class.documents(params)[1]).not_to have_key("kubernetesVersion")
+    end
   end
 
   describe ".documents" do

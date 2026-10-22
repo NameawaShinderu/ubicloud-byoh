@@ -902,6 +902,12 @@ RSpec.describe Prog::Kubernetes::ProvisionKubernetesNode do
         expect { prog.init_cluster }.to nap(30)
       end
 
+      it "gives init-cluster the pinned Kubernetes patch" do
+        expect(sshable).to receive(:d_check).with("init_kubernetes_cluster").and_return("NotStarted")
+        expect(sshable).to receive(:d_run) { |*, stdin:, log:| expect(JSON.parse(stdin)["kubernetes_version"]).to eq ByohK8sPins.install_spec(kubernetes_cluster.version)["kubernetes_version"] }
+        expect { prog.init_cluster }.to nap(30)
+      end
+
       it "points the CNI at the cluster's DNS address" do
         expect(sshable).to receive(:_cmd).with("sudo tee /etc/cni/net.d/ubicni-config.conflist", stdin: anything) do |_, stdin:|
           plugin = JSON.parse(stdin)["plugins"].first

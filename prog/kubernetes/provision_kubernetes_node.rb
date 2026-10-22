@@ -313,6 +313,8 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
       }
       # BYOH: the location's service network, kept per cluster.
       params[:service_subnet_cidr4] = kubernetes_cluster.byoh_service_cidr4.to_s if kubernetes_cluster.byoh_service_cidr4
+      # BYOH: the pinned patch the node installed, not kubeadm's stable-1.
+      params[:kubernetes_version] = install_spec["kubernetes_version"] if kubernetes_cluster.location.byoh?
       vm.sshable.d_run("init_kubernetes_cluster", "/home/ubi/kubernetes/bin/init-cluster", stdin: JSON.generate(params), log: false)
       nap 30
     when "InProgress"
