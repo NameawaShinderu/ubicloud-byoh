@@ -36,7 +36,7 @@ cut_fn() {
 # each case sources in a subshell.
 LIB=$TMP/lib.sh
 {
-  grep -E "^readonly (KEY_RE|DENIED_KEY_RE|MONITOR_TYPES_RE|K8S_KEY_RE|UUID_RE)=" "$ADMIN"
+  grep -E "^readonly (KEY_RE|DENIED_KEY_RE|MONITOR_TYPES_RE|K8S_KEY_RE|K8S_LOG_RE|UUID_RE)=" "$ADMIN"
   echo 'declare -A KV=(); KV_KEYS=() KV_LINES=() K8S_SET=() K8S_UNSET=() WORK=""'
   cut_fn kv_read
   cut_fn k8s_plan
@@ -49,7 +49,7 @@ LIB_CHANGE=$TMP/lib_change.sh
   cut_fn k8s_env_undo
   cut_fn k8s_change
 } >"$LIB_CHANGE"
-[[ $(grep -c '^readonly' "$LIB") == 5 ]] || {
+[[ $(grep -c '^readonly' "$LIB") == 6 ]] || {
   echo "FAIL the constants of k8s_plan are not all in $ADMIN" >&2
   exit 1
 }
@@ -109,6 +109,13 @@ unset KUBERNETES_BYOH_ONLY")
 [[ $out == "set MONITOR_RESOURCE_TYPES=PostgresServer
 unset KUBERNETES_SERVICE_PROJECT_ID
 unset KUBERNETES_BYOH_ONLY" ]] || fail "plan of disable's output: $out"
+
+out=$(plan "{\"byoh_operator_action\":{\"command\":\"byoh-k8s enable\",\"result\":\"ok\"},\"message\":\"byoh operator action\",\"time\":\"2026-10-22 07:00:00 +0000\"}
+$ENABLE_OUT")
+[[ $out == "set KUBERNETES_SERVICE_PROJECT_ID=$UUID
+set KUBERNETES_BYOH_ONLY=true
+set MONITOR_RESOURCE_TYPES=LoadBalancerVmPort,KubernetesCluster,KubernetesNode
+unset " ]] || fail "plan skips a JSON log line before the settings: $out"
 
 check_refused() {
   local out

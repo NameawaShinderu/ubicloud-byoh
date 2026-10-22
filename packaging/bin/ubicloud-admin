@@ -2150,6 +2150,7 @@ readonly K8S_VERBS=(enable status disable dns etcd-snapshot)
 # The keys bin/byoh-k8s enable and disable print, and k8s writes.
 readonly K8S_KEY_RE='^(KUBERNETES_SERVICE_PROJECT_ID|KUBERNETES_BYOH_ONLY|MONITOR_RESOURCE_TYPES)$'
 readonly UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+readonly K8S_LOG_RE='^\{.*"message":.*\}$'
 
 # k8s_plan OUTPUT: reads the --format env lines of bin/byoh-k8s enable
 # or disable (KEY='value' and "unset KEY") into K8S_SET (KEY=value, in
@@ -2160,6 +2161,9 @@ k8s_plan() {
   K8S_SET=() K8S_UNSET=()
   while IFS= read -r line; do
     [[ -n $line ]] || continue
+    # A JSON log line (Clog writes to stdout): creating the service
+    # project records an operator action on a fresh install.
+    [[ $line =~ $K8S_LOG_RE ]] && continue
     if [[ $line =~ $re ]]; then
       key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
       [[ $key =~ $K8S_KEY_RE ]] || die "bin/byoh-k8s printed $key, which k8s does not write"
