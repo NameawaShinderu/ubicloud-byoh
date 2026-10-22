@@ -8,6 +8,14 @@
 # Data planes get no inbound rule from the internet: VM ingress stays
 # closed until host_guard (M7) exists. The control plane takes SSH and
 # 443 from the operator address only, and 80 from anywhere for ACME.
+# The one opt-in exception: K8S_E2E_PUBLIC=1 with role k8s lets the data
+# planes take tcp 443 and the k8s-e2e Service port (K8S_E2E_SERVICE_PORT,
+# 8080) from the operator /32 and the control plane's public /32, for
+# k8s-e2e.sh's public-endpoint checks.
+#
+# A role with secondary IPs gets $STATE_DIR/<role>-pools.yaml (pools.yaml
+# version 2, as terraform/aws-byoh writes it): each secondary IP a fabric
+# /32, nat with its EIP as external, or internal without one.
 source "$(dirname "$0")/lib.sh"
 
 roles=("$@")
@@ -45,7 +53,7 @@ AMI=$(aws ssm get-parameter --name /aws/service/canonical/ubuntu/server/24.04/st
 { echo "SG_CTRL=$SG_CTRL"; echo "SG_DATA=$SG_DATA"; echo "AMI=$AMI"; } >>"$STATE_DIR/state"
 
 for role in "${roles[@]}"; do
-  type=$(role_field "$role" 1); root=$(role_field "$role" 2); nested=$(role_field "$role" 3)
+  type=$(role_type "$role"); root=$(role_field "$role" 2); nested=$(role_field "$role" 3)
   secondaries=$(role_field "$role" 4); extra=$(role_field "$role" 6); ud=$(role_field "$role" 7)
   if [[ -n $(instance_of "$role") ]]; then
     echo "$role: exists"
@@ -70,6 +78,42 @@ for role in "${roles[@]}"; do
   echo "$role: launched $id ($type)"
 done
 
+# ensure_eip ROLE ENI PRIVATE-IP: the run's EIP on that private IP,
+# allocated and associated when it has none.
+ensure_eip() {
+  local e alloc
+  e=$(aws ec2 describe-addresses --filters "Name=tag:E2E,Values=$E2E_RUN" "Name=tag:Role,Values=$1" "Name=private-ip-address,Values=$3" \
+    --query 'Addresses[0].PublicIp' --output text)
+  if [[ $e == None || -z $e ]]; then
+    alloc=$(aws ec2 allocate-address --domain vpc --tag-specifications "$(tag_spec elastic-ip "$1")" --query AllocationId --output text)
+    aws ec2 associate-address --allocation-id "$alloc" --network-interface-id "$2" --private-ip-address "$3" >/dev/null
+    e=$(aws ec2 describe-addresses --allocation-ids "$alloc" --query 'Addresses[0].PublicIp' --output text)
+  fi
+  echo "$e"
+}
+
+# write_pools ROLE SECONDARIES EIPS: the role's pools.yaml (EIPS is
+# private=public,...).
+write_pools() {
+  local ip ext
+  {
+    echo "version: 2"
+    echo "ipv6_mode: ula"
+    echo "routed_networks:"
+    for ip in ${2//,/ }; do
+      ext=$(tr , '\n' <<<"$3" | sed -n "s/^$ip=//p")
+      echo "  - cidr: $ip/32"
+      echo "    delivery: fabric"
+      if [[ -n $ext ]]; then
+        echo "    exposure: nat"
+        echo "    external: {\"$ip\": \"$ext\"}"
+      else
+        echo "    exposure: internal"
+      fi
+    done
+  } >"$STATE_DIR/$1-pools.yaml"
+}
+
 for role in "${roles[@]}"; do
   id=$(instance_of "$role")
   aws ec2 wait instance-running --instance-ids "$id"
@@ -80,19 +124,37 @@ for role in "${roles[@]}"; do
     --query 'NetworkInterfaces[0].PrivateIpAddresses[?Primary==`false`].PrivateIpAddress' --output text | tr '\t' ',')
   eip_on=$(role_field "$role" 5)
   eip=""
-  if [[ $eip_on != none ]]; then
-    target=$priv; [[ $eip_on == secondary ]] && target=${secs%%,*}
-    eip=$(aws ec2 describe-addresses --filters "Name=tag:E2E,Values=$E2E_RUN" "Name=tag:Role,Values=$role" --query 'Addresses[0].PublicIp' --output text)
-    if [[ $eip == None || -z $eip ]]; then
-      alloc=$(aws ec2 allocate-address --domain vpc --tag-specifications "$(tag_spec elastic-ip "$role")" --query AllocationId --output text)
-      aws ec2 associate-address --allocation-id "$alloc" --network-interface-id "$eni" --private-ip-address "$target" >/dev/null
-      eip=$(aws ec2 describe-addresses --allocation-ids "$alloc" --query 'Addresses[0].PublicIp' --output text)
-    fi
-    [[ $eip_on == primary ]] && pub=$eip
+  eips=""
+  if [[ $eip_on == primary ]]; then
+    eip=$(ensure_eip "$role" "$eni" "$priv")
+    pub=$eip
+  elif [[ $eip_on == secondary ]]; then
+    IFS=, read -r -a sec_list <<<"$secs"
+    want=$(role_eips "$role")
+    for ((i = 0; i < want && i < ${#sec_list[@]}; i++)); do
+      e=$(ensure_eip "$role" "$eni" "${sec_list[i]}")
+      eips+="${eips:+,}${sec_list[i]}=$e"
+      [[ -n $eip ]] || eip=$e
+    done
   fi
+  [[ -z $secs ]] || write_pools "$role" "$secs" "$eips"
   {
     echo "${role^^}_ID=$id"; echo "${role^^}_PRIV=$priv"; echo "${role^^}_PUB=$pub"
-    echo "${role^^}_SECONDARY=$secs"; echo "${role^^}_EIP=$eip"
+    echo "${role^^}_SECONDARY=$secs"; echo "${role^^}_EIP=$eip"; echo "${role^^}_EIPS=$eips"
   } >>"$STATE_DIR/state"
-  echo "$role: $id private=$priv public=$pub secondary=$secs eip=$eip"
+  echo "$role: $id private=$priv public=$pub secondary=$secs eip=$eip${eips:+ eips=$eips}${secs:+ pools=$STATE_DIR/$role-pools.yaml}"
 done
+
+if [[ ${K8S_E2E_PUBLIC:-0} == 1 && " ${roles[*]} " == *" k8s "* ]]; then
+  port=${K8S_E2E_SERVICE_PORT:-8080}
+  [[ $port =~ ^[0-9]+$ ]] || { echo "K8S_E2E_SERVICE_PORT must be a port number" >&2; exit 2; }
+  srcs=("$E2E_OPERATOR_CIDR")
+  ctrl_pub=$(state CTRL_PUB)
+  [[ -z $ctrl_pub || $ctrl_pub == None ]] || srcs+=("$ctrl_pub/32")
+  for src in "${srcs[@]}"; do
+    for p in 443 "$port"; do
+      allow "$SG_DATA" "[{\"IpProtocol\":\"tcp\",\"FromPort\":$p,\"ToPort\":$p,\"IpRanges\":[{\"CidrIp\":\"$src\",\"Description\":\"k8s-e2e K8S_E2E_PUBLIC\"}]}]"
+    done
+  done
+  echo "k8s: the data planes take tcp 443 and $port from ${srcs[*]} (K8S_E2E_PUBLIC=1)"
+fi

@@ -1,8 +1,9 @@
-# AWS end-to-end run (M3, M4, no-KVM ladder, PVM tier)
+# AWS end-to-end run (M3, M4, no-KVM ladder, PVM tier, Kubernetes)
 
 One run proves on real machines what the lab could only approximate:
-the packaged control plane (M3), one-command host add (M4) and the
-virtualization ladder (docs/byoh/NO_KVM.md). Results go to
+the packaged control plane (M3), one-command host add (M4), the
+virtualization ladder (docs/byoh/NO_KVM.md), and managed Kubernetes
+(docs/byoh/KUBERNETES.md). Results go to
 docs/byoh/VERIFY.md, section "Real-infrastructure runs".
 
 The AWS account is shared with production. Everything here is tagged
@@ -19,9 +20,16 @@ nothing else. The run reuses an existing VPC, subnet and key pair.
 | emu | t3.xlarge (no nested; an emulated host needs 2 cores), 1 secondary IP | L5 emulated |
 | pvm | m6i.large (no nested) | L4 PVM go/no-go, `scripts/byoh/test/real/pvm-go-no-go.sh` |
 | pvme | m6i.2xlarge (no nested), +80 GiB root | L4 PVM tier end to end, `scripts/byoh/test/real/pvm-e2e.sh` (4 cores and 32 GiB: two pvm-2 VMs; an m6i.large fails `verify_tier_capacity`) |
+| k8s | m8i.4xlarge, nested virtualization, +80 GiB EBS, 5 secondary IPs with an EIP each | Managed Kubernetes end to end, `scripts/byoh/test/real/k8s-e2e.sh`: one control-plane node, two workers and the node an upgrade adds, all `standard-2` on this one host (the single-host rule of a ULA site), each with its own pool address. An m8i.2xlarge holds only about three `standard-2`. Whether the account's quota allows an m8i.4xlarge is UNVERIFIED; `E2E_TYPE_K8S` overrides the type |
 
 Data planes take no traffic from the internet (no host_guard yet, M7);
 they reach the internet out and are reached through the control plane.
+The one opt-in exception is `K8S_E2E_PUBLIC=1` (below).
+
+A role with secondary IPs also gets `var/aws-e2e/<run>/<role>-pools.yaml`
+(pools.yaml version 2, as terraform/aws-byoh writes it): each secondary
+IP a `fabric` /32, `nat` with its EIP as `external`, or `internal`
+without one. Copy it to the control plane for `host add --pool-file`.
 
 ## Settings
 
@@ -34,6 +42,16 @@ scripts/byoh/test/aws-e2e/down.sh          # everything of the run; or: down.sh 
 ```
 
 State (instance ids and addresses) is in `var/aws-e2e/<run>/state`.
+
+- `E2E_TYPE_<ROLE>` (for example `E2E_TYPE_K8S=m8i.2xlarge`) replaces a
+  role's instance type.
+- `K8S_E2E_PUBLIC=1 up.sh k8s ...` adds rules to the data planes'
+  security group for tcp 443 and the k8s-e2e Service port
+  (`K8S_E2E_SERVICE_PORT`, default 8080) from `E2E_OPERATOR_CIDR` and the
+  control plane's public address (a /32 each, when `ctrl` is in the
+  run). It applies to every data plane of the run, and `down.sh` removes
+  it with the group. Without it the public-endpoint checks of
+  `k8s-e2e.sh` are reported NOT RUN.
 
 ## Phases
 
@@ -83,4 +101,25 @@ State (instance ids and addresses) is in `var/aws-e2e/<run>/state`.
    about 15 minutes each. `scripts/byoh/test/pvm-e2e-stubs.sh` runs the
    script against a fake world (no host) to check its flow before the
    real run.
-8. **Teardown**: `down.sh`; nothing of the run is left.
+8. **Managed Kubernetes** (k8s, after phase 1): `up.sh ctrl k8s`, then
+   host add the k8s host with its `k8s-pools.yaml` into a site (phase 2's
+   `m4-e2.sh`, or `ubicloud-admin host add --pool-file`), and install a
+   kubectl on the control plane (`sudo snap install kubectl --classic
+   --channel=1.36/stable`). On the control plane, from the repository
+   root, `BYOH_REAL_E2E=1 scripts/byoh/test/real/k8s-e2e.sh all` with
+   `K8S_E2E_SITE`, `K8S_E2E_PROJECT`, `UBI_TOKEN` and
+   `UBI_URL=https://api.<eip>.sslip.io/cli` (the script's header lists
+   every setting; `K8S_E2E_PUBLIC=1` with the matching `up.sh` rule for
+   the public endpoint). It refuses while no Kubernetes minor is pinned,
+   stops at the first phase that fails and resumes from any phase.
+   Phases of `k8s-e2e.sh`, in order: `preflight`, `k8s-enable`,
+   `location`, `create`, `wait-running`, `kubeconfig`, `show`,
+   `nodes-ready`, `deploy`, `service-lb`, `pvc`, `upgrade`, `scale`,
+   `etcd-snapshot`, `billing`, `destroy`, `teardown`. The report is
+   `var/k8s-e2e/k8s-e2e-report.txt` on the control plane; its last block
+   always lists what the run never covers (multi-host clusters, a 3-node
+   control plane, node failure, etcd restore, and the public endpoint or
+   the upgrade when they could not run).
+   `scripts/byoh/test/k8s-e2e-stubs.sh` runs the script against a fake
+   world (no site, no cluster) to check its flow before the real run.
+9. **Teardown**: `down.sh`; nothing of the run is left.

@@ -416,6 +416,37 @@ keeps its phases, the README's list, the go/no-go's bench body and pins,
 and the `m2-checks pvm-host`/`pvm-vm` keys it reads in step. Result
 (2026-10-17): 81 checks pass in about 90 s.
 
+### Kubernetes real-run script (Kubernetes plan WP13)
+
+```
+scripts/byoh/test/k8s-e2e-stubs.sh
+```
+
+Runs `scripts/byoh/test/real/k8s-e2e.sh` in one `ubi-q-k8s-e2e`
+container (`ubi-bundler-m1`, on `ubi-test-net`, no ports, the worktree
+read-only) against `k8s-e2e-fake.sh`: one fake installed as `admin`
+(`ADMIN`), `bundle` (`m2-checks k8s-site` and `k8s-cluster`), `ubi`,
+`kubectl`, `curl`, `sudo`, `systemctl`, `pgrep` and `sleep`, which keeps
+a fake control plane, site and cluster as files. The cases run all 17
+phases to PASS in the development layout (the fake `sleep` does the
+MANUAL steps) and in the packaged layout with `K8S_E2E_PUBLIC=1`; check
+that with one pinned minor the upgrade is NOT RUN and named in the
+closing list; that an accepted 3-node control plane on a single-host
+site, a Service whose ingress is never set, a volume that loses its file
+on a pod recreate, a kubeconfig not re-synced after the upgrade, a
+billed node VM, a load balancer left behind a deleted cluster and a
+missing bin/monitor each fail their phase with exit 1 and stop the run;
+that a resize the API refuses while the node pool is busy is retried;
+that `K8S_E2E_KEEP_ENABLED=1` keeps k8s enabled at teardown; and the
+refusals (no `BYOH_REAL_E2E=1`, no pinned minor) and usage
+errors. It proves the script's flow and checks, not the product: what
+the fake answers stands in for the site and the cluster. The real run is
+the lead's, on AWS (`scripts/byoh/test/aws-e2e/README.md` phase 8), and
+stays UNVERIFIED until then. `spec/lib/byoh_k8s_e2e_script_spec.rb`
+keeps its phases, the README's list, the `m2-checks k8s-site` and
+`k8s-cluster` keys and line formats it reads, and the aws-e2e `k8s`
+role in step; a fake `aws` runs `aws-e2e/up.sh k8s` (five EIPs, the pools.yaml, the `K8S_E2E_PUBLIC=1` rules, a rerun, `E2E_TYPE_K8S`). Result (2026-10-22): 122 checks pass in about 60 s.
+
 ## Scenarios
 
 | Scenario | Checks |

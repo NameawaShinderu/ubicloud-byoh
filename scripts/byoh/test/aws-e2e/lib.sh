@@ -25,7 +25,10 @@ STATE_DIR=$REPO/var/aws-e2e/$E2E_RUN
 mkdir -p "$STATE_DIR"
 chmod 700 "$REPO/var/aws-e2e" "$STATE_DIR"
 
-# role:type:root_gib:nested:secondary_ips:eip_on(primary|secondary|none):extra_gib:user_data(data|none)
+# role:type:root_gib:nested:secondary_ips:eip_on(primary|secondary|none):extra_gib:user_data(data|none)[:eips]
+# eips: with eip_on secondary, how many secondary IPs get an EIP each
+# (default 1). E2E_TYPE_<ROLE> (e.g. E2E_TYPE_K8S=m8i.2xlarge) overrides
+# a role's instance type, for an account whose quota lacks the default.
 ROLE_TABLE=(
   "ctrl:t3.large:40:no:0:primary:0:none"
   "kvm:m8i.2xlarge:120:yes:2:secondary:50:data"
@@ -33,16 +36,29 @@ ROLE_TABLE=(
   "emu:t3.xlarge:60:no:1:none:0:data"
   "pvm:m6i.large:60:no:0:none:0:none"
   "pvme:m6i.2xlarge:80:no:0:none:0:data"
+  "k8s:m8i.4xlarge:160:yes:5:secondary:80:data:5"
 )
 
 role_field() { # role field-index
   local r
   for r in "${ROLE_TABLE[@]}"; do
     IFS=: read -r -a f <<<"$r"
-    [[ ${f[0]} == "$1" ]] && { echo "${f[$2]}"; return; }
+    [[ ${f[0]} == "$1" ]] && { echo "${f[$2]:-}"; return; }
   done
   echo "unknown role $1" >&2
   return 2
+}
+
+role_type() { # role -> instance type, E2E_TYPE_<ROLE> first
+  local override="E2E_TYPE_${1^^}"
+  echo "${!override:-$(role_field "$1" 1)}"
+}
+
+# How many EIPs a role's secondary IPs get (eips field, default 1).
+role_eips() {
+  local n
+  n=$(role_field "$1" 8)
+  echo "${n:-1}"
 }
 
 name_of() { echo "ubi-e2e-$E2E_RUN-$1"; }
