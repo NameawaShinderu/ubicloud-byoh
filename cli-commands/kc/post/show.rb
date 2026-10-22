@@ -5,9 +5,9 @@ class UbiCli
     desc "Show details for a Kubernetes cluster"
 
     fields = %w[id name location display-state cp-node-count node-size version nodepools cp-vms].freeze.each(&:freeze)
-    # Only clusters on BYOH locations have these. -f takes them, but the
-    # help does not list them and other clusters show what they did
-    # before (U1).
+    # Only clusters on BYOH locations have these. -f takes them only when
+    # the API returned them, and the help does not list them, so other
+    # clusters behave as they did before (U1).
     byoh_fields = %w[api-server-endpoint services-endpoints].freeze.each(&:freeze)
     all_fields = fields.dup.insert(fields.index("version") + 1, *byoh_fields).freeze
     nodepool_fields = %w[id name node-count node-size version vms].freeze.each(&:freeze)
@@ -25,9 +25,8 @@ class UbiCli
     run do |opts, cmd|
       data = sdk_object.info
       opts = opts[:kc_show]
-      keys = check_fields(opts[:fields], all_fields, "kc show -f option", cmd)
-      keys -= byoh_fields.reject { data.values.key?(it.tr("-", "_").to_sym) } unless opts[:fields]
-      keys = underscore_keys(keys)
+      shown_fields = all_fields - byoh_fields.reject { data.values.key?(it.tr("-", "_").to_sym) }
+      keys = underscore_keys(check_fields(opts[:fields], shown_fields, "kc show -f option", cmd))
       nodepool_keys = underscore_keys(check_fields(opts[:"nodepool-fields"], nodepool_fields, "kc show -n option", cmd))
       vm_keys = underscore_keys(check_fields(opts[:"vm-fields"], vm_fields, "kc show -v option", cmd))
 
@@ -52,7 +51,7 @@ class UbiCli
             end
           end
         when :services_endpoints
-          body << display_key << ": " << data[key]&.join(", ").to_s << "\n"
+          body << display_key << ": " << data[key].join(", ") << "\n"
         when :cp_vms
           data[key].each_with_index do |vm, i|
             body << "cp-vms " << (i + 1).to_s << ":\n"

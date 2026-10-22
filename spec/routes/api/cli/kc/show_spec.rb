@@ -10,7 +10,8 @@ RSpec.describe Clover, "cli kc show" do
   it "shows the BYOH endpoint fields only for a cluster in a BYOH location, unless asked for" do
     kc = Prog::Kubernetes::KubernetesClusterNexus.assemble(name: "test-kc", version: Option.selectable_kubernetes_versions.first, project_id: @project.id, location_id: Location::HETZNER_FSN1_ID).subject
     expect(cli(%w[kc eu-central-h1/test-kc show])).not_to include("endpoint")
-    expect(cli(%w[kc eu-central-h1/test-kc show -f id,api-server-endpoint,services-endpoints])).to eq "id: #{kc.ubid}\napi-server-endpoint: \nservices-endpoints: \n"
+    expect(cli(%w[kc eu-central-h1/test-kc show -f id])).to eq "id: #{kc.ubid}\n"
+    expect(cli(%w[kc eu-central-h1/test-kc show -f id,api-server-endpoint,services-endpoints], status: 400)).to start_with "! Invalid field(s) given in kc show -f option: api-server-endpoint,services-endpoints\n"
 
     location = create_byoh_location(name: "byoh-1")
     location.update(visible: true, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
