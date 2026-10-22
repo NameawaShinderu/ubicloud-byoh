@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "fileutils"
+require "open3"
 require "openssl"
 require "optparse"
 
@@ -27,7 +28,7 @@ class ByohK8sAdmin
       status
       disable  [--format text|env|env-rb]
       dns      --cluster UBID [--format zone|json] [--ttl SECONDS]
-      etcd-snapshot --cluster UBID --dir DIR [--keep N]
+      etcd-snapshot --cluster UBID --dir DIR [--keep N] [--max-bytes N]
 
     enable creates the service project ubicloud-kubernetes-service (not billable,
     no member accounts) or reuses the one KUBERNETES_SERVICE_PROJECT_ID
@@ -36,7 +37,8 @@ class ByohK8sAdmin
     Kubernetes, and prints the settings to remove; it keeps the project.
     etcd-snapshot takes a snapshot on the cluster's first active
     control-plane node and copies it to DIR/<cluster ubid>/, keeping the
-    newest N (default 24).
+    newest N (default 24); it refuses a snapshot above --max-bytes
+    (default 8 GiB) or one DIR has no room for.
   USAGE
 
   PROJECT_NAME = "ubicloud-kubernetes-service"
@@ -316,19 +318,35 @@ class ByohK8sAdmin
   SNAPSHOT_PATH = %r{\A/var/lib/ubicloud-etcd-snapshots/etcd-snapshot-(\d{8}T\d{6}Z)\.db\z}
   SNAPSHOT_FILE = /\Aetcd-snapshot-\d{8}T\d{6}Z-vm[0-9a-z]{24}\.db\z/
 
+  # etcd's largest backend quota: the default refusal for a bigger one.
+  MAX_SNAPSHOT_BYTES = 8 * 1024**3
+  # What the copy leaves free on DIR's file system beside the snapshot.
+  FREE_SPACE_MARGIN = 64 * 1024**2
+  COPY_TIMEOUT = 3600
+  # On the node: only a regular file is sent, never a symlink or device.
+  PULL_SCRIPT = 'test -f "$1" && ! test -L "$1" || { echo "$1 is not a regular file" >&2; exit 3; }; exec cat -- "$1"'
+
   # The node keeps its own hourly snapshots; this one is fresh, and the
   # copy outlives the node VM. The file holds every Secret of the
   # cluster, so it and its directory are only the caller's.
+  #
+  # The node VM is the tenant's, who may hold root on it, so nothing it
+  # prints is trusted: the size it reports must be under --max-bytes and
+  # fit in DIR's free space, and the copy streams to disk, hashed as it
+  # comes, and stops past that size.
   def cmd_etcd_snapshot(argv)
-    opts = parse(argv, "etcd-snapshot --cluster UBID --dir DIR [--keep N]") do |o, h|
+    opts = parse(argv, "etcd-snapshot --cluster UBID --dir DIR [--keep N] [--max-bytes N]") do |o, h|
       o.on("--cluster UBID", "KubernetesCluster ubid (kc...)") { h[:cluster] = it }
       o.on("--dir DIR", "Directory for <cluster ubid>/etcd-snapshot-*.db") { h[:dir] = it }
       h[:keep] = 24
       o.on("--keep N", Integer, "Snapshots to keep for the cluster (default 24)") { h[:keep] = it }
+      h[:max_bytes] = MAX_SNAPSHOT_BYTES
+      o.on("--max-bytes N", Integer, "Largest snapshot to copy (default 8 GiB, etcd's largest quota)") { h[:max_bytes] = it }
     end
     key = opts[:cluster] || raise(Error, "--cluster is required")
     dir = opts[:dir] || raise(Error, "--dir is required")
     raise Error, "--keep must be 1 to 1000" unless (1..1000).cover?(opts[:keep])
+    raise Error, "--max-bytes must be positive" unless opts[:max_bytes].positive?
     cluster = find_cluster(key)
     raise Refused, "cluster #{cluster.ubid} is in #{cluster.location.name}, which is not a BYOH location; its etcd backups go to blob storage" unless cluster.location.byoh?
     node = cluster.functional_nodes.first || raise(Refused, "cluster #{cluster.ubid} has no active control-plane node")
@@ -337,40 +355,106 @@ class ByohK8sAdmin
     begin
       info = JSON.parse(node.sshable.cmd("sudo /home/ubi/kubernetes/bin/etcd-snapshot save").lines.last.to_s)
       stamp = SNAPSHOT_PATH.match(info["path"].to_s)&.[](1)
-      unless stamp && /\A\h{64}\z/.match?(info["sha256"].to_s) && info["bytes"].is_a?(Integer)
+      unless stamp && /\A\h{64}\z/.match?(info["sha256"].to_s) && info["bytes"].is_a?(Integer) && info["bytes"] >= 0
         raise Error, "#{vm.name} printed an unexpected snapshot description: #{info.inspect}"
       end
-      data = node.sshable.cmd("sudo cat :path", path: info["path"], log: false, timeout: 600)
     rescue Sshable::SshError => e
-      raise Error, "etcd snapshot on #{vm.name} (#{vm.ubid}) failed: #{e.stderr.strip.lines.last&.strip || e.message}"
+      raise Error, "etcd snapshot on #{vm.name} (#{vm.ubid}) failed: #{snapshot_error(e.stderr) || e.message}"
     rescue JSON::ParserError
       raise Error, "#{vm.name} printed no snapshot description"
     rescue *Sshable::SSH_CONNECTION_ERRORS => e
       raise Error, "cannot reach #{vm.name} (#{vm.ubid}) over SSH: #{e.message}"
     end
-    sha256 = OpenSSL::Digest::SHA256.hexdigest(data)
-    unless data.bytesize == info["bytes"] && sha256 == info["sha256"]
-      raise Error, "the copy of #{info["path"]} from #{vm.name} has #{data.bytesize} bytes and sha256 #{sha256}, the node reported #{info["bytes"]} and #{info["sha256"]}; nothing was kept"
-    end
+    bytes = info["bytes"]
+    raise Refused, "#{vm.name} reports a #{bytes}-byte snapshot, above the limit of #{opts[:max_bytes]} (--max-bytes); nothing was copied" if bytes > opts[:max_bytes]
 
     cluster_dir = File.join(dir, cluster.ubid)
     FileUtils.mkdir_p(cluster_dir, mode: 0o700)
     File.chmod(0o700, cluster_dir)
+    free = free_bytes(cluster_dir)
+    if free < bytes + FREE_SPACE_MARGIN
+      raise Refused, "#{cluster_dir} has #{free} bytes free, the #{bytes}-byte snapshot needs #{bytes + FREE_SPACE_MARGIN} with the margin; nothing was copied"
+    end
+
     name = "etcd-snapshot-#{stamp}-#{vm.ubid}.db"
     path = File.join(cluster_dir, name)
     partial = "#{path}.partial"
-    File.open(partial, File::WRONLY | File::CREAT | File::TRUNC | File::BINARY, 0o600) { it.write(data) }
-    File.write("#{partial}.sha256", "#{sha256}  #{name}\n", perm: 0o600)
-    File.rename("#{partial}.sha256", "#{path}.sha256")
-    File.rename(partial, path)
+    begin
+      received, sha256 = File.open(partial, File::WRONLY | File::CREAT | File::TRUNC | File::BINARY, 0o600) do
+        pull_snapshot(node.sshable, vm, info["path"], it, bytes)
+      end
+      unless received == bytes && sha256 == info["sha256"]
+        raise Error, "the copy of #{info["path"]} from #{vm.name} has #{received} bytes and sha256 #{sha256}, the node reported #{bytes} and #{info["sha256"]}; nothing was kept"
+      end
+      File.write("#{partial}.sha256", "#{sha256}  #{name}\n", perm: 0o600)
+      File.rename("#{partial}.sha256", "#{path}.sha256")
+      File.rename(partial, path)
+    rescue *Sshable::SSH_CONNECTION_ERRORS => e
+      raise Error, "cannot reach #{vm.name} (#{vm.ubid}) over SSH: #{e.message}"
+    ensure
+      FileUtils.rm_f([partial, "#{partial}.sha256"])
+    end
 
     snapshots = Dir.children(cluster_dir).select { SNAPSHOT_FILE.match?(it) }.sort
     pruned = snapshots.first([snapshots.size - opts[:keep], 0].max)
     pruned.each { |f| FileUtils.rm_f([File.join(cluster_dir, f), File.join(cluster_dir, "#{f}.sha256")]) }
 
-    ByohOperatorLog.record(command: "byoh-k8s etcd-snapshot", target_id: cluster.id, args: {"node" => vm.ubid, "file" => name, "sha256" => sha256, "bytes" => data.bytesize}, result: "pulled")
-    @err.puts "pulled #{data.bytesize} bytes from #{vm.name} (#{info["path"]}), sha256 #{sha256}#{", removed #{pruned.size} older" unless pruned.empty?}"
+    ByohOperatorLog.record(command: "byoh-k8s etcd-snapshot", target_id: cluster.id, args: {"node" => vm.ubid, "file" => name, "sha256" => sha256, "bytes" => bytes}, result: "pulled")
+    @err.puts "pulled #{bytes} bytes from #{vm.name} (#{info["path"]}), sha256 #{sha256}#{", removed #{pruned.size} older" unless pruned.empty?}"
     @out.puts path
     0
+  end
+
+  # The line of a failed etcd-snapshot run that says why: its own
+  # "etcd-snapshot: " line, or, from a node with older rhizome, the first
+  # line of the uncaught error without Ruby's location and class.
+  def snapshot_error(stderr)
+    lines = stderr.lines.map(&:strip).reject { it.empty? || it.start_with?("from ") }
+    return unless (line = lines.find { it.start_with?("etcd-snapshot: ") } || lines.first)
+
+    line.delete_prefix("etcd-snapshot: ").sub(/\A\S+:\d+:in [`'][^']*': /, "").sub(/ \([A-Z]\w*(::\w+)*\)\z/, "")
+  end
+
+  def free_bytes(dir)
+    out, _, status = Open3.capture3("df", "-Pk", dir)
+    raise Error, "df #{dir} failed" unless status.success?
+
+    out.lines.last.split[3].to_i * 1024
+  end
+
+  # Streams the node's file into io, at most bytes of it, and returns
+  # what arrived: [byte count, sha256].
+  def pull_snapshot(sshable, vm, remote, io, bytes)
+    command = NetSsh.command("sudo sh -c :script etcd-snapshot :path", script: PULL_SCRIPT, path: remote)
+    digest = OpenSSL::Digest.new("SHA256")
+    received = 0
+    stderr = +""
+    exit_code = nil
+    deadline = Time.now + COPY_TIMEOUT
+    channel = sshable.connect.open_channel do |ch|
+      ch.exec(command) do |ch2, _|
+        ch2.on_data do |c, data|
+          received += data.bytesize
+          if received > bytes
+            c.close
+          else
+            io.write(data)
+            digest.update(data)
+          end
+        end
+        ch2.on_extended_data { |_, _, data| stderr << data if stderr.bytesize < 4096 }
+        ch2.on_request("exit-status") { |_, buf| exit_code = buf.read_long }
+        ch2.eof!
+      end
+    end
+    channel.connection.loop { channel.active? && Time.now < deadline }
+    channel.close
+
+    raise Error, "#{vm.name} sent more than the #{bytes} bytes it reported for #{remote}; nothing was kept" if received > bytes
+    unless exit_code&.zero?
+      detail = exit_code ? "exit #{exit_code} #{stderr.strip.lines.first.to_s.strip}".strip : "no exit status within #{COPY_TIMEOUT} s"
+      raise Error, "copying #{remote} from #{vm.name} (#{vm.ubid}) failed: #{detail}; nothing was kept"
+    end
+    [received, digest.hexdigest]
   end
 end

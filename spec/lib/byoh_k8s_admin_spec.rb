@@ -318,6 +318,7 @@ RSpec.describe ByohK8sAdmin do
     let(:sshable) { Sshable.new }
     let(:kc) { byoh_cluster(opted_in_location) }
     let(:vm) { create_vm(project_id: service.id, name: "cp1") }
+    let(:pull_command) { NetSsh.command("sudo sh -c :script etcd-snapshot :path", script: described_class::PULL_SCRIPT, path: remote) }
 
     before { allow(Config).to receive(:kubernetes_service_project_id).and_return(service.id) }
 
@@ -336,8 +337,32 @@ RSpec.describe ByohK8sAdmin do
       expect(sshable).to receive(:_cmd).with("sudo /home/ubi/kubernetes/bin/etcd-snapshot save").and_return(output)
     end
 
-    def expect_cat(output = data)
-      expect(sshable).to receive(:_cmd).with("sudo cat #{remote}", log: false, timeout: 600).and_return(output)
+    # The streamed copy: one channel that sends chunks, stderr and an exit
+    # status (none: it never finished), as Net::SSH calls the handlers.
+    def expect_pull(chunks = [data], exit_code: 0, stderr: "")
+      session = instance_double(Net::SSH::Connection::Session)
+      ch = instance_double(Net::SSH::Connection::Channel)
+      handlers = {}
+      closed = false
+      expect(sshable).to receive(:connect).and_return(session)
+      expect(session).to receive(:open_channel) do |&blk|
+        blk.call(ch)
+        ch
+      end
+      expect(ch).to receive(:exec).with(pull_command) { |_, &blk| blk.call(ch, true) }
+      expect(ch).to receive(:on_data) { |&blk| handlers[:data] = blk }
+      expect(ch).to receive(:on_extended_data) { |&blk| handlers[:err] = blk }
+      expect(ch).to receive(:on_request).with("exit-status") { |&blk| handlers[:exit] = blk }
+      expect(ch).to receive(:eof!)
+      allow(ch).to receive(:connection).and_return(session)
+      allow(ch).to receive(:active?) { !closed }
+      allow(ch).to receive(:close) { closed = true }
+      expect(session).to receive(:loop) do |&cond|
+        chunks.each { handlers[:data].call(ch, it) }
+        stderr.each_char.each_slice(4096) { handlers[:err].call(ch, 1, it.join) }
+        handlers[:exit].call(ch, instance_double(Net::SSH::Buffer, read_long: exit_code)) if exit_code
+        cond.call
+      end
     end
 
     def saved(bytes: data.bytesize, sha256: sha)
@@ -369,7 +394,7 @@ RSpec.describe ByohK8sAdmin do
       end
       File.write(File.join(cluster_dir, "README"), "kept")
       expect_save(saved)
-      expect_cat
+      expect_pull
 
       name = "etcd-snapshot-20261022T130509Z-#{vm.ubid}.db"
       path = File.join(cluster_dir, name)
@@ -389,7 +414,7 @@ RSpec.describe ByohK8sAdmin do
     it "keeps 24 by default and says nothing of pruning when none was removed" do
       with_node
       expect_save(saved)
-      expect_cat
+      expect_pull
       status, _, err = cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)
       expect(status).to eq 0
       expect(err).to eq "pulled #{data.bytesize} bytes from cp1 (#{remote}), sha256 #{sha}\n"
@@ -398,14 +423,14 @@ RSpec.describe ByohK8sAdmin do
     it "keeps nothing when the copy differs from what the node reported" do
       with_node
       expect_save(saved(bytes: data.bytesize + 1))
-      expect_cat
+      expect_pull
       status, _, err = cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)
       expect(status).to eq 1
       expect(err).to include "has #{data.bytesize} bytes and sha256 #{sha}, the node reported #{data.bytesize + 1} and #{sha}; nothing was kept"
-      expect(Dir.children(dir)).to eq []
+      expect(Dir.children(File.join(dir, kc.ubid))).to eq []
 
       expect_save(saved(sha256: "0" * 64))
-      expect_cat
+      expect_pull
       expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)[2]).to include "the node reported #{data.bytesize} and #{"0" * 64}"
     end
 
@@ -423,12 +448,73 @@ RSpec.describe ByohK8sAdmin do
 
     it "reports a failed snapshot and an unreachable node" do
       with_node
-      expect(sshable).to receive(:_cmd).and_raise(Sshable::SshError.new("save", "", "warning\nno running etcd container\n", 1, nil))
+      expect(sshable).to receive(:_cmd).and_raise(Sshable::SshError.new("save", "", "etcd-snapshot: no running etcd container\n", 1, nil))
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)).to eq [1, "", "! etcd snapshot on cp1 (#{vm.ubid}) failed: no running etcd container\n"]
+      # A node with rhizome from before the one-line errors.
+      old_rhizome = "/home/ubi/kubernetes/lib/kubernetes_etcd_snapshot.rb:83:in 'block in KubernetesEtcdSnapshot#take': no running etcd container (RuntimeError)\n" \
+        "\tfrom /home/ubi/kubernetes/lib/kubernetes_etcd_snapshot.rb:77:in 'File.open'\n\tfrom /home/ubi/kubernetes/bin/etcd-snapshot:13:in '<main>'\n"
+      expect(sshable).to receive(:_cmd).and_raise(Sshable::SshError.new("save", "", old_rhizome, 1, nil))
       expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)).to eq [1, "", "! etcd snapshot on cp1 (#{vm.ubid}) failed: no running etcd container\n"]
       expect(sshable).to receive(:_cmd).and_raise(Sshable::SshError.new("save", "", "", 1, nil))
       expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)[2]).to start_with "! etcd snapshot on cp1 (#{vm.ubid}) failed: "
       expect(sshable).to receive(:_cmd).and_raise(Net::SSH::ConnectionTimeout, "timed out")
       expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)).to eq [1, "", "! cannot reach cp1 (#{vm.ubid}) over SSH: timed out\n"]
+    end
+
+    it "refuses a snapshot above --max-bytes or without room in DIR, before copying" do
+      with_node
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir, "--max-bytes", "0")).to eq [1, "", "! --max-bytes must be positive\n"]
+      expect_save(saved(bytes: 8 * 1024**3 + 1))
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)).to eq [2, "", "! cp1 reports a #{8 * 1024**3 + 1}-byte snapshot, above the limit of #{8 * 1024**3} (--max-bytes); nothing was copied\n"]
+      expect_save(saved)
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir, "--max-bytes", "5")[2]).to include "above the limit of 5 (--max-bytes)"
+      expect(Dir.children(dir)).to eq []
+
+      err = StringIO.new
+      admin = described_class.new(out: StringIO.new, err:)
+      expect(admin).to receive(:free_bytes).with(File.join(dir, kc.ubid)).and_return(64 * 1024**2)
+      expect_save(saved)
+      expect(admin.run(["etcd-snapshot", "--cluster", kc.ubid, "--dir", dir])).to eq 2
+      expect(err.string).to eq "! #{dir}/#{kc.ubid} has #{64 * 1024**2} bytes free, the #{data.bytesize}-byte snapshot needs #{64 * 1024**2 + data.bytesize} with the margin; nothing was copied\n"
+    end
+
+    it "reads free space with df" do
+      admin = described_class.new
+      expect(admin.send(:free_bytes, dir)).to be > 0
+      expect { admin.send(:free_bytes, File.join(dir, "missing")) }.to raise_error described_class::Error, "df #{dir}/missing failed"
+    end
+
+    it "stops a copy that runs past the reported size and keeps nothing" do
+      with_node
+      expect_save(saved)
+      expect_pull([data, "more", "and more"])
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)).to eq [1, "", "! cp1 sent more than the #{data.bytesize} bytes it reported for #{remote}; nothing was kept\n"]
+      expect(Dir.children(File.join(dir, kc.ubid))).to eq []
+    end
+
+    it "streams the copy in chunks" do
+      with_node
+      expect_save(saved)
+      expect_pull([data[0, 4], data[4..]])
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)[0]).to eq 0
+      expect(File.binread(File.join(dir, kc.ubid, "etcd-snapshot-20261022T130509Z-#{vm.ubid}.db"))).to eq data
+    end
+
+    it "keeps nothing when the copy fails, never finishes or loses SSH" do
+      with_node
+      expect_save(saved)
+      expect_pull([], exit_code: 3, stderr: "#{remote} is not a regular file\n" + "x" * 5000)
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)).to eq [1, "", "! copying #{remote} from cp1 (#{vm.ubid}) failed: exit 3 #{remote} is not a regular file; nothing was kept\n"]
+      expect_save(saved)
+      expect_pull([data[0, 3]], exit_code: 1)
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)[2]).to eq "! copying #{remote} from cp1 (#{vm.ubid}) failed: exit 1; nothing was kept\n"
+      expect_save(saved)
+      expect_pull([data], exit_code: nil)
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)[2]).to eq "! copying #{remote} from cp1 (#{vm.ubid}) failed: no exit status within 3600 s; nothing was kept\n"
+      expect_save(saved)
+      expect(sshable).to receive(:connect).and_raise(Errno::ECONNRESET)
+      expect(cli("etcd-snapshot", "--cluster", kc.ubid, "--dir", dir)[2]).to eq "! cannot reach cp1 (#{vm.ubid}) over SSH: Connection reset by peer\n"
+      expect(Dir.children(File.join(dir, kc.ubid))).to eq []
     end
   end
 end
