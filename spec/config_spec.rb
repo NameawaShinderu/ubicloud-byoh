@@ -19,6 +19,20 @@ RSpec.describe Config do
     expect(described_class.test_array).to be_nil
   end
 
+  it "bool_or_nil keeps an unset variable nil" do
+    described_class.class_eval do
+      optional :test_unset_bool_or_nil, bool_or_nil
+    end
+    expect(described_class.test_unset_bool_or_nil).to be_nil
+    ENV["TEST_SET_BOOL_OR_NIL"] = "false"
+    described_class.class_eval do
+      optional :test_set_bool_or_nil, bool_or_nil
+    end
+    expect(described_class.test_set_bool_or_nil).to be(false)
+  ensure
+    ENV.delete("TEST_SET_BOOL_OR_NIL")
+  end
+
   it "uuid accepts valid uuid" do
     id = SecureRandom.uuid
     described_class.class_eval do

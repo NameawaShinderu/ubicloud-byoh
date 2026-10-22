@@ -42,6 +42,12 @@ module CastingConfigHelpers
     ->(v) { v.to_s == "true" }
   end
 
+  # A bool that stays nil when the variable is unset, for settings whose
+  # absence means something else than false.
+  def bool_or_nil
+    ->(v) { v.nil? ? nil : v.to_s == "true" }
+  end
+
   def string
     nil
   end
