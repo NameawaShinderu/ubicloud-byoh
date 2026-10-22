@@ -1,12 +1,14 @@
 #!/bin/env ruby
 # frozen_string_literal: true
 
-# Usage: sudo etcd-snapshot save
+# Usage: sudo etcd-snapshot save|install-timer
 #
-# Takes a local etcd snapshot on a BYOH control-plane node into
+# save takes a local etcd snapshot on a BYOH control-plane node into
 # /var/lib/ubicloud-etcd-snapshots, keeps the newest 24 and prints
 # {"path", "sha256", "bytes"} as JSON. Run hourly by
 # ubicloud-etcd-snapshot.timer and by bin/byoh-k8s etcd-snapshot.
+# install-timer installs and enables that timer. A failure prints one
+# line on stderr and exits 1.
 
 require_relative "../lib/kubernetes_etcd_snapshot"
 

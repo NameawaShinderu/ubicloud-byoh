@@ -86,8 +86,31 @@ RSpec.describe KubernetesEtcdSnapshot do
       expect { snapshot.run(["save"]) }.to output("{\"path\":\"/x\",\"sha256\":\"ab\",\"bytes\":1}\n").to_stdout
     end
 
-    it "refuses any other arguments" do
-      expect { snapshot.run([]) }.to raise_error RuntimeError, "usage: etcd-snapshot save"
+    it "installs the timer" do
+      expect(described_class).to receive(:install_timer)
+      snapshot.run(["install-timer"])
+    end
+
+    def expect_exit(argv, stderr)
+      expect {
+        expect { snapshot.run(argv) }.to raise_error(SystemExit) { |e| expect(e.status).to eq 1 }
+      }.to output(stderr).to_stderr
+    end
+
+    it "refuses any other arguments in one line" do
+      expect_exit([], "etcd-snapshot: usage: etcd-snapshot save|install-timer\n")
+    end
+
+    it "ends a failure in one line, with the last stderr line of a failed command" do
+      expect(snapshot).to receive(:take).and_raise(RuntimeError, "no running etcd container")
+      expect_exit(["save"], "etcd-snapshot: no running etcd container\n")
+
+      fail_save = CommandFail.new("command failed: crictl exec c0ffee etcdctl snapshot save", "", "{\"level\":\"warn\"}\nError: context deadline exceeded\n\n")
+      expect(snapshot).to receive(:take).and_raise(fail_save)
+      expect_exit(["save"], "etcd-snapshot: command failed: crictl exec c0ffee etcdctl snapshot save: Error: context deadline exceeded\n")
+
+      expect(snapshot).to receive(:take).and_raise(CommandFail.new("command failed: crictl ps", "", ""))
+      expect_exit(["save"], "etcd-snapshot: command failed: crictl ps\n")
     end
   end
 

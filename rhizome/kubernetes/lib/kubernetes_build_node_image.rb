@@ -3,7 +3,6 @@
 require "json"
 require "openssl"
 require_relative "../../common/lib/util"
-require_relative "kubernetes_etcd_snapshot"
 
 class KubernetesBuildNodeImage
   VERSION_PATTERN = /\Av\d+\.\d+\z/
@@ -115,8 +114,7 @@ class KubernetesBuildNodeImage
   # image capture follows, so the kernel is held and only the pinned
   # kernel is added (the node reboots into it once, see
   # Prog::Kubernetes::ProvisionKubernetesNode), the sysctls and containerd
-  # take effect now, and kubeadm's images are pulled ahead. With no blob
-  # storage for etcd backups, the local snapshot timer is installed too.
+  # take effect now, and kubeadm's images are pulled ahead.
   def run_first_boot
     ENV["DEBIAN_FRONTEND"] = "noninteractive"
 
@@ -150,7 +148,6 @@ class KubernetesBuildNodeImage
 
     r "kubernetes/bin/install-node-exporter"
     r "kubernetes/bin/install-prometheus"
-    KubernetesEtcdSnapshot.install_timer
 
     r "systemctl disable unattended-upgrades"
   end

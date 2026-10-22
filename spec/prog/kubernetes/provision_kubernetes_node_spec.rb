@@ -924,8 +924,9 @@ RSpec.describe Prog::Kubernetes::ProvisionKubernetesNode do
         expect { prog.wait_bootstrap_rhizome }.to hop("write_endpoint_hosts")
       end
 
-      it "maps the internal endpoint in /etc/hosts, then assigns the role" do
+      it "maps the internal endpoint in /etc/hosts and installs the etcd snapshot timer, then assigns the role" do
         expect(kubernetes_cluster).to receive(:write_endpoint_hosts).with(prog.vm)
+        expect(sshable).to receive(:_cmd).with("sudo /home/ubi/kubernetes/bin/etcd-snapshot install-timer")
         expect { prog.write_endpoint_hosts }.to hop("assign_role")
       end
 

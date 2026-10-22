@@ -269,9 +269,13 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
 
   # BYOH: the node reaches the apiservers by the cluster's internal name
   # (KubernetesCluster#endpoint), which this maps in /etc/hosts before
-  # kubeadm needs it.
+  # kubeadm needs it. EtcdBackupNexus needs blob storage, which BYOH
+  # sites lack, so every node also gets the local etcd snapshot timer
+  # here, whether it booted ubuntu-noble or a ready machine image; it
+  # runs only where kubeadm's etcd runs.
   label def write_endpoint_hosts
     kubernetes_cluster.write_endpoint_hosts(vm)
+    vm.sshable.cmd("sudo /home/ubi/kubernetes/bin/etcd-snapshot install-timer")
     hop_assign_role
   end
 

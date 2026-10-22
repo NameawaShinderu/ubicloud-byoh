@@ -108,13 +108,11 @@ RSpec.describe KubernetesBuildNodeImage do
         "gpg --batch --show-keys --with-colons #{File.join(keys_dir, "v1.36.asc")}" => "pub:-:2048:1:234654DA9A296436:1661444471:#{Time.now.to_i + 86400}::-:::scSC::::::23::0:\nfpr:::::::::#{fingerprint}:\n",
         "containerd config default" => "  SystemdCgroup = false\n",
       )
-      record = proc do |*command, **kw|
+      allow(builder).to receive(:_run_command) do |*command, **kw|
         line = command.join(" ")
         commands << [line, kw[:stdin]].compact
         outputs.fetch(line, "")
       end
-      allow(builder).to receive(:_run_command, &record)
-      allow(KubernetesEtcdSnapshot).to receive(:_run_command, &record)
     end
 
     after do
@@ -162,10 +160,6 @@ RSpec.describe KubernetesBuildNodeImage do
         ["kubeadm config images pull --kubernetes-version v1.36.5"],
         ["kubernetes/bin/install-node-exporter"],
         ["kubernetes/bin/install-prometheus"],
-        ["tee /etc/systemd/system/ubicloud-etcd-snapshot.service > /dev/null", KubernetesEtcdSnapshot::SERVICE_UNIT],
-        ["tee /etc/systemd/system/ubicloud-etcd-snapshot.timer > /dev/null", KubernetesEtcdSnapshot::TIMER_UNIT],
-        ["systemctl daemon-reload"],
-        ["systemctl enable --now ubicloud-etcd-snapshot.timer"],
         ["systemctl disable unattended-upgrades"],
       ]
       expect(ENV["DEBIAN_FRONTEND"]).to eq "noninteractive"

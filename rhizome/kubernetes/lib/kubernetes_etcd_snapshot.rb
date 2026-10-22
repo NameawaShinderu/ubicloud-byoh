@@ -8,7 +8,9 @@ require_relative "../../common/lib/util"
 # Local etcd snapshots on a BYOH control-plane node, which has no blob
 # storage for EtcdBackupNexus (docs/byoh/KUBERNETES.md). An hourly timer
 # runs bin/etcd-snapshot save; bin/byoh-k8s etcd-snapshot runs it over
-# SSH and copies the snapshot to the control plane.
+# SSH and copies the snapshot to the control plane. Every BYOH node gets
+# the timer from bin/etcd-snapshot install-timer
+# (Prog::Kubernetes::ProvisionKubernetesNode), whatever image it booted.
 #
 # etcdctl is the one in the running etcd container, so its version is the
 # one kubeadm pulled for the pinned Kubernetes version. It writes into
@@ -103,8 +105,25 @@ class KubernetesEtcdSnapshot
     snapshots.first([snapshots.size - @keep, 0].max).each { |f| File.delete(File.join(@dir, f)) }
   end
 
+  # Any failure ends in one line on stderr, which bin/byoh-k8s shows the
+  # operator: an uncaught error would end in backtrace lines instead, and
+  # a CommandFail's message leaves out the command's own stderr.
   def run(argv)
-    fail "usage: etcd-snapshot save" unless argv == ["save"]
-    puts JSON.generate(take)
+    case argv
+    when ["save"] then puts JSON.generate(take)
+    when ["install-timer"] then self.class.install_timer
+    else fail "usage: etcd-snapshot save|install-timer"
+    end
+  rescue => e
+    warn "etcd-snapshot: #{error_line(e)}"
+    exit 1
+  end
+
+  def error_line(e)
+    return e.message unless e.is_a?(CommandFail)
+
+    detail = e.stderr.to_s.lines.map(&:strip).reject(&:empty?).last
+    message = RuntimeError.instance_method(:to_s).bind_call(e)
+    detail ? "#{message}: #{detail}" : message
   end
 end
