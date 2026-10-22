@@ -418,7 +418,8 @@ class ByohGateChecks
   # for k8s-e2e.sh: its settings, the pinned minors (each as "version=MINOR
   # FULL UPGRADE", UPGRADE "-" unless the next minor is pinned too), the
   # service project, the monitor scope, the Kubernetes rates its files
-  # lack, and each host with its free cores, 1G hugepages and public or
+  # lack, the projects it is granted to (so that a run revokes only a
+  # grant it made), and each host with its free cores, 1G hugepages and public or
   # nat IPv4 addresses ("host=UBID STATE TIER CORES HUGEPAGES IPV4").
   def cmd_k8s_site(argv)
     opts = {}
@@ -447,6 +448,7 @@ class ByohGateChecks
       service_project_billable: project&.billable,
       monitor_scope: Array(Config.monitor_resource_types).join(","),
       k8s_rates_missing: missing.map { it.join("/") }.join(","),
+      granted: Project.where(Sequel.pg_jsonb_op(:feature_flags).contains(Sequel.pg_jsonb({"visible_locations" => [location.name]}))).order(:id).map(&:ubid).join(","),
     }.each { |k, value| @out.puts "#{k}=#{value}" }
     pinned.each do |minor|
       candidate = Option.kubernetes_upgrade_candidate(minor)

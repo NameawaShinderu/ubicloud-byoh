@@ -656,6 +656,7 @@ RSpec.describe ByohGateChecks do
         service_project_billable=
         monitor_scope=
         k8s_rates_missing=KubernetesControlPlaneVCpu/standard,KubernetesControlPlaneVCpu/burstable,KubernetesWorkerVCpu/standard,KubernetesWorkerVCpu/burstable,KubernetesWorkerStorage/standard
+        granted=
         version=v1.37 v1.37.1 -
         version=v1.36 v1.36.5 v1.37
         pin_warning=the pins are old
@@ -667,6 +668,8 @@ RSpec.describe ByohGateChecks do
       allow(Config).to receive_messages(kubernetes_service_project_id: service_project.id, monitor_resource_types: %w[LoadBalancerVmPort KubernetesCluster])
       write_rates("byoh-k8s", ByohPreflightWarnings::KUBERNETES_RATES.first(4).map { rate("byoh-k8s", *it) })
       roomy = create_byoh_vm_host(k8s_location, total_cores: 8, used_cores: 2, total_hugepages_1g: 26, used_hugepages_1g: 4)
+      customer_project.set_ff_visible_locations(["hetzner-fsn1", k8s_location.name])
+      Project.create(name: "other").set_ff_visible_locations(["hetzner-fsn1"])
       expect(cli("k8s-site", "--location", k8s_location.name)).to eq [0, <<~OUT, ""]
         byoh=1
         kubernetes=on
@@ -681,6 +684,7 @@ RSpec.describe ByohGateChecks do
         service_project_billable=false
         monitor_scope=LoadBalancerVmPort,KubernetesCluster
         k8s_rates_missing=KubernetesWorkerStorage/standard
+        granted=#{customer_project.ubid}
         version=v1.37 v1.37.1 -
         version=v1.36 v1.36.5 v1.37
         pin_warning=the pins are old

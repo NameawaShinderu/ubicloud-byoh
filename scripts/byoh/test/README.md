@@ -437,7 +437,11 @@ on a pod recreate, a kubeconfig not re-synced after the upgrade, a
 billed node VM, a load balancer left behind a deleted cluster and a
 missing bin/monitor each fail their phase with exit 1 and stop the run;
 that a resize the API refuses while the node pool is busy is retried;
-that `K8S_E2E_KEEP_ENABLED=1` keeps k8s enabled at teardown; and the
+that `K8S_E2E_KEEP_ENABLED=1` keeps k8s enabled at teardown; that
+teardown keeps a grant, a Kubernetes opt-in and a service project the
+site had before the run; that a failing m2-checks or an unexpected
+error inside a phase still ends it with a FAIL verdict and the
+never-run list; that the node pool is recorded at create; and the
 refusals (no `BYOH_REAL_E2E=1`, no pinned minor) and usage
 errors. It proves the script's flow and checks, not the product: what
 the fake answers stands in for the site and the cluster. The real run is
@@ -445,7 +449,7 @@ the lead's, on AWS (`scripts/byoh/test/aws-e2e/README.md` phase 8), and
 stays UNVERIFIED until then. `spec/lib/byoh_k8s_e2e_script_spec.rb`
 keeps its phases, the README's list, the `m2-checks k8s-site` and
 `k8s-cluster` keys and line formats it reads, and the aws-e2e `k8s`
-role in step; a fake `aws` runs `aws-e2e/up.sh k8s` (five EIPs, the pools.yaml, the `K8S_E2E_PUBLIC=1` rules, a rerun, `E2E_TYPE_K8S`). Result (2026-10-22): 122 checks pass in about 60 s.
+role in step; a fake `aws` runs `aws-e2e/up.sh k8s` (five EIPs, the pools.yaml, the `K8S_E2E_PUBLIC=1` rules, a rerun, `E2E_TYPE_K8S`). Result (2026-10-22): 158 checks pass in about 35 s.
 
 ## Scenarios
 

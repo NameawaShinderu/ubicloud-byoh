@@ -14,7 +14,11 @@
 # keeps the old apiserver address in the kubeconfig after an upgrade;
 # FAKE_BILLING_VM=1 bills a node VM; FAKE_LEFTOVER_LB=1 leaves a load
 # balancer behind a deleted cluster; FAKE_NO_MONITOR=1 runs no bin/monitor;
-# FAKE_BUSY=N refuses the first N resize-nodepool requests as not ready.
+# FAKE_BUSY=N refuses the first N resize-nodepool requests as not ready;
+# FAKE_CLUSTER_CHECKS_FAIL=1 makes every m2-checks k8s-cluster fail.
+# The site before the run: FAKE_PRE_ENABLED=1 has the service project set,
+# FAKE_PRE_ON=pool|public offers Kubernetes with that endpoint already,
+# FAKE_PREGRANTED=1 has the project's grant.
 set -uo pipefail
 
 F=${FAKE:?}
@@ -31,6 +35,15 @@ has() { [[ -e $F/$1 ]]; }
 log() { printf '%s\n' "$*" >>"$F/calls"; }
 now() { date -u +%FT%TZ; }
 mkdir -p "$F"
+if [[ ! -e $F/init ]]; then
+  touch "$F/init"
+  [[ ${FAKE_PRE_ENABLED:-0} != 1 ]] || touch "$F/enabled"
+  [[ ${FAKE_PREGRANTED:-0} != 1 ]] || touch "$F/granted"
+  if [[ -n ${FAKE_PRE_ON:-} ]]; then
+    printf on >"$F/site_k8s"
+    printf '%s' "$FAKE_PRE_ON" >"$F/endpoint"
+  fi
+fi
 
 full_of() { case $1 in v1.37) echo v1.37.1 ;; v1.36) echo v1.36.5 ;; esac; }
 
@@ -121,6 +134,7 @@ billing() {
 
 checks_cluster() { # k8s-cluster --cluster UBID [--nodepool UBID]...
   [[ $2 == --cluster && $3 == "$CLUSTER_ID" ]] || { echo "! no cluster ${3:-}" >&2 && exit 1; }
+  [[ ${FAKE_CLUSTER_CHECKS_FAIL:-0} != 1 ]] || { echo "! PG::ConnectionBad: connection to server failed" >&2 && exit 1; }
   advance
   if ! has cluster; then
     echo "exists=0"
@@ -189,6 +203,7 @@ checks_site() {
   echo "service_project_billable=$(has enabled && echo false)"
   echo "monitor_scope=$(has enabled && echo LoadBalancerVmPort,KubernetesCluster,KubernetesNode)"
   echo "k8s_rates_missing=$(has rates || echo KubernetesControlPlaneVCpu/standard)"
+  echo "granted=$(has granted && echo pj0000000000000000000000cu)"
   [[ $pinned != *v1.37* ]] || echo "version=v1.37 v1.37.1 -"
   [[ $pinned != *v1.36* ]] || echo "version=v1.36 v1.36.5 v1.37"
   echo "host=$HOST accepting kvm 8 50 5"
@@ -265,10 +280,10 @@ cmd_admin() {
       if [[ $args == *" --kubernetes "* ]]; then
         has enabled || { echo "! cannot turn Kubernetes on: KUBERNETES_SERVICE_PROJECT_ID is unset" && exit 1; }
         put site_k8s on
-        put endpoint "$(sed -n 's/.* --k8s-endpoint \([a-z]*\) .*/\1/p' <<<"$args")"
       elif [[ $args == *" --no-kubernetes "* ]]; then
         put site_k8s off
       fi
+      [[ $args != *" --k8s-endpoint "* ]] || put endpoint "$(sed -n 's/.* --k8s-endpoint \([a-z]*\) .*/\1/p' <<<"$args")"
       echo "Updated location $3."
       ;;
     "site grant") touch "$F/granted" && echo "Project ${*: -1} can now use location $3." ;;

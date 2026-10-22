@@ -13,8 +13,12 @@
 # launches such a host as role k8s (m8i.4xlarge, nested KVM, five
 # secondary IPs with an EIP each) and writes its pools.yaml; host add it
 # first (scripts/byoh/verify/m4-e2.sh or ubicloud-admin host add). The
-# run creates and deletes one cluster and leaves the site as it found
-# it, less its Kubernetes opt-in. It refuses to do anything unless
+# run creates and deletes one cluster. Teardown undoes only what the run
+# turned on: the project's grant, the site's Kubernetes opt-in (or, when
+# the site offered Kubernetes already, its endpoint mode) and the
+# service project (k8s disable), each only when the run found it absent.
+# The Kubernetes rates that `site rates --rates-from` copied into the
+# site's rate file stay. It refuses to do anything unless
 # BYOH_REAL_E2E=1, and while no Kubernetes version is pinned
 # (lib/byoh_k8s_pins.rb).
 #
@@ -46,7 +50,8 @@
 #   billing        the three Kubernetes resource types bill the customer,
 #                  the node VMs bill nothing
 #   destroy        nothing of the cluster is left; its records are closed
-#   teardown       set --no-kubernetes, revoke, k8s disable
+#   teardown       undo what location and k8s-enable turned on: set
+#                  --no-kubernetes, revoke, k8s disable
 #
 # Steps the script cannot do itself (on a development control plane: the
 # .env.rb lines and restarts after k8s enable and disable, a rates
@@ -82,9 +87,10 @@
 #                        client within one minor of the cluster's, e.g.
 #                        sudo snap install kubectl --classic --channel=1.36/stable
 #   K8S_E2E_WORK         state, the kubeconfig, logs and the report [var/k8s-e2e]
-#   K8S_E2E_KEEP_ENABLED=1  teardown leaves k8s enabled (for a control plane
-#                        where other locations offer Kubernetes, which k8s
-#                        disable refuses)
+#   K8S_E2E_KEEP_ENABLED=1  teardown leaves k8s enabled even when this run
+#                        enabled it (for a control plane where other
+#                        locations offer Kubernetes, which k8s disable
+#                        refuses)
 #   K8S_E2E_LAYOUT       packaged or dev [packaged when /etc/ubicloud or
 #                        /opt/ubicloud exists]
 #   K8S_E2E_CREATE_WAIT  seconds a cluster may take to reach running
@@ -96,7 +102,9 @@
 #   ADMIN                the ubicloud-admin command [sudo ubicloud-admin on a
 #                        packaged control plane, else packaging/bin/ubicloud-admin --dev]
 #
-# Report: $K8S_E2E_WORK/k8s-e2e-report.txt, one block per phase run.
+# Report: $K8S_E2E_WORK/k8s-e2e-report.txt, one block per phase run;
+# every phase ends with a verdict line, also when a command fails that
+# the phase did not expect to fail (an ERR trap logs it as a FAIL).
 # Exit codes: 0 every phase given passed, 1 a phase failed, 2 refused or a
 # usage error.
 #
@@ -112,7 +120,7 @@
 # (spec/lib/byoh_k8s_e2e_script_spec.rb, bash -n, shellcheck) and its
 # flow against a fake world (scripts/byoh/test/k8s-e2e-stubs.sh) were run.
 
-set -euo pipefail
+set -Eeuo pipefail
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
   sed -n '2,/^# (spec/p' "$0" | sed 's/^# \{0,1\}//'
@@ -232,6 +240,31 @@ check() { # what command...: PASS when the command succeeds, else FAIL
   if "$@"; then pass "$what"; else fail "$what"; fi
 }
 
+# What this script never covers, at the end of every report.
+never_run() {
+  log "== never run by this script (NOT RUN, UNVERIFIED):"
+  log "  multi-host: a cluster spread over several hosts (ROADMAP M10)"
+  log "  3-node control plane: high availability, refused on single-host sites"
+  log "  node failure: a node VM or host lost and replaced"
+  log "  etcd restore: from a k8s etcd-snapshot file"
+  ((PUBLIC)) || log "  public endpoint: kubeconfig and Services through the EIPs (K8S_E2E_PUBLIC is unset)"
+  if [[ -n ${VERSION:-} && -z ${UPGRADE_TO:-} ]]; then log "  upgrade: only one Kubernetes minor is pinned after $VERSION"; fi
+  log "report: $REPORT"
+}
+
+# A command that failed where no phase checks it (errexit would stop the
+# run silently): log it as a FAIL, end the phase with its verdict and the
+# report with the never-run list. Subshells leave it to their parent.
+on_err() { # status line command
+  ((BASH_SUBSHELL == 0)) || return 0
+  trap - ERR
+  log "  FAIL  unexpected: line $2: '$3' exited $1"
+  [[ -z ${phase:-} ]] || log "== $phase: FAIL (an unexpected error) after $((SECONDS - ${t0:-0}))s"
+  never_run
+  exit 1
+}
+trap 'on_err $? $LINENO "$BASH_COMMAND"' ERR
+
 state_get() {
   if [[ -f $STATE ]]; then sed -n "s/^$1=//p" "$STATE" | tail -1; fi
 }
@@ -240,6 +273,13 @@ state_set() {
   sed -i "/^$1=/d" "$STATE"
   printf '%s=%s\n' "$1" "$2" >>"$STATE"
 }
+state_del() {
+  local k
+  [[ ! -f $STATE ]] || for k in "$@"; do sed -i "/^$k=/d" "$STATE"; done
+}
+# state_once KEY VALUE: records what the site was like before the run
+# first changed it; a rerun of the phase keeps the first record.
+state_once() { [[ -n $(state_get "$1") ]] || state_set "$1" "$2"; }
 
 # MANUAL steps: the lead does them on the control plane.
 manual() {
@@ -300,7 +340,19 @@ kc() { "${KUBECTL[@]}" --kubeconfig "$KCFG" --request-timeout=30s "$@"; }
 
 kv() { sed -n "s/^$1=//p" "${2:-$CLUSTER_KV}" | head -1; }
 
-site_kv() { checks k8s-site --location "$SITE" >"$SITE_KV" </dev/null; }
+site_kv() { checks k8s-site --location "$SITE" >"$SITE_KV" 2>"$WORK/checks.err" </dev/null; }
+
+# kv_or_fail site_kv|cluster_kv: inside a phase, m2-checks failing (the
+# database, sudo, an exception) is a FAIL of the phase with its stderr in
+# the report; the caller returns.
+kv_or_fail() {
+  local rc=0
+  "$1" || rc=$?
+  ((rc)) || return 0
+  sed 's/^/  | /' "$WORK/checks.err" >>"$REPORT"
+  fail "m2-checks k8s-${1%_kv} exited $rc: $(tail -1 "$WORK/checks.err")"
+  return 1
+}
 
 # The full version a pinned minor installs, from k8s-site's version= lines.
 full_version() { sed -n "s/^version=$1 \([^ ]*\) .*/\1/p" "$SITE_KV" | head -1; }
@@ -331,10 +383,14 @@ cluster_ubid() {
   echo "$c"
 }
 
+# Every read of a live cluster records its node pools, so that destroy
+# counts their worker VMs (named after the node pool) as left over even
+# when no phase after create passed.
 cluster_kv() {
   local args=(--cluster "$(cluster_ubid)") np
   for np in $(state_get nodepools | tr , ' '); do args+=(--nodepool "$np"); done
-  checks k8s-cluster "${args[@]}" >"$CLUSTER_KV" </dev/null
+  checks k8s-cluster "${args[@]}" >"$CLUSTER_KV" 2>"$WORK/checks.err" </dev/null || return
+  if [[ $(kv exists) == 1 ]]; then remember_nodepools; fi
 }
 
 # node= lines: UBID ROLE STATE VM VM_STATE HOST IP4 PUBLIC_IP4.
@@ -346,9 +402,12 @@ cp_nodes() { nodes | awk '$2 == "cp"'; }
 client_field() { if ((PUBLIC)); then echo 8; else echo 7; fi; }
 nodepool_field() { sed -n "s/^nodepool=[^ ]* $NP_NAME //p" "$CLUSTER_KV" | head -1 | cut -d' ' -f"$1"; }
 
-remember_nodepools() {
+remember_nodepools() { # adds the node pools in $CLUSTER_KV to those recorded
   local nps
-  nps=$(sed -n 's/^nodepool=\([^ ]*\) .*/\1/p' "$CLUSTER_KV" | paste -sd, -)
+  nps=$({
+    state_get nodepools | tr , '\n'
+    sed -n 's/^nodepool=\([^ ]*\) .*/\1/p' "$CLUSTER_KV"
+  } | sed '/^$/d' | sort -u | paste -sd, -)
   [[ -z $nps ]] || state_set nodepools "$nps"
 }
 
@@ -428,7 +487,7 @@ host_room() { # a kvm host at accepting with NEED_IP4 free public or nat address
 }
 
 phase_preflight() {
-  site_kv
+  kv_or_fail site_kv || return 0
   check "site $SITE is a BYOH location" [ "$(kv byoh "$SITE_KV")" = 1 ]
   grep '^host=' "$SITE_KV" | sed 's/^/  /' | tee -a "$REPORT" || true
   check "a kvm host of $SITE accepts VMs and has $NEED_IP4 free public or nat IPv4 addresses" host_room
@@ -450,6 +509,10 @@ phase_preflight() {
 
 phase_k8s_enable() {
   local out
+  kv_or_fail site_kv || return 0
+  # Whether the service project was set before the run first enabled k8s:
+  # teardown runs k8s disable only when it was not.
+  if [[ -n $(kv service_project "$SITE_KV") ]]; then state_once k8s_was_enabled 1; else state_once k8s_was_enabled 0; fi
   if out=$(cpadmin k8s enable 2>&1); then pass "k8s enable"; else
     printf '%s\n' "$out" >>"$REPORT"
     fail "k8s enable: $(tail -1 <<<"$out")"
@@ -464,7 +527,7 @@ phase_k8s_enable() {
   check "k8s status: the service project is set" grep -Eq '^ok +service project:' "$WORK/k8s-status.txt"
   check "k8s status: KUBERNETES_BYOH_ONLY lists only BYOH locations" grep -Eq '^ok +KUBERNETES_BYOH_ONLY' "$WORK/k8s-status.txt"
   check "k8s status: MONITOR_RESOURCE_TYPES covers the Kubernetes checks" grep -Eq '^ok +MONITOR_RESOURCE_TYPES covers' "$WORK/k8s-status.txt"
-  site_kv
+  kv_or_fail site_kv || return 0
   check "the service project $(kv service_project "$SITE_KV") is not billable" [ "$(kv service_project_billable "$SITE_KV")" = false ]
   check "the scoped bin/monitor runs (load balancer health, Service and kubeconfig syncs)" monitor_running
 }
@@ -472,6 +535,11 @@ phase_k8s_enable() {
 phase_location() {
   local out endpoint=pool
   ((PUBLIC == 0)) || endpoint=public
+  kv_or_fail site_kv || return 0
+  # The site before the run first changed it, for teardown.
+  state_once k8s_was_on "$([[ $(kv kubernetes "$SITE_KV") == on ]] && echo 1 || echo 0)"
+  state_once k8s_old_endpoint "$(kv endpoint "$SITE_KV")"
+  if grep -qw "$PROJECT" <<<"$(kv granted "$SITE_KV" | tr , ' ')"; then state_once grant_existed 1; else state_once grant_existed 0; fi
   if out=$(cpadmin site rates "$SITE" --rates-from "$RATES_FROM" 2>&1); then pass "rates from $RATES_FROM"; else fail "rates: $(tail -1 <<<"$out")"; fi
   printf '%s\n' "$out" >>"$REPORT"
   rates_note "$out"
@@ -481,7 +549,9 @@ phase_location() {
     fail "set --kubernetes: $(tail -1 <<<"$out")"
   fi
   printf '%s\n' "$out" >>"$REPORT"
-  if out=$(cpadmin site grant "$SITE" --project "$PROJECT" 2>&1); then
+  if [[ $(state_get grant_existed) == 1 ]]; then
+    info "$PROJECT was granted $SITE before this run; teardown keeps the grant"
+  elif out=$(cpadmin site grant "$SITE" --project "$PROJECT" 2>&1); then
     pass "granted to $PROJECT"
     state_set granted 1
   else
@@ -489,7 +559,8 @@ phase_location() {
   fi
   cpadmin site show "$SITE" 2>&1 | tee -a "$REPORT" >"$WORK/site-show.txt" || true
   check "show says Kubernetes is on with endpoint $endpoint" grep -q "^Kubernetes  *on (endpoint $endpoint" "$WORK/site-show.txt"
-  site_kv
+  kv_or_fail site_kv || return 0
+  check "the site is granted to $PROJECT" grep -qw "$PROJECT" <<<"$(kv granted "$SITE_KV" | tr , ' ')"
   check "the site offers Kubernetes" [ "$(kv kubernetes "$SITE_KV")" = on ]
   check "the rate files have every Kubernetes rate of the site ($(kv k8s_rates_missing "$SITE_KV"))" [ -z "$(kv k8s_rates_missing "$SITE_KV")" ]
   check "the API offers $VERSION in the site" grep -qw "$VERSION" <<<"$(kv selectable "$SITE_KV" | tr , ' ')"
@@ -497,7 +568,7 @@ phase_location() {
 
 phase_create() {
   local out id
-  site_kv
+  kv_or_fail site_kv || return 0
   if [[ $(kv single_host "$SITE_KV") == 1 ]]; then
     if out=$(ubicli kc "$UBI_LOCATION/$CLUSTER-ha" create -v "$VERSION" -c 3 -w 1 -z "$WORKER_SIZE" 2>&1); then
       fail "a cluster with 3 control-plane nodes was accepted on a single-host site"
@@ -518,8 +589,11 @@ phase_create() {
     return 0
   fi
   state_set cluster "$id"
+  state_del nodepools
   state_set created "$(now)"
   pass "ubi kc create $(kc_ref): $id, $VERSION, 1 control-plane node, 1 $WORKER_SIZE worker"
+  # Records the node pool now, for destroy's leftover check.
+  cluster_kv || info "m2-checks k8s-cluster failed right after create; the node pool is recorded at the next read"
 }
 
 phase_wait_running() {
@@ -529,7 +603,6 @@ phase_wait_running() {
     show_cluster_state
     return 0
   fi
-  remember_nodepools
   show_cluster_state
   check "the cluster runs $VERSION" [ "$(kv version)" = "$VERSION" ]
   check "1 control-plane node and 1 worker, active and running" all_active 1
@@ -543,7 +616,7 @@ phase_kubeconfig() {
   local server want
   cluster_ubid >/dev/null
   fetch_kubeconfig || return 0
-  cluster_kv
+  kv_or_fail cluster_kv || return 0
   server=$(kubeconfig_field server)
   want=$(kv api_server_url)
   check "the kubeconfig names the apiserver at $want" same "$server" "$want"
@@ -554,7 +627,7 @@ phase_kubeconfig() {
 
 phase_show() {
   cluster_ubid >/dev/null
-  cluster_kv
+  kv_or_fail cluster_kv || return 0
   if ! ubicli kc "$(kc_ref)" show >"$WORK/show.txt" 2>&1; then
     fail "ubi kc show: $(tail -1 "$WORK/show.txt")"
     return 0
@@ -619,11 +692,11 @@ EOF
     fail "kubectl apply of the e2e-web LoadBalancer Service"
     return 0
   fi
-  cluster_kv
+  kv_or_fail cluster_kv || return 0
   want=$(services_endpoints)
   check "the services endpoints are the workers' addresses ($want)" same "$want" "$(worker_client_ips)"
   wait_until "$WAIT" "the Service's ingress addresses are the services endpoints ($want)" svc_ingress_is "$want" || return 0
-  cluster_kv
+  kv_or_fail cluster_kv || return 0
   check "the services load balancer forwards port $SERVICE_PORT" grep -Eq "^services_lb_ports=(.*,)?$SERVICE_PORT:" "$CLUSTER_KV"
   for ip in $(workers | awk '$7 != "-" {print $7}'); do
     wait_until "$WAIT" "the Service answers at $ip:$SERVICE_PORT (pool address)" http_ok "$ip" "$SERVICE_PORT" || true
@@ -718,7 +791,7 @@ phase_upgrade() {
     return 0
   fi
   cluster_ubid >/dev/null
-  cluster_kv
+  kv_or_fail cluster_kv || return 0
   old_cp=$(cp_nodes | awk '{print $4}' | head -1)
   old_workers=$(workers | awk '{print $4}' | paste -sd, -)
   old_server=$(kubeconfig_field server)
@@ -745,7 +818,6 @@ phase_upgrade() {
     show_cluster_state
     return 0
   fi
-  remember_nodepools
   expect_nodes 2 "$UPGRADE_FULL" || return 0
   wait_until "$WAIT" "the e2e-pvc pod is Ready on an upgraded worker" pvc_pod_ready "" || return 0
   token=$(state_get pvc_token)
@@ -779,7 +851,7 @@ lb_has_workers() {
 phase_scale() {
   local full ip before
   cluster_ubid >/dev/null
-  cluster_kv
+  kv_or_fail cluster_kv || return 0
   before=$(workers | awk '{print $4}' | paste -sd, -)
   kc_request resize-nodepool "$NP_NAME" 2 || return 0
   if ! wait_until "$UPGRADE_WAIT" "the node pool has 2 active workers" workers_active 2; then
@@ -820,7 +892,7 @@ billing_lines() { grep -c "^billing=$1 standard $2 " "$CLUSTER_KV" || true; }
 phase_billing() {
   local n first
   cluster_ubid >/dev/null
-  cluster_kv
+  kv_or_fail cluster_kv || return 0
   grep '^billing=' "$CLUSTER_KV" | sed 's/^/  /' | tee -a "$REPORT" || true
   n=$(workers | wc -l)
   check "an open KubernetesControlPlaneVCpu record" [ "$(billing_lines KubernetesControlPlaneVCpu open)" -eq 1 ]
@@ -853,8 +925,20 @@ phase_destroy() {
 }
 
 phase_teardown() {
-  local out
-  if out=$(cpadmin site set "$SITE" --no-kubernetes 2>&1); then pass "set --no-kubernetes"; else fail "set --no-kubernetes: $(tail -1 <<<"$out")"; fi
+  local out old
+  case $(state_get k8s_was_on) in
+    0)
+      if out=$(cpadmin site set "$SITE" --no-kubernetes 2>&1); then pass "set --no-kubernetes"; else fail "set --no-kubernetes: $(tail -1 <<<"$out")"; fi
+      ;;
+    1)
+      old=$(state_get k8s_old_endpoint)
+      if [[ -n $old ]] && kv_or_fail site_kv && [[ $(kv endpoint "$SITE_KV") != "$old" ]]; then
+        if out=$(cpadmin site set "$SITE" --k8s-endpoint "$old" 2>&1); then pass "set --k8s-endpoint $old (as before the run)"; else fail "set --k8s-endpoint $old: $(tail -1 <<<"$out")"; fi
+      fi
+      info "$SITE offered Kubernetes before this run; it still does"
+      ;;
+    *) info "the location phase recorded nothing; the site's Kubernetes setting is left as it is" ;;
+  esac
   if [[ $(state_get granted) == 1 ]]; then
     if out=$(cpadmin site revoke "$SITE" --project "$PROJECT" 2>&1); then
       pass "revoked the grant to $PROJECT"
@@ -863,7 +947,9 @@ phase_teardown() {
       fail "revoke: $(tail -1 <<<"$out")"
     fi
   fi
-  if [[ ${K8S_E2E_KEEP_ENABLED:-0} == 1 ]]; then
+  if [[ $(state_get k8s_was_enabled) != 0 ]]; then
+    info "k8s was enabled before this run (or k8s-enable never ran): the service project and the monitor scope stay (k8s disable not run)"
+  elif [[ ${K8S_E2E_KEEP_ENABLED:-0} == 1 ]]; then
     info "K8S_E2E_KEEP_ENABLED=1: the service project and the monitor scope stay (k8s disable not run)"
   else
     if out=$(cpadmin k8s disable 2>&1); then pass "k8s disable"; else fail "k8s disable: $(tail -1 <<<"$out")"; fi
@@ -877,12 +963,15 @@ phase_teardown() {
   fi
   rm -f "$KCFG"
   info "removed $KCFG; the etcd snapshots stay where etcd-snapshot wrote them"
+  info "the Kubernetes rates copied into $SITE's rate file stay"
+  # Only after a clean teardown: a later run records the site afresh.
+  ((FAILS)) || state_del k8s_was_on k8s_old_endpoint grant_existed k8s_was_enabled
 }
 
 # --- main -------------------------------------------------------------------
 
 # The pins decide the versions; without one nothing can be created.
-site_kv || usage_die "m2-checks k8s-site --location $SITE failed; is $SITE a location and the database reachable?"
+site_kv || usage_die "m2-checks k8s-site --location $SITE failed ($(tail -1 "$WORK/checks.err")); is $SITE a location and the database reachable?"
 [[ -z $(kv held "$SITE_KV") ]] || {
   echo "k8s-e2e: refusing: the Kubernetes pins are held: $(kv held "$SITE_KV")" >&2
   exit 2
@@ -914,7 +1003,7 @@ for phase in "${RUN[@]}"; do
   "phase_${phase//-/_}"
   if ((FAILS)); then
     log "== $phase: FAIL ($FAILS failed) after $((SECONDS - t0))s"
-    log "report: $REPORT"
+    never_run
     exit 1
   fi
   if ((PASSES == 0 && ${#NOTES[@]})); then
@@ -933,11 +1022,4 @@ if ((${#SUMMARY[@]})); then
 else
   log "== summary: every phase given passed"
 fi
-log "== never run by this script (NOT RUN, UNVERIFIED):"
-log "  multi-host: a cluster spread over several hosts (ROADMAP M10)"
-log "  3-node control plane: high availability, refused on single-host sites"
-log "  node failure: a node VM or host lost and replaced"
-log "  etcd restore: from a k8s etcd-snapshot file"
-((PUBLIC)) || log "  public endpoint: kubeconfig and Services through the EIPs (K8S_E2E_PUBLIC is unset)"
-[[ -n $UPGRADE_TO ]] || log "  upgrade: only one Kubernetes minor is pinned after $VERSION"
-log "report: $REPORT"
+never_run

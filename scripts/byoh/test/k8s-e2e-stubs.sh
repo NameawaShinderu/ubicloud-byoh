@@ -115,6 +115,51 @@ calls_have "the scale goes through the CLI" "ubi kc byoh-k8s-e2e/k8s-e2e resize-
 calls_have "the snapshot goes to the work dir in the development layout" "admin k8s etcd-snapshot --cluster kc0000000000000000000000c1 --dir $T/work/etcd-snapshots"
 grep -q 'unhandled' "$T/out" && bad "the fake met a command it does not know: $(grep unhandled "$T/out" | head -3)" || ok "the fake knew every command"
 [[ ! -e $T/work/kubeconfig ]] && ok "teardown removes the kubeconfig" || bad "the kubeconfig is left"
+calls_have "the run grants the site it found ungranted" "admin site grant byoh-k8s-e2e --project $PROJECT"
+calls_have "and revokes that grant" "admin site revoke byoh-k8s-e2e --project $PROJECT"
+calls_have "teardown turns Kubernetes off, which the run turned on" "admin site set byoh-k8s-e2e --no-kubernetes"
+calls_have "and disables k8s, which the run enabled" "admin k8s disable"
+report_has "teardown says the copied rates stay" "the Kubernetes rates copied into byoh-k8s-e2e's rate file stay"
+grep -qE '^(k8s_was_on|k8s_old_endpoint|grant_existed|k8s_was_enabled)=' "$T/work/state" && bad "a clean teardown kept the site records: $(cat "$T/work/state")" || ok "a clean teardown forgets the site records"
+grep -qx "nodepools=kn0000000000000000000000n1" "$T/work/state" && ok "the node pool is recorded" || bad "state: $(cat "$T/work/state")"
+
+# A site that had the grant, Kubernetes (endpoint public) and the service
+# project before the run keeps them: teardown undoes only what it did.
+run pre FAKE_PREGRANTED=1 FAKE_PRE_ENABLED=1 FAKE_PRE_ON=public -- all
+rc_is "all phases pass on a site that had Kubernetes already" 0
+report_has "the existing grant is kept" "$PROJECT was granted byoh-k8s-e2e before this run; teardown keeps the grant"
+grep -qF "admin site grant" "$T/fake/calls" && bad "it granted again" || ok "no second grant"
+grep -qF "admin site revoke" "$T/fake/calls" && bad "it revoked a grant it did not make" || ok "no revoke"
+grep -qF -- "--no-kubernetes" "$T/fake/calls" && bad "it turned off Kubernetes the site had before" || ok "Kubernetes stays on"
+report_has "the endpoint mode goes back" "PASS  set --k8s-endpoint public (as before the run)"
+[[ $(cat "$T/fake/endpoint") == public && $(cat "$T/fake/site_k8s") == on ]] && ok "the site is as it was" || bad "site: $(cat "$T/fake/site_k8s") $(cat "$T/fake/endpoint")"
+grep -qF "admin k8s disable" "$T/fake/calls" && bad "it disabled k8s it found enabled" || ok "no k8s disable"
+report_has "teardown says why k8s stays" "k8s was enabled before this run (or k8s-enable never ran)"
+
+# m2-checks failing inside a phase is a FAIL of that phase, with its
+# stderr in the report and the never-run list at the end.
+run checksfail FAKE_CLUSTER_CHECKS_FAIL=1 -- preflight k8s-enable location create show
+rc_is "a failing m2-checks k8s-cluster fails show" 1
+report_has "create carries on without the node pool record" "info  m2-checks k8s-cluster failed right after create"
+report_has "show names the failure" "FAIL  m2-checks k8s-cluster exited 1: ! PG::ConnectionBad: connection to server failed"
+report_has "its stderr is in the report" "  | ! PG::ConnectionBad: connection to server failed"
+report_has "the phase ends with its verdict" "== show: FAIL (1 failed)"
+report_has "the never-run list follows a failure" "== never run by this script (NOT RUN, UNVERIFIED):"
+
+# A command no phase checks failing (upgrade without the kubeconfig
+# phase: no kubeconfig file) is logged as a FAIL by the ERR trap.
+run errtrap -- preflight k8s-enable location create wait-running upgrade
+rc_is "an unexpected error fails the phase" 1
+report_has "the trap names the command" "FAIL  unexpected: line"
+report_has "the phase ends with its verdict" "== upgrade: FAIL (an unexpected error)"
+report_has "the never-run list follows" "  etcd restore:"
+
+# A cluster that never reaches running: its node pool is still recorded,
+# so destroy counts the worker VMs.
+run slow K8S_E2E_CREATE_WAIT=0 -- preflight k8s-enable location create wait-running
+rc_is "a cluster not running in time fails wait-running" 1
+grep -qx "nodepools=kn0000000000000000000000n1" "$T/work/state" && ok "the node pool was recorded at create" || bad "state: $(cat "$T/work/state")"
+calls_have "the next read passes it to m2-checks" "checks k8s-cluster --cluster kc0000000000000000000000c1 --nodepool kn0000000000000000000000n1"
 
 # A packaged control plane: checks through ubicloud-admin run, the
 # snapshot in the state directory, no MANUAL step, the public endpoint.

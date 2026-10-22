@@ -90,6 +90,18 @@ RSpec.describe "scripts/byoh/test/real/k8s-e2e.sh" do # rubocop:disable RSpec/De
     expect(up).to include("port=${K8S_E2E_SERVICE_PORT:-8080}")
   end
 
+  it "reads m2-checks inside a phase only where a failure becomes a FAIL line" do
+    expect(script.scan(/^ +(?:site_kv|cluster_kv)$/)).to eq []
+    expect(script).to include("set -Eeuo pipefail", %(trap 'on_err $? $LINENO "$BASH_COMMAND"' ERR))
+    expect(script[/^on_err\(\) \{.*?^\}$/m]).to include("never_run", 'log "== $phase: FAIL (an unexpected error)')
+  end
+
+  it "undoes in teardown only what the run turned on" do
+    %w[k8s_was_enabled k8s_was_on k8s_old_endpoint grant_existed].each { expect(script).to include("state_once #{it} ") }
+    teardown = script[/^phase_teardown\(\) \{.*?^\}$/m]
+    expect(teardown).to include("case $(state_get k8s_was_on) in", "[[ $(state_get granted) == 1 ]]", "[[ $(state_get k8s_was_enabled) != 0 ]]")
+  end
+
   # These run the script, which needs bash. The alpine test image has
   # none unless the run adds it, so they skip there instead of failing.
   context "when run by bash" do
