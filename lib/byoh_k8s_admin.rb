@@ -40,6 +40,10 @@ class ByohK8sAdmin
   # kubeconfig.
   MONITOR_TYPES = %w[LoadBalancerVmPort KubernetesCluster KubernetesNode].freeze
 
+  # The MONITOR_TYPES disable removes. LoadBalancerVmPort stays: plain
+  # load balancers need it for target health too (OPERATIONS.md §9.1).
+  K8S_ONLY_MONITOR_TYPES = %w[KubernetesCluster KubernetesNode].freeze
+
   ENABLE_FORMATS = %w[text env env-rb].freeze
   DNS_FORMATS = %w[zone json].freeze
 
@@ -94,10 +98,11 @@ class ByohK8sAdmin
       ByohOperatorLog.record(command: "byoh-k8s enable", target_id: project.id, args: {"project" => project.ubid}, result: how)
       [project, how]
     end
+    # Each setting with whether the key already has a value.
     settings = [
-      ["KUBERNETES_SERVICE_PROJECT_ID", project.id],
-      ["KUBERNETES_BYOH_ONLY", Config.kubernetes_byoh_only.nil? ? "true" : Config.kubernetes_byoh_only.to_s],
-      ["MONITOR_RESOURCE_TYPES", monitor_scope_with_k8s.join(",")],
+      ["KUBERNETES_SERVICE_PROJECT_ID", project.id, !Config.kubernetes_service_project_id.nil?],
+      ["KUBERNETES_BYOH_ONLY", Config.kubernetes_byoh_only.nil? ? "true" : Config.kubernetes_byoh_only.to_s, !Config.kubernetes_byoh_only.nil?],
+      ["MONITOR_RESOURCE_TYPES", monitor_scope_with_k8s.join(","), !Config.monitor_resource_types.nil?],
     ]
     @err.puts "#{how} service project #{project.ubid} (#{project.name})"
     if Config.kubernetes_byoh_only == false
@@ -134,21 +139,30 @@ class ByohK8sAdmin
     !DB[:access_tag].where(project_id: project.id).empty?
   end
 
-  # MONITOR_RESOURCE_TYPES with MONITOR_TYPES added; a type already named
-  # with :metrics counts.
+  def monitor_scope
+    (Config.monitor_resource_types || []).map(&:strip).reject(&:empty?)
+  end
+
+  # MONITOR_RESOURCE_TYPES with each of MONITOR_TYPES added that it does
+  # not name plainly: "Type:metrics" turns on metric export only, not the
+  # pulse checks (lib/monitor_scope.rb).
   def monitor_scope_with_k8s
-    current = (Config.monitor_resource_types || []).map(&:strip).reject(&:empty?)
-    current + (MONITOR_TYPES - current.map { it.delete_suffix(MonitorScope::METRICS_SUFFIX) })
+    current = monitor_scope
+    current + (MONITOR_TYPES - current)
   end
 
-  # MONITOR_RESOURCE_TYPES without MONITOR_TYPES.
+  # MONITOR_RESOURCE_TYPES without the plain K8S_ONLY_MONITOR_TYPES; a
+  # "Type:metrics" entry is the operator's own opt-in and stays.
   def monitor_scope_without_k8s
-    (Config.monitor_resource_types || []).map(&:strip).reject { it.empty? || MONITOR_TYPES.include?(it.delete_suffix(MonitorScope::METRICS_SUFFIX)) }
+    monitor_scope - K8S_ONLY_MONITOR_TYPES
   end
 
-  # Prints what to set and to unset: as KEY='value' and "unset KEY" lines
-  # (env, which ubicloud-admin applies to /etc/ubicloud/env), as .env.rb
-  # lines (env-rb, the development layout) or for a reader (text).
+  # Prints what to set ([key, value, already set]) and to unset: as
+  # KEY='value' and "unset KEY" lines (env, which ubicloud-admin applies
+  # to /etc/ubicloud/env), as .env.rb lines (env-rb, the development
+  # layout) or for a reader (text). A key that already has a value gets a
+  # plain assignment in .env.rb, since a "||=" after the line that set it
+  # would change nothing.
   def print_settings(format, set, unset)
     case format
     when "env"
@@ -156,8 +170,8 @@ class ByohK8sAdmin
       unset.each { @out.puts "unset #{it}" }
     when "env-rb"
       unless set.empty?
-        @out.puts "# Add to .env.rb, then restart puma, respirate and bin/monitor:"
-        set.each { |key, value| @out.puts "ENV[#{key.dump}] ||= #{value.to_s.dump}" }
+        @out.puts "# Add to .env.rb (replacing a line that sets the same key), then restart puma, respirate and bin/monitor:"
+        set.each { |key, value, present| @out.puts "ENV[#{key.dump}] #{present ? "=" : "||="} #{value.to_s.dump}" }
       end
       unless unset.empty?
         @out.puts "# Remove from .env.rb, then restart puma, respirate and bin/monitor:"
@@ -186,7 +200,10 @@ class ByohK8sAdmin
     if rest.empty?
       unset << "MONITOR_RESOURCE_TYPES"
     else
-      set << ["MONITOR_RESOURCE_TYPES", rest.join(",")]
+      set << ["MONITOR_RESOURCE_TYPES", rest.join(","), true]
+    end
+    if rest.include?("LoadBalancerVmPort")
+      @err.puts "kept LoadBalancerVmPort in MONITOR_RESOURCE_TYPES: target health of #{LoadBalancer.count} load balancers; remove it yourself if none needs it"
     end
     id = Config.kubernetes_service_project_id
     if (project = id && Project[id])
@@ -222,7 +239,7 @@ class ByohK8sAdmin
       end
 
       scope = Config.monitor_resource_types
-      missing = MONITOR_TYPES - (scope || []).map { it.strip.delete_suffix(MonitorScope::METRICS_SUFFIX) }
+      missing = MONITOR_TYPES - monitor_scope
       lines << if scope.nil?
         ["warn", "MONITOR_RESOURCE_TYPES is unset: load balancer health and the Service and kubeconfig syncs need a monitor scoped to #{MONITOR_TYPES.join(",")} (ubicloud-admin k8s enable)"]
       elsif missing.empty?

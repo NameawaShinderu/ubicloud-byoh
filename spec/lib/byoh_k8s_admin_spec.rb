@@ -84,7 +84,7 @@ RSpec.describe ByohK8sAdmin do
       status, out, err = cli("enable", "--format", "env")
       expect(status).to eq 0
       expect(project.reload.billable).to be false
-      expect(out).to eq "KUBERNETES_SERVICE_PROJECT_ID='#{project.id}'\nKUBERNETES_BYOH_ONLY='false'\nMONITOR_RESOURCE_TYPES='KubernetesNode:metrics,LoadBalancerVmPort,KubernetesCluster'\n"
+      expect(out).to eq "KUBERNETES_SERVICE_PROJECT_ID='#{project.id}'\nKUBERNETES_BYOH_ONLY='false'\nMONITOR_RESOURCE_TYPES='KubernetesNode:metrics,LoadBalancerVmPort,KubernetesCluster,KubernetesNode'\n"
       expect(err).to eq "reused (made it not billable) service project #{project.ubid} (k8s-service)\nnote KUBERNETES_BYOH_ONLY=false is kept, so hetzner-fsn1 and leaseweb-wdc02 stay in the Kubernetes location lists\n"
 
       allow(Config).to receive(:kubernetes_byoh_only).and_return(true)
@@ -110,7 +110,7 @@ RSpec.describe ByohK8sAdmin do
       _, out, = cli("enable", "--format", "env-rb")
       id = service_project.id
       expect(out).to eq <<~OUT
-        # Add to .env.rb, then restart puma, respirate and bin/monitor:
+        # Add to .env.rb (replacing a line that sets the same key), then restart puma, respirate and bin/monitor:
         ENV["KUBERNETES_SERVICE_PROJECT_ID"] ||= "#{id}"
         ENV["KUBERNETES_BYOH_ONLY"] ||= "true"
         ENV["MONITOR_RESOURCE_TYPES"] ||= "LoadBalancerVmPort,KubernetesCluster,KubernetesNode"
@@ -123,12 +123,24 @@ RSpec.describe ByohK8sAdmin do
         Write these into /etc/ubicloud/env and restart the services: ubicloud-admin k8s enable does both.
       OUT
     end
+
+    it "assigns the keys that already have a value in .env.rb, since a ||= after their line changes nothing" do
+      project = Project.create(name: "k8s-service", billable: false)
+      allow(Config).to receive_messages(kubernetes_service_project_id: project.id, kubernetes_byoh_only: true, monitor_resource_types: ["PostgresServer"])
+      _, out, = cli("enable", "--format", "env-rb")
+      expect(out).to eq <<~OUT
+        # Add to .env.rb (replacing a line that sets the same key), then restart puma, respirate and bin/monitor:
+        ENV["KUBERNETES_SERVICE_PROJECT_ID"] = "#{project.id}"
+        ENV["KUBERNETES_BYOH_ONLY"] = "true"
+        ENV["MONITOR_RESOURCE_TYPES"] = "PostgresServer,LoadBalancerVmPort,KubernetesCluster,KubernetesNode"
+      OUT
+    end
   end
 
   describe "disable" do
     it "prints the settings to remove and keeps the project" do
       project = Project.create(name: described_class::PROJECT_NAME, billable: false)
-      allow(Config).to receive_messages(kubernetes_service_project_id: project.id, monitor_resource_types: ["LoadBalancerVmPort", "KubernetesNode:metrics"])
+      allow(Config).to receive_messages(kubernetes_service_project_id: project.id, monitor_resource_types: ["KubernetesCluster", "KubernetesNode"])
       status, out, err = cli("disable", "--format", "env")
       expect(status).to eq 0
       expect(out).to eq "unset KUBERNETES_SERVICE_PROJECT_ID\nunset KUBERNETES_BYOH_ONLY\nunset MONITOR_RESOURCE_TYPES\n"
@@ -136,13 +148,19 @@ RSpec.describe ByohK8sAdmin do
       expect(Project[project.id]).not_to be_nil
     end
 
+    it "keeps LoadBalancerVmPort, which plain load balancers need, and the operator's metric export" do
+      allow(Config).to receive(:monitor_resource_types).and_return(["LoadBalancerVmPort", "KubernetesCluster", "KubernetesNode", "KubernetesNode:metrics"])
+      expect(cli("disable", "--format", "env")).to eq [0, "MONITOR_RESOURCE_TYPES='LoadBalancerVmPort,KubernetesNode:metrics'\nunset KUBERNETES_SERVICE_PROJECT_ID\nunset KUBERNETES_BYOH_ONLY\n",
+        "kept LoadBalancerVmPort in MONITOR_RESOURCE_TYPES: target health of 0 load balancers; remove it yourself if none needs it\n"]
+    end
+
     it "keeps the monitor types of other checks" do
       allow(Config).to receive(:monitor_resource_types).and_return(["KubernetesCluster", "PostgresServer"])
       expect(cli("disable", "--format", "env")).to eq [0, "MONITOR_RESOURCE_TYPES='PostgresServer'\nunset KUBERNETES_SERVICE_PROJECT_ID\nunset KUBERNETES_BYOH_ONLY\n", ""]
       _, out, = cli("disable", "--format", "env-rb")
       expect(out).to eq <<~OUT
-        # Add to .env.rb, then restart puma, respirate and bin/monitor:
-        ENV["MONITOR_RESOURCE_TYPES"] ||= "PostgresServer"
+        # Add to .env.rb (replacing a line that sets the same key), then restart puma, respirate and bin/monitor:
+        ENV["MONITOR_RESOURCE_TYPES"] = "PostgresServer"
         # Remove from .env.rb, then restart puma, respirate and bin/monitor:
         ENV["KUBERNETES_SERVICE_PROJECT_ID"]
         ENV["KUBERNETES_BYOH_ONLY"]
@@ -202,7 +220,7 @@ RSpec.describe ByohK8sAdmin do
         "warn    service project #{project.ubid} is billable; ubicloud-admin k8s enable makes it not billable\n",
         "warn    service project #{project.ubid} has member accounts, who can change every cluster's node VMs\n",
         "warn    KUBERNETES_BYOH_ONLY=false: hetzner-fsn1 and leaseweb-wdc02 are listed too, and clusters there cannot be placed on this install\n",
-        "warn    MONITOR_RESOURCE_TYPES lacks LoadBalancerVmPort, KubernetesCluster, so load balancer health or the Service and kubeconfig syncs do not run (ubicloud-admin k8s enable adds them)\n",
+        "warn    MONITOR_RESOURCE_TYPES lacks LoadBalancerVmPort, KubernetesCluster, KubernetesNode, so load balancer health or the Service and kubeconfig syncs do not run (ubicloud-admin k8s enable adds them)\n",
       ]
     end
 
