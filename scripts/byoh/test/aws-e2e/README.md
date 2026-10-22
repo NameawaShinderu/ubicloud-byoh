@@ -133,8 +133,10 @@ State (instance ids and addresses) is in `var/aws-e2e/<run>/state`.
    `etcd-snapshot`, `billing`, `destroy`, `teardown`. The report is
    `var/k8s-e2e/k8s-e2e-report.txt` on the control plane; its last block
    always lists what the run never covers (multi-host clusters, a 3-node
-   control plane, node failure, etcd restore, and the public endpoint or
-   the upgrade when they could not run).
+   control plane, node failure, etcd restore, the hourly etcd snapshot
+   timer firing, the web UI, the hostname-suffix mode and `k8s dns`, the
+   ULA return route, metrics-server, and the public endpoint or the
+   upgrade when they could not run).
    `scripts/byoh/test/k8s-e2e-stubs.sh` runs the script against a fake
    world (no site, no cluster) to check its flow before the real run.
 9. **Teardown**: `down.sh`; nothing of the run is left.

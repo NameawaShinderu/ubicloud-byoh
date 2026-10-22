@@ -25,7 +25,7 @@ class ByohGateChecks
       pvm-host  --host UBID
       pvm-vm    --vm UBID
       k8s-site  --location NAME
-      k8s-cluster --cluster UBID [--nodepool UBID]...
+      k8s-cluster --cluster UBID [--nodepool UBID]... [--probe]
   USAGE
 
   COMMANDS = %w[location host vm info snapshot compare health pvm-host pvm-vm k8s-site k8s-cluster].freeze
@@ -446,6 +446,8 @@ class ByohGateChecks
       selectable: Option.selectable_kubernetes_versions_for(location).join(","),
       service_project: project&.ubid,
       service_project_billable: project&.billable,
+      node_kernel: ByohK8sPins::NOBLE["kernel"],
+      node_containerd: ByohK8sPins::NOBLE["packages"]["containerd"][0],
       monitor_scope: Array(Config.monitor_resource_types).join(","),
       k8s_rates_missing: missing.map { it.join("/") }.join(","),
       granted: Project.where(Sequel.pg_jsonb_op(:feature_flags).contains(Sequel.pg_jsonb({"visible_locations" => [location.name]}))).order(:id).map(&:ubid).join(","),
@@ -469,17 +471,18 @@ class ByohGateChecks
   # each nodepool ("nodepool=UBID NAME NODE_COUNT VERSION LABEL"), each
   # node ("node=UBID ROLE STATE VM VM_STATE HOST IP4 PUBLIC_IP4", ROLE cp
   # or the nodepool's name, "-" for what is not there), the services load
-  # balancer's VMs, ports and up ports, the open pages of the cluster and
-  # its nodes, and its billing records ("billing=TYPE FAMILY open|closed
+  # balancer's VMs, ports and up ports, the open pages of the cluster, its
+  # nodepools, nodes, node VMs and child strands, and its billing records ("billing=TYPE FAMILY open|closed
   # FROM TO AMOUNT"). A deleted cluster prints exists=0, what of it is
   # left (node VMs named after it or after a --nodepool, its load
   # balancers, subnet and firewalls) and its billing records, which
   # outlive it.
   def cmd_k8s_cluster(argv)
     opts = {nodepools: []}
-    parse(argv, "k8s-cluster --cluster UBID [--nodepool UBID]...") do |o|
+    parse(argv, "k8s-cluster --cluster UBID [--nodepool UBID]... [--probe]") do |o|
       o.on("--cluster UBID", "KubernetesCluster ubid") { opts[:cluster] = it }
       o.on("--nodepool UBID", "Nodepool ubid whose node VMs count as left over once the cluster is deleted") { opts[:nodepools] << it }
+      o.on("--probe", "Also read each node's kernel, containerd and etcd snapshot timer over SSH") { opts[:probe] = true }
     end
     key = opts[:cluster] || raise(Error, "--cluster is required")
     raise Error, "no cluster #{key}" unless key.match?(CLUSTER_UBID)
@@ -489,7 +492,7 @@ class ByohGateChecks
 
     id = UBID.to_uuid(key)
     if (cluster = KubernetesCluster[id])
-      print_k8s_cluster(cluster)
+      print_k8s_cluster(cluster, probe: opts[:probe])
     else
       vm_names = [key, *opts[:nodepools]].map { Sequel.like(:name, "#{it}-%") }
       {
@@ -508,7 +511,13 @@ class ByohGateChecks
     0
   end
 
-  def print_k8s_cluster(cluster)
+  # What --probe reads on a node: its running kernel, the containerd
+  # package's version and whether the etcd snapshot timer is enabled
+  # (absent when the unit is not installed).
+  NODE_FACTS_CMD = "uname -r; dpkg-query -W -f='${Version}\\n' containerd; " \
+    "t=$(systemctl is-enabled ubicloud-etcd-snapshot.timer 2>/dev/null); echo \"${t:-absent}\""
+
+  def print_k8s_cluster(cluster, probe: false)
     lb = cluster.services_lb
     nodes = cluster.all_nodes(eager: {vm: [:vm_host, :assigned_vm_address]})
     node_vm_ids = nodes.map(&:vm_id)
@@ -531,6 +540,7 @@ class ByohGateChecks
       services_lb_ports: lb ? lb.ports.map { "#{it.src_port}:#{it.dst_port}" }.sort.join(",") : "",
       services_lb_up: lb ? lb.active_vm_ports.count : 0,
       node_vm_billing_open: BillingRecord.active.where(resource_id: node_vm_ids).count,
+      node_boot_images: nodes.map { it.vm.boot_image }.uniq.sort.join(","),
     }.each { |k, value| @out.puts "#{k}=#{value}" }
     cluster.nodepools.each do |np|
       @out.puts "nodepool=#{np.ubid} #{np.name} #{np.node_count} #{np.version} #{np.strand.label}"
@@ -541,7 +551,22 @@ class ByohGateChecks
       fields = [node.ubid, roles.fetch(node.kubernetes_nodepool_id, "cp"), node.state, vm.ubid, vm.display_state, vm.vm_host&.ubid, vm.ip4&.to_s, vm.public_ip4&.to_s]
       @out.puts "node=#{fields.map { it || "-" }.join(" ")}"
     end
-    Page.active.where(resource_id: [cluster.id, *nodes.map(&:id)]).order(:created_at, :id).all.each do |page|
+    if probe
+      nodes.each do |node|
+        facts = begin
+          node.vm.sshable.cmd(NODE_FACTS_CMD).split("\n").map(&:strip)
+        rescue => ex
+          ["error", ex.class.name]
+        end
+        @out.puts "node_facts=#{node.ubid} #{facts.join(" ")}"
+      end
+    end
+    # Deadline pages of the provisioning and upgrade strands budded by the
+    # cluster or a nodepool carry the child strand's id; node VM pages the
+    # VM's.
+    owner_ids = [cluster.id, *cluster.nodepools.map(&:id)]
+    child_ids = Strand.where(parent_id: owner_ids).select_map(:id)
+    Page.active.where(resource_id: [*owner_ids, *nodes.map(&:id), *node_vm_ids, *child_ids]).order(:created_at, :id).all.each do |page|
       @out.puts "page=#{page.summary}"
     end
   end

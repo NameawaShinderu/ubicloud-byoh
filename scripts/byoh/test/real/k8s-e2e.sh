@@ -30,12 +30,17 @@
 #   preflight      the site, its host's room, kubectl, the API, the pins
 #   k8s-enable     ubicloud-admin k8s enable: service project, monitor scope
 #   location       rates, set --kubernetes --k8s-endpoint, grant
-#   create         a 3-node control plane is refused on a single-host site;
+#   create         a cluster in eu-central-h1 (hetzner-fsn1) is refused and
+#                  the API lists no upstream location (KUBERNETES_BYOH_ONLY);
+#                  a 3-node control plane is refused on a single-host site;
 #                  ubi kc create with 1 control-plane node and 1 worker
 #   wait-running   the cluster reaches running with every node active
 #   kubeconfig     ubi kc kubeconfig: server, tls-server-name, kubectl works
 #   show           ubi kc show lists the BYOH endpoints
-#   nodes-ready    every node is Ready on the pinned kubelet
+#   nodes-ready    every node is Ready on the pinned kubelet, booted
+#                  ubuntu-noble (the first-boot install), runs the pinned
+#                  kernel and containerd package and has the etcd snapshot
+#                  timer enabled (read over SSH by m2-checks --probe)
 #   deploy         an nginx deployment rolls out
 #   service-lb     a LoadBalancer Service: its ingress addresses are the
 #                  workers', and it answers on each (and on the EIPs with
@@ -46,7 +51,9 @@
 #                  the kubeconfig is re-synced, the volume's data survives
 #   scale          the node pool from 1 to 2 workers: Ready, in the
 #                  services load balancer, answering
-#   etcd-snapshot  ubicloud-admin k8s etcd-snapshot copies a checked snapshot
+#   etcd-snapshot  ubicloud-admin k8s etcd-snapshot copies a checked snapshot;
+#                  on a packaged control plane ubicloud-admin backup now
+#                  archives it as etcd-snapshots.tar.age
 #   billing        the three Kubernetes resource types bill the customer,
 #                  the node VMs bill nothing
 #   destroy        nothing of the cluster is left; its records are closed
@@ -112,6 +119,9 @@
 # RUN), and always with what this run never covers (UNVERIFIED on a
 # real site): clusters spread over several hosts (ROADMAP M10), a 3-node
 # control plane, a node failure and its recovery, an etcd restore, the
+# hourly etcd snapshot timer firing, the web UI, the hostname-suffix
+# endpoint mode and ubicloud-admin k8s dns, the site-wide ULA return
+# route, metrics-server (kubectl top) and the UI's metrics notice, the
 # public endpoint without K8S_E2E_PUBLIC=1, and the upgrade while only
 # one minor is pinned.
 #
@@ -247,6 +257,11 @@ never_run() {
   log "  3-node control plane: high availability, refused on single-host sites"
   log "  node failure: a node VM or host lost and replaced"
   log "  etcd restore: from a k8s etcd-snapshot file"
+  log "  etcd snapshot timer firing: only that it is enabled, not its hourly runs"
+  log "  web UI: the create form, the overview's endpoints, the nodes and charts tabs"
+  log "  hostname suffix: the k8s-hostname-suffix endpoint mode and ubicloud-admin k8s dns"
+  log "  ULA return route: the host and same-site VMs reaching a VM's ULA address"
+  log "  metrics: metrics-server (kubectl top) and the metrics-unavailable notice"
   ((PUBLIC)) || log "  public endpoint: kubeconfig and Services through the EIPs (K8S_E2E_PUBLIC is unset)"
   if [[ -n ${VERSION:-} && -z ${UPGRADE_TO:-} ]]; then log "  upgrade: only one Kubernetes minor is pinned after $VERSION"; fi
   log "report: $REPORT"
@@ -311,6 +326,7 @@ quiet() { "$@" >/dev/null 2>&1; }
 
 # Both are set and equal.
 same() { [[ -n $1 && $1 == "$2" ]]; }
+lacks() { ! grep -Eq -- "$1" <<<"$2"; } # regex text
 
 # ISO 8601 UTC times compare as strings.
 not_before() { [[ -n $1 && -n $2 && ! $1 < $2 ]]; }
@@ -338,9 +354,11 @@ ubicli() { "${UBI_CMD[@]}" "$@"; }
 kc_ref() { echo "$UBI_LOCATION/$CLUSTER"; }
 kc() { "${KUBECTL[@]}" --kubeconfig "$KCFG" --request-timeout=30s "$@"; }
 
-kv() { sed -n "s/^$1=//p" "${2:-$CLUSTER_KV}" | head -1; }
+kv() { sed -n "s/^$1=//p" "${2:-$CLUSTER_KV}" | sed -n 1p; }
 
 site_kv() { checks k8s-site --location "$SITE" >"$SITE_KV" 2>"$WORK/checks.err" </dev/null; }
+# The cluster with each node's facts read over SSH (node_facts= lines).
+probe_kv() { checks k8s-cluster --cluster "$(cluster_ubid)" --probe >"$CLUSTER_KV" 2>"$WORK/checks.err" </dev/null; }
 
 # kv_or_fail site_kv|cluster_kv: inside a phase, m2-checks failing (the
 # database, sudo, an exception) is a FAIL of the phase with its stderr in
@@ -355,8 +373,8 @@ kv_or_fail() {
 }
 
 # The full version a pinned minor installs, from k8s-site's version= lines.
-full_version() { sed -n "s/^version=$1 \([^ ]*\) .*/\1/p" "$SITE_KV" | head -1; }
-upgrade_of() { sed -n "s/^version=$1 [^ ]* \([^ ]*\)$/\1/p" "$SITE_KV" | head -1 | sed 's/^-$//'; }
+full_version() { sed -n "s/^version=$1 \([^ ]*\) .*/\1/p" "$SITE_KV" | sed -n 1p; }
+upgrade_of() { sed -n "s/^version=$1 [^ ]* \([^ ]*\)$/\1/p" "$SITE_KV" | sed -n 1p | sed 's/^-$//'; }
 
 # The rates of a location changed: a packaged control plane restarted its
 # services already; a development one is restarted by hand.
@@ -400,7 +418,7 @@ cp_nodes() { nodes | awk '$2 == "cp"'; }
 # The address customers use for a node: its pool address, or with
 # K8S_E2E_PUBLIC=1 (endpoint public) its public one.
 client_field() { if ((PUBLIC)); then echo 8; else echo 7; fi; }
-nodepool_field() { sed -n "s/^nodepool=[^ ]* $NP_NAME //p" "$CLUSTER_KV" | head -1 | cut -d' ' -f"$1"; }
+nodepool_field() { sed -n "s/^nodepool=[^ ]* $NP_NAME //p" "$CLUSTER_KV" | sed -n 1p | cut -d' ' -f"$1"; }
 
 remember_nodepools() { # adds the node pools in $CLUSTER_KV to those recorded
   local nps
@@ -442,7 +460,7 @@ fetch_kubeconfig() {
     return 1
   fi
 }
-kubeconfig_field() { sed -n "s/^ *$1: //p" "$KCFG" | head -1; }
+kubeconfig_field() { sed -n "s/^ *$1: //p" "$KCFG" | sed -n 1p; }
 
 server_version() {
   kc version -o json 2>/dev/null | awk '/"serverVersion"/ {f = 1} f && /"gitVersion"/ {sub(/.*"gitVersion": *"/, ""); sub(/".*/, ""); print; exit}'
@@ -569,6 +587,16 @@ phase_location() {
 phase_create() {
   local out id
   kv_or_fail site_kv || return 0
+  # KUBERNETES_BYOH_ONLY, as the API applies it: upstream's locations are
+  # refused and not offered.
+  if out=$(ubicli kc "eu-central-h1/$CLUSTER-upstream" create -v "$VERSION" -c 1 -w 1 -z "$WORKER_SIZE" 2>&1); then
+    fail "a cluster in eu-central-h1 (hetzner-fsn1) was accepted (KUBERNETES_BYOH_ONLY)"
+    ubicli kc "eu-central-h1/$CLUSTER-upstream" destroy -f >/dev/null 2>&1 || true
+  else
+    printf '%s\n' "$out" >>"$REPORT"
+    check "a cluster in eu-central-h1 (hetzner-fsn1) is refused" grep -q 'not supported in this location' <<<"$out"
+    check "the API's Kubernetes locations name neither eu-central-h1 nor us-east-a2" lacks 'Available locations:.*(eu-central-h1|us-east-a2)' "$out"
+  fi
   if [[ $(kv single_host "$SITE_KV") == 1 ]]; then
     if out=$(ubicli kc "$UBI_LOCATION/$CLUSTER-ha" create -v "$VERSION" -c 3 -w 1 -z "$WORKER_SIZE" 2>&1); then
       fail "a cluster with 3 control-plane nodes was accepted on a single-host site"
@@ -583,7 +611,7 @@ phase_create() {
     fail "ubi kc create: $(tail -1 <<<"$out")"
     return 0
   fi
-  id=$(grep -oE 'kc[0-9a-z]{24}' <<<"$out" | head -1 || true)
+  id=$(grep -oE 'kc[0-9a-z]{24}' <<<"$out" | sed -n 1p || true)
   if [[ -z $id ]]; then
     fail "ubi kc create printed no cluster id: $out"
     return 0
@@ -640,8 +668,24 @@ phase_show() {
 }
 
 phase_nodes_ready() {
+  local node kernel containerd timer want_kernel want_containerd
   cluster_ubid >/dev/null
   expect_nodes 2 "$FULL_VERSION" || true
+  kv_or_fail site_kv || return 0
+  kv_or_fail probe_kv || return 0
+  want_kernel=$(kv node_kernel "$SITE_KV")
+  want_containerd=$(kv node_containerd "$SITE_KV")
+  check "every node VM booted ubuntu-noble (the first-boot install)" [ "$(kv node_boot_images)" = ubuntu-noble ]
+  check "every node was read over SSH" [ "$(grep -c '^node_facts=' "$CLUSTER_KV")" -eq "$(nodes | wc -l)" ]
+  while read -r node kernel containerd timer; do
+    if [[ $kernel == error ]]; then
+      fail "node $node could not be read over SSH: $containerd"
+      continue
+    fi
+    check "node $node runs the pinned kernel $want_kernel ($kernel)" same "$kernel" "$want_kernel"
+    check "node $node runs the pinned containerd $want_containerd ($containerd)" same "$containerd" "$want_containerd"
+    check "node $node has ubicloud-etcd-snapshot.timer enabled ($timer)" same "$timer" enabled
+  done < <(sed -n 's/^node_facts=//p' "$CLUSTER_KV")
 }
 
 phase_deploy() {
@@ -792,7 +836,7 @@ phase_upgrade() {
   fi
   cluster_ubid >/dev/null
   kv_or_fail cluster_kv || return 0
-  old_cp=$(cp_nodes | awk '{print $4}' | head -1)
+  old_cp=$(cp_nodes | awk '{print $4}' | sed -n 1p)
   old_workers=$(workers | awk '{print $4}' | paste -sd, -)
   old_server=$(kubeconfig_field server)
   kc_request upgrade || return 0
@@ -885,6 +929,21 @@ phase_etcd_snapshot() {
   # shellcheck disable=SC2016 # expanded by the inner sh
   check "the snapshot matches its .sha256" as_root sh -c 'cd "$(dirname "$1")" && sha256sum -c --quiet "$(basename "$1").sha256"' _ "$path"
   info "the snapshot holds every Secret of the cluster; delete it once done (etcd restore is not tested)"
+  if ((PACKAGED == 0)); then
+    skip "ubicloud-admin backup now archiving the pulled snapshots (development layout)"
+    return 0
+  fi
+  local dir
+  if ! out=$(cpadmin backup now 2>&1); then
+    printf '%s\n' "$out" >>"$REPORT"
+    fail "ubicloud-admin backup now: $(tail -1 <<<"$out")"
+    return 0
+  fi
+  printf '%s\n' "$out" >>"$REPORT"
+  dir=$(sed -n 's|.*backup: \(/[^ ]*\) (.*|\1|p' <<<"$out" | sed -n 1p)
+  check "backup now archived the snapshots ($dir/etcd-snapshots.tar.age)" as_root test -s "$dir/etcd-snapshots.tar.age"
+  check "its manifest lists them" as_root grep -q '"etcd-snapshots.tar.age"' "$dir/manifest.json"
+  info "backup now left $dir; ubicloud-admin backup prune removes old backups"
 }
 
 billing_lines() { grep -c "^billing=$1 standard $2 " "$CLUSTER_KV" || true; }
@@ -899,7 +958,7 @@ phase_billing() {
   check "one open KubernetesWorkerVCpu record per worker ($n)" [ "$(billing_lines KubernetesWorkerVCpu open)" -eq "$n" ]
   check "one open KubernetesWorkerStorage record per worker ($n)" [ "$(billing_lines KubernetesWorkerStorage open)" -eq "$n" ]
   check "the node VMs bill nothing of their own (service project)" [ "$(kv node_vm_billing_open)" = 0 ]
-  first=$(sed -n 's/^billing=[^ ]* [^ ]* [^ ]* \([^ ]*\) .*/\1/p' "$CLUSTER_KV" | sort | head -1)
+  first=$(sed -n 's/^billing=[^ ]* [^ ]* [^ ]* \([^ ]*\) .*/\1/p' "$CLUSTER_KV" | sort | sed -n 1p)
   check "billing began after the create request ($first, created $(state_get created))" not_before "$first" "$(state_get created)"
 }
 

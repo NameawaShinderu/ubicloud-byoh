@@ -15,7 +15,9 @@
 # FAKE_BILLING_VM=1 bills a node VM; FAKE_LEFTOVER_LB=1 leaves a load
 # balancer behind a deleted cluster; FAKE_NO_MONITOR=1 runs no bin/monitor;
 # FAKE_BUSY=N refuses the first N resize-nodepool requests as not ready;
-# FAKE_CLUSTER_CHECKS_FAIL=1 makes every m2-checks k8s-cluster fail.
+# FAKE_CLUSTER_CHECKS_FAIL=1 makes every m2-checks k8s-cluster fail;
+# FAKE_STOCK_KERNEL=1 has the nodes on the boot image's kernel;
+# FAKE_UPSTREAM_ACCEPTED=1 accepts a cluster in eu-central-h1.
 # The site before the run: FAKE_PRE_ENABLED=1 has the service project set,
 # FAKE_PRE_ON=pool|public offers Kubernetes with that endpoint already,
 # FAKE_PREGRANTED=1 has the project's grant.
@@ -172,6 +174,7 @@ services_lb_vms=$(tr , '\n' <<<"${vms%,}" | sort | paste -sd, -)
 services_lb_ports=$ports
 services_lb_up=1
 node_vm_billing_open=${FAKE_BILLING_VM:-0}
+node_boot_images=$([[ -n $cp ]] && echo ubuntu-noble)
 nodepool=$NP_ID $NP_NAME $(get np_count) $(get np_version) $(get np_label)
 EOF
   if [[ -n $cp ]]; then
@@ -181,6 +184,13 @@ EOF
   while read -r node vm ip pub; do
     [[ -n $node ]] && echo "node=$node $NP_NAME active $vm running $HOST $ip $pub"
   done < <(worker_lines)
+  if [[ ${4:-} == --probe ]]; then
+    local kernel=6.8.0-147-generic
+    [[ ${FAKE_STOCK_KERNEL:-0} == 0 ]] || kernel=6.8.0-31-generic
+    { [[ -z $cp ]] || echo "$cp"; worker_lines; } | while read -r node _; do
+      echo "node_facts=$node $kernel 2.2.1-0ubuntu1~24.04.3 enabled"
+    done
+  fi
   billing
 }
 
@@ -201,6 +211,8 @@ checks_site() {
   echo "selectable=$pinned"
   echo "service_project=$(has enabled && echo $PROJECT_SVC)"
   echo "service_project_billable=$(has enabled && echo false)"
+  echo "node_kernel=6.8.0-147-generic"
+  echo "node_containerd=2.2.1-0ubuntu1~24.04.3"
   echo "monitor_scope=$(has enabled && echo LoadBalancerVmPort,KubernetesCluster,KubernetesNode)"
   echo "k8s_rates_missing=$(has rates || echo KubernetesControlPlaneVCpu/standard)"
   echo "granted=$(has granted && echo pj0000000000000000000000cu)"
@@ -269,6 +281,13 @@ cmd_admin() {
       echo "pulled 19 bytes from $cluster-aaaaa" >&2
       echo "$dir/$cluster/$name"
       ;;
+    "backup now")
+      local dir=$F/backups/20261022T120000Z
+      mkdir -p "$dir"
+      echo age >"$dir/etcd-snapshots.tar.age"
+      echo '{"etcd_snapshots": {"file": "etcd-snapshots.tar.age"}}' >"$dir/manifest.json"
+      echo "ok      backup: $dir (1.0M)"
+      ;;
     "site rates")
       if has rates; then echo "Wrote 0 rates copied from hetzner-fsn1"; else
         touch "$F/rates"
@@ -324,6 +343,13 @@ cmd_ubi() {
   local ref=$2 verb=$3
   case $verb in
     create)
+      if [[ $ref == eu-central-h1/* ]]; then
+        if [[ ${FAKE_UPSTREAM_ACCEPTED:-0} == 1 ]]; then echo "Kubernetes cluster created with id: kc0000000000000000000000up" && return; fi
+        echo "! Unexpected response status: 400"
+        echo "Details: Validation failed for following fields: location"
+        echo "  location: Kubernetes clusters are not supported in this location. Available locations: $SITE"
+        exit 1
+      fi
       if [[ $ref == */k8s-e2e-ha ]]; then
         if [[ ${FAKE_HA_ACCEPTED:-0} == 1 ]]; then echo "Kubernetes cluster created with id: kc0000000000000000000000ha" && return; fi
         echo "! Unexpected response status: 400"
@@ -387,6 +413,7 @@ EOF
       echo "Resized nodepool $4 to $5 nodes."
       ;;
     destroy)
+      if [[ $ref == eu-central-h1/* ]]; then echo "Kubernetes cluster, if it exists, is now scheduled for destruction" && return; fi
       # A destroy that leaves something behind is seen at the first poll.
       if [[ ${FAKE_LEFTOVER_LB:-0} == 1 ]]; then put destroying 0; else put destroying 2; fi
       echo "Kubernetes cluster, if it exists, is now scheduled for destruction"

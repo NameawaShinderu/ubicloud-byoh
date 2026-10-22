@@ -654,6 +654,8 @@ RSpec.describe ByohGateChecks do
         selectable=v1.37,v1.36
         service_project=
         service_project_billable=
+        node_kernel=#{ByohK8sPins::NOBLE["kernel"]}
+        node_containerd=#{ByohK8sPins::NOBLE["packages"]["containerd"][0]}
         monitor_scope=
         k8s_rates_missing=KubernetesControlPlaneVCpu/standard,KubernetesControlPlaneVCpu/burstable,KubernetesWorkerVCpu/standard,KubernetesWorkerVCpu/burstable,KubernetesWorkerStorage/standard
         granted=
@@ -682,6 +684,8 @@ RSpec.describe ByohGateChecks do
         selectable=v1.37,v1.36
         service_project=#{service_project.ubid}
         service_project_billable=false
+        node_kernel=#{ByohK8sPins::NOBLE["kernel"]}
+        node_containerd=#{ByohK8sPins::NOBLE["packages"]["containerd"][0]}
         monitor_scope=LoadBalancerVmPort,KubernetesCluster
         k8s_rates_missing=KubernetesWorkerStorage/standard
         granted=#{customer_project.ubid}
@@ -748,6 +752,7 @@ RSpec.describe ByohGateChecks do
           services_lb_ports=
           services_lb_up=0
           node_vm_billing_open=0
+          node_boot_images=
           nodepool=#{nodepool.ubid} e2e-np 1 v1.36 start
         OUT
       end
@@ -769,6 +774,13 @@ RSpec.describe ByohGateChecks do
         Prog::PageNexus.assemble("#{worker.ubid} failed its first-boot install", ["ByohK8sNodeInstall", worker.ubid], worker.ubid, resource_id: worker.id)
         Prog::PageNexus.assemble("#{cluster.ubid} keeps its nodes on one host", ["ByohK8sClusterHost", cluster.ubid], cluster.ubid, resource_id: cluster.id)
         Page.from_tag_parts("ByohK8sClusterHost", cluster.ubid).update(created_at: Time.now + 1)
+        child = Strand.create(prog: "Kubernetes::ProvisionKubernetesNode", label: "wait_node_install", parent_id: nodepool.id)
+        Prog::PageNexus.assemble("#{child.ubid} has an expired deadline!", ["Deadline", child.id], child.ubid, resource_id: child.id)
+        Page.from_tag_parts("Deadline", child.id).update(created_at: Time.now + 2)
+        Prog::PageNexus.assemble("#{worker.vm.ubid} is unreachable", ["VmUnreachable", worker.vm.id], worker.vm.ubid, resource_id: worker.vm.id)
+        Page.from_tag_parts("VmUnreachable", worker.vm.id).update(created_at: Time.now + 3)
+        other = Strand.create(prog: "Kubernetes::ProvisionKubernetesNode", label: "wait_node_install")
+        Prog::PageNexus.assemble("unrelated strand", ["Deadline", other.id], other.ubid, resource_id: other.id)
         billing("KubernetesControlPlaneVCpu", 2, "2026-10-02 00:00:00+00")
         billing("KubernetesWorkerVCpu", 2, "2026-10-01 00:00:00+00", "2026-10-01 01:00:00+00")
         BillingRecord.create(project_id: service_project.id, resource_id: worker.vm.id, resource_name: worker.name, amount: 2,
@@ -793,15 +805,38 @@ RSpec.describe ByohGateChecks do
           services_lb_ports=8080:30080
           services_lb_up=1
           node_vm_billing_open=1
+          node_boot_images=#{cp.vm.boot_image}
           nodepool=#{nodepool.ubid} e2e-np 1 v1.36 wait
           node=#{cp.ubid} cp active #{cp.vm.ubid} running #{k8s_host.ubid} 10.98.1.140 10.98.1.140
           node=#{worker.ubid} e2e-np active #{worker.vm.ubid} running #{k8s_host.ubid} 10.98.1.141 8.8.8.41
           node=#{bare.ubid} e2e-np draining #{bare.vm.ubid} running - - -
           page=#{worker.ubid} failed its first-boot install
           page=#{cluster.ubid} keeps its nodes on one host
+          page=#{child.ubid} has an expired deadline!
+          page=#{worker.vm.ubid} is unreachable
           billing=KubernetesWorkerVCpu standard closed 2026-10-01T00:00:00Z 2026-10-01T01:00:00Z 2
           billing=KubernetesControlPlaneVCpu standard open 2026-10-02T00:00:00Z - 2
         OUT
+      end
+
+      it "reads each node's kernel, containerd and etcd snapshot timer with --probe" do
+        nodepool
+        cp = node("#{cluster.ubid}-aaaaa", ip: "10.98.1.140")
+        worker = node("#{nodepool.ubid}-bbbbb", pool: nodepool, ip: "10.98.1.141")
+        cp_ssh = Sshable.create_with_id(cp.vm, host: "10.98.1.140")
+        worker_ssh = Sshable.create_with_id(worker.vm, host: "10.98.1.141")
+        expect(cp_ssh).to receive(:_cmd).with(described_class::NODE_FACTS_CMD).and_return("6.8.0-147-generic\n2.2.1-0ubuntu1~24.04.3\nenabled\n")
+        expect(worker_ssh).to receive(:_cmd).and_raise(Errno::ECONNREFUSED)
+        allow(KubernetesCluster).to receive(:[]).and_call_original
+        allow(KubernetesCluster).to receive(:[]).with(cluster.id).and_return(cluster)
+        allow(cluster).to receive(:all_nodes).and_return([cp, worker])
+        allow(cp.vm).to receive(:sshable).and_return(cp_ssh)
+        allow(worker.vm).to receive(:sshable).and_return(worker_ssh)
+
+        out = cli("k8s-cluster", "--cluster", cluster.ubid, "--probe")[1]
+        expect(out).to include "node_facts=#{cp.ubid} 6.8.0-147-generic 2.2.1-0ubuntu1~24.04.3 enabled\n"
+        expect(out).to include "node_facts=#{worker.ubid} error Errno::ECONNREFUSED\n"
+        expect(cli("k8s-cluster", "--cluster", cluster.ubid)[1]).not_to include "node_facts="
       end
 
       it "prints what a deleted cluster left behind and its billing records" do

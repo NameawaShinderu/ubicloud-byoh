@@ -2,7 +2,7 @@
 
 Upstream Ubicloud's managed Kubernetes runs on BYOH sites that opt in. It includes clusters, node pools, a downloadable kubeconfig, a services load balancer, the `ubicloud-standard` storage class, upgrades and deletion, from the web UI, the API and the `ubi` CLI. Phase 1 covers KVM-tier hosts only. This page is the operator and customer guide (branch `k8s-byoh`).
 
-**Status: UNVERIFIED.** Nothing on this page has run on a real site yet. The code is covered by specs, and the shell scripts were checked with stub harnesses. Every runtime statement stays UNVERIFIED until the real-run script `scripts/byoh/test/real/k8s-e2e.sh` passes on AWS (§16).
+**Status: UNVERIFIED.** Nothing on this page has run on a real site yet. The code is covered by specs, and the shell scripts were checked with stub harnesses. A pass of the real-run script `scripts/byoh/test/real/k8s-e2e.sh` on AWS (§16) verifies only what its phases check; everything its report lists as never run stays UNVERIFIED after that pass, including the web UI, the hostname-suffix mode and `ubicloud-admin k8s dns`, the hourly etcd snapshot timer firing, the ULA return route, metrics-server, multi-host clusters and high availability.
 
 | § | Section | For |
 |---|---|---|
@@ -248,6 +248,8 @@ What the install does, in order:
 5. It sets up containerd with `SystemdCgroup = true`, pulls kubeadm's images for the pinned patch, and installs node-exporter and Prometheus (both sha256-checked, from upstream's recipe).
 6. It disables `unattended-upgrades`.
 7. The node restarts once into the pinned kernel. It needs that kernel's `linux-modules-extra`, which the archive no longer has for the boot image's kernel.
+
+The first control-plane node's `kubeadm init` gets the pinned patch as `kubernetesVersion`, so kubeadm never resolves its `stable-1` label on dl.k8s.io and cannot start a newer, unpinned patch. An upgrade runs `kubeadm upgrade apply` with the installed kubeadm's own version, which is the pinned one.
 
 Transitive dependencies (runc, conntrack, ...) come unpinned from the signed Ubuntu archive. A failed install pages `ByohK8sNodeInstall` and is retried with the pins as they are then.
 
@@ -562,8 +564,9 @@ Both need their own real-machine gate before any site offers them.
 - **Where.** It runs on the control plane, against a site with a `kvm` host at `accepting` and at least four free public or nat addresses.
 - **Machines.** `scripts/byoh/test/aws-e2e` launches such a host as the opt-in role `k8s`: an m8i.4xlarge with nested KVM and five secondary IPs, each with an EIP.
 - **Phases.** In order: preflight, k8s-enable, location, create, wait-running, kubeconfig, show, nodes-ready, deploy, service-lb, pvc, upgrade, scale, etcd-snapshot, billing, destroy and teardown.
+- **What it checks beyond the cluster's life.** `KUBERNETES_BYOH_ONLY` as the API applies it (a cluster in eu-central-h1 is refused, and no upstream location is offered); that every node booted `ubuntu-noble`, runs the pinned kernel and containerd package and has `ubicloud-etcd-snapshot.timer` enabled (read over SSH by `m2-checks k8s-cluster --probe`); the apiserver's version against the pinned patch; and, on a packaged control plane, that `ubicloud-admin backup now` archives the pulled snapshot as `etcd-snapshots.tar.age`.
 - **Report.** `var/k8s-e2e/k8s-e2e-report.txt`.
-- **Never covered.** The report always ends with what the script never covers: multi-host clusters, a 3-node control plane, a node failure, an etcd restore, the public endpoint without `K8S_E2E_PUBLIC=1`, and the upgrade while only one minor is pinned.
+- **Never covered.** The report always ends with what the script never covers: multi-host clusters, a 3-node control plane, a node failure, an etcd restore, the hourly snapshot timer firing, the web UI, the hostname-suffix mode and `ubicloud-admin k8s dns`, the ULA return route, metrics-server (`kubectl top`) and the metrics notice, the public endpoint without `K8S_E2E_PUBLIC=1`, and the upgrade while only one minor is pinned.
 
 ```bash
 BYOH_REAL_E2E=1 K8S_E2E_SITE=byoh-site1 K8S_E2E_PROJECT=pj... \

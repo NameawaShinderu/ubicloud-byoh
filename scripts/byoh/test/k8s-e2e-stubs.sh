@@ -82,6 +82,15 @@ for p in preflight k8s-enable location create wait-running kubeconfig show nodes
   report_has "phase $p passed" "== $p: PASS"
 done
 report_has "it creates the oldest minor with a pinned upgrade" "cluster k8s-e2e (v1.36)"
+report_has "upstream's location is refused" "PASS  a cluster in eu-central-h1 (hetzner-fsn1) is refused"
+report_has "and not offered" "PASS  the API's Kubernetes locations name neither eu-central-h1 nor us-east-a2"
+report_has "the nodes took the first-boot path" "PASS  every node VM booted ubuntu-noble (the first-boot install)"
+report_has "every node was probed" "PASS  every node was read over SSH"
+report_has "the pinned kernel" "runs the pinned kernel 6.8.0-147-generic (6.8.0-147-generic)"
+report_has "the pinned containerd" "runs the pinned containerd 2.2.1-0ubuntu1~24.04.3"
+report_has "the etcd snapshot timer" "has ubicloud-etcd-snapshot.timer enabled (enabled)"
+report_has "backup is not run in the development layout" "SKIP  ubicloud-admin backup now archiving the pulled snapshots (development layout)"
+calls_have "nodes-ready probes the nodes" "checks k8s-cluster --cluster kc0000000000000000000000c1 --probe"
 report_has "the 3-node control plane is refused" "PASS  a cluster with 3 control-plane nodes is refused on a single-host site"
 report_has "the development layout asks for the .env.rb lines" "MANUAL add the lines k8s enable printed"
 report_has "a rates copy asks for a restart" "MANUAL restart puma, respirate and bin/monitor (tmux) so that they load the new rates"
@@ -107,7 +116,8 @@ report_has "records are closed" "PASS  every billing record is closed"
 report_has "teardown turns the service off" "PASS  k8s status: the service project setting is gone"
 report_has "the summary lists the public skip" "  service-lb: NOT RUN: the Service through the workers' public addresses"
 report_has "the run always lists what it never covers" "== never run by this script (NOT RUN, UNVERIFIED):"
-for item in "  multi-host:" "  3-node control plane:" "  node failure:" "  etcd restore:" "  public endpoint:"; do
+for item in "  multi-host:" "  3-node control plane:" "  node failure:" "  etcd restore:" "  etcd snapshot timer firing:" "  web UI:" \
+  "  hostname suffix:" "  ULA return route:" "  metrics:" "  public endpoint:"; do
   report_has "the never-run list names${item%:}" "$item"
 done
 report_lacks "the upgrade ran, so it is not in the never-run list" "  upgrade: only one Kubernetes minor"
@@ -168,6 +178,9 @@ rc_is "all phases pass on a packaged layout with K8S_E2E_PUBLIC=1" 0
 calls_have "checks run through ubicloud-admin run" "admin run m2-checks k8s-site --location byoh-k8s-e2e"
 calls_have "the snapshot takes no --dir" "admin k8s etcd-snapshot --cluster kc0000000000000000000000c1"
 report_lacks "no MANUAL step" "MANUAL"
+calls_have "backup now runs" "admin backup now"
+report_has "the backup holds the snapshots" "PASS  backup now archived the snapshots ($T/fake/backups/20261022T120000Z/etcd-snapshots.tar.age)"
+report_has "its manifest lists them" "PASS  its manifest lists them"
 report_has "the endpoint is public" "PASS  set --kubernetes --k8s-endpoint public"
 report_has "the kubeconfig names the public address" "PASS  the kubeconfig names the apiserver at https://3.6.0.11:443"
 report_has "the Service answers on the EIP" "PASS  the Service answers at 3.6.0.12:8080 (public address)"
@@ -195,6 +208,15 @@ run ha FAKE_HA_ACCEPTED=1 -- preflight k8s-enable location create wait-running
 rc_is "an accepted 3-node control plane fails create" 1
 report_has "create names it" "FAIL  a cluster with 3 control-plane nodes was accepted on a single-host site"
 grep -q '== wait-running' "$T/work/k8s-e2e-report.txt" && bad "wait-running ran after a failed phase" || ok "no phase runs after a failure"
+
+run stock FAKE_STOCK_KERNEL=1 -- preflight k8s-enable location create wait-running kubeconfig nodes-ready
+rc_is "nodes on another kernel fail nodes-ready" 1
+report_has "nodes-ready names it" "FAIL  node kd000000000000000000000001 runs the pinned kernel 6.8.0-147-generic (6.8.0-31-generic)"
+
+run upstream FAKE_UPSTREAM_ACCEPTED=1 -- preflight k8s-enable location create
+rc_is "an accepted cluster in eu-central-h1 fails create" 1
+report_has "create names it" "FAIL  a cluster in eu-central-h1 (hetzner-fsn1) was accepted (KUBERNETES_BYOH_ONLY)"
+calls_have "and deletes it" "ubi kc eu-central-h1/k8s-e2e-upstream destroy -f"
 
 run ingress FAKE_NO_INGRESS=1 K8S_E2E_WAIT=0 -- preflight k8s-enable location create wait-running kubeconfig deploy service-lb
 rc_is "a Service without ingress fails service-lb" 1

@@ -433,7 +433,7 @@ The full procedure is in `CLAUDE.md` §8 (M1) and [VERIFY.md](VERIFY.md) §3.2 L
 
 ## 9. Managed Kubernetes
 
-Managed Kubernetes is on branch `k8s-byoh`. The operator and customer guide is [KUBERNETES.md](KUBERNETES.md). Every row here is derived from the code; nothing has run on a real site (UNVERIFIED until `scripts/byoh/test/real/k8s-e2e.sh` passes on AWS).
+Managed Kubernetes is on branch `k8s-byoh`. The operator and customer guide is [KUBERNETES.md](KUBERNETES.md). Every row here is derived from the code; nothing has run on a real site (UNVERIFIED; a pass of `scripts/byoh/test/real/k8s-e2e.sh` on AWS verifies only what its phases check, KUBERNETES.md §16).
 
 **First look.**
 - `sudo ubicloud-admin k8s status` covers the service project, the monitor scope and each site's warnings.
