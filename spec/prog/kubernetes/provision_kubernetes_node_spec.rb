@@ -623,6 +623,22 @@ RSpec.describe Prog::Kubernetes::ProvisionKubernetesNode do
         expect(prog.strand.stack.first).not_to have_key "no_bundler_install"
       end
 
+      it "gives a first-boot node a longer deadline than upstream's 20 minutes" do
+        expect { prog.start }.to hop("create_node")
+        expect { prog.create_node }.to hop("bootstrap_rhizome")
+        frame = prog.strand.stack.first
+        expect(frame["deadline_target"]).to be_nil
+        expect(Time.new(frame["deadline_at"])).to be_within(60).of(Time.now + 45 * 60)
+      end
+
+      it "keeps upstream's deadline for a node that boots a machine image" do
+        metal = create_machine_image_version_metal(name: "kubernetes-#{version.tr(".", "_")}", location_id: byoh_location.id)
+        refresh_frame(prog, new_values: {"machine_image_version_id" => metal.id})
+        expect { prog.start }.to hop("create_node")
+        expect { prog.create_node }.to hop("bootstrap_rhizome")
+        expect(Time.new(prog.strand.stack.first["deadline_at"])).to be_within(60).of(Time.now + 20 * 60)
+      end
+
       it "also boots ubuntu-noble when the machine image service has no ready image" do
         kubernetes_cluster.update(target_node_storage_size_gib: nil)
         allow(Config).to receive(:machine_images_service_project_id).and_return(Project.create(name: "mi").id)
@@ -748,8 +764,9 @@ RSpec.describe Prog::Kubernetes::ProvisionKubernetesNode do
         it "restarts the node into the pinned kernel" do
           expect(sshable).to receive(:d_check).and_return("Succeeded")
           expect(sshable).to receive(:d_clean).with("byoh_k8s_node_install")
-          expect(sshable).to receive(:_cmd).with("uname -r").and_return("6.8.0-59-generic\n")
-          expect(sshable).to receive(:_cmd).with("cat /proc/sys/kernel/random/boot_id").and_return("boot-1\n")
+          expect(sshable).to receive(:_cmd).with("uname -r").and_return("6.8.0-59-generic\n").ordered
+          expect(sshable).to receive(:_cmd).with("sudo sync").ordered
+          expect(sshable).to receive(:_cmd).with("cat /proc/sys/kernel/random/boot_id").and_return("boot-1\n").ordered
           expect { prog.install_node_packages }.to hop("wait_node_reboot")
           expect(prog.vm.restart_set?).to be true
           expect(prog.strand.stack.first["node_boot_id"]).to eq "boot-1"
@@ -770,10 +787,30 @@ RSpec.describe Prog::Kubernetes::ProvisionKubernetesNode do
           expect { prog.wait_node_reboot }.to nap(5)
         end
 
-        it "enables the node services after the reboot" do
+        it "enables the node services after the reboot into the pinned kernel" do
+          Prog::PageNexus.assemble("existing", ["ByohK8sNodeInstall", prog.node.ubid], prog.node.ubid, resource_id: prog.node.id)
           expect(sshable).to receive(:available?).and_return(true)
           expect(sshable).to receive(:_cmd).with("cat /proc/sys/kernel/random/boot_id").and_return("boot-2\n")
+          expect(sshable).to receive(:_cmd).with("uname -r").and_return("#{ByohK8sPins::NOBLE["kernel"]}\n")
           expect { prog.wait_node_reboot }.to hop("enable_node_services")
+          expect(Page.from_tag_parts("ByohK8sNodeInstall", prog.node.ubid).resolve_set?).to be true
+        end
+
+        it "enables the node services after the reboot when nothing paged" do
+          expect(sshable).to receive(:available?).and_return(true)
+          expect(sshable).to receive(:_cmd).with("cat /proc/sys/kernel/random/boot_id").and_return("boot-2\n")
+          expect(sshable).to receive(:_cmd).with("uname -r").and_return("#{ByohK8sPins::NOBLE["kernel"]}\n")
+          expect { prog.wait_node_reboot }.to hop("enable_node_services")
+        end
+
+        it "pages and waits when the node came back on another kernel" do
+          expect(sshable).to receive(:available?).and_return(true)
+          expect(sshable).to receive(:_cmd).with("cat /proc/sys/kernel/random/boot_id").and_return("boot-2\n")
+          expect(sshable).to receive(:_cmd).with("uname -r").and_return("6.8.0-59-generic\n")
+          expect { prog.wait_node_reboot }.to nap(60)
+          page = Page.from_tag_parts("ByohK8sNodeInstall", prog.node.ubid)
+          expect(page.summary).to eq "kubernetes node #{prog.node.ubid} booted kernel 6.8.0-59-generic, not the pinned #{ByohK8sPins::NOBLE["kernel"]}"
+          expect(page.resource_id).to eq prog.node.id
         end
       end
 

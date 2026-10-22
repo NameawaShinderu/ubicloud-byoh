@@ -76,6 +76,9 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
       unless mi_version_id
         boot_image = "ubuntu-noble"
         self.first_boot_install = true
+        # Package upgrades, the pinned install, kubeadm's image pull and
+        # a restart come before upstream's init or join.
+        register_deadline(nil, 45 * 60, allow_extension: true)
       end
     end
 
@@ -178,6 +181,9 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
       vm.sshable.d_clean(NODE_INSTALL_UNIT)
       hop_enable_node_services if vm.sshable.cmd("uname -r").strip == install_spec["kernel"]
 
+      # The restart kills the guest without a shutdown, so the new kernel,
+      # initrd and grub.cfg must be on disk first.
+      vm.sshable.cmd("sudo sync")
       self.node_boot_id = vm.sshable.cmd("cat /proc/sys/kernel/random/boot_id").strip
       vm.incr_restart
       hop_wait_node_reboot
@@ -208,11 +214,26 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
     ByohK8sPins.install_spec((kubernetes_nodepool || kubernetes_cluster).version)
   end
 
-  # Into the pinned kernel, once.
+  # Into the pinned kernel, once. A node that came back on another
+  # kernel lacks the pinned linux-modules-extra, so it pages and waits
+  # until it boots the pinned one (an operator reboot is checked again).
   label def wait_node_reboot
     nap 5 unless vm.sshable.available?
     nap 5 if vm.sshable.cmd("cat /proc/sys/kernel/random/boot_id").strip == node_boot_id
 
+    kernel = install_spec["kernel"]
+    running = vm.sshable.cmd("uname -r").strip
+    unless running == kernel
+      Prog::PageNexus.assemble(
+        "kubernetes node #{node.ubid} booted kernel #{running}, not the pinned #{kernel}",
+        ["ByohK8sNodeInstall", node.ubid],
+        node.ubid,
+        resource_id: node.id,
+      )
+      nap 60
+    end
+
+    Page.from_tag_parts("ByohK8sNodeInstall", node.ubid)&.incr_resolve
     hop_enable_node_services
   end
 
