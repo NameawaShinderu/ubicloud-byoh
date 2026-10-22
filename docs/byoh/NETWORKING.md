@@ -272,7 +272,11 @@ Fix for the remaining rows: one shared NAT generator used by `vm_setup.rb` and `
 > without those two lines. After a VM joins or leaves a load balancer,
 > its dnsmasq can no longer forward over IPv4. Hosts with IPv6 egress
 > hide this because dnsmasq also has IPv6 upstreams; a host without
-> IPv6 egress loses guest DNS until the VM is recreated. Suggested fix:
+> IPv6 egress loses guest DNS until the VM is recreated or its host
+> reboots (both rewrite the netns nat table through `setup_networking`:
+> after a reboot, `start_after_host_reboot` runs `setup-vm
+> recreate-unpersisted`), and loses it again on the next load balancer
+> update. Suggested fix:
 > append the same two lines in the templates' postrouting chain when the
 > VM has its own IPv4 (the fork's change is `basic_nat4_rules` +
 > `byoh_dns_snat4`, gated on its own hosts).
