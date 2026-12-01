@@ -882,7 +882,7 @@ RSpec.describe Prog::Vm::HostNexus do
     it "creates vm_host_cpu rows for the online cpus a BYOH host reports" do
       cpu_numbers = [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15]
       Strand.create(parent_id: st.id, prog: "LearnCpu", label: "start", exitval: {"arch" => "x64", "total_sockets" => 1, "total_dies" => 1, "total_cores" => 7, "total_cpus" => 14, "cpu_numa_nodes" => [0] * 7 + [1] * 7, "cpu_numbers" => cpu_numbers, "cpu_cores" => [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6]})
-      expect(vm_host).to receive(:io_cpu_count).and_return(2)
+      expect(vm_host).to receive(:reserved_io_cpu_count).and_return(2)
 
       expect { nx.wait_prep }.to hop("setup_hugepages")
 

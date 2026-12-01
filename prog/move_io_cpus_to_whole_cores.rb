@@ -11,7 +11,7 @@ class Prog::MoveIoCpusToWholeCores < Prog::Base
   end
 
   def io_core_numbers
-    0...(vm_host.io_cpu_count * vm_host.total_cores / vm_host.total_cpus)
+    0...(vm_host.reserved_io_cpu_count * vm_host.total_cores / vm_host.total_cpus)
   end
 
   def target_cpus

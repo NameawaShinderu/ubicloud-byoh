@@ -253,10 +253,9 @@ class Prog::Vm::HostNexus < Prog::Base
           total_cpus:,
         }
         vm_host.update(**kwargs)
-        # BYOH (generic) hosts run vhost-block-backend, never SPDK, so they
-        # set no CPUs aside for IO. Decide once, so the reserved CPUs and
-        # used_cores agree.
-        io_cpu_count = (vm_host.provider_name == HostProvider::GENERIC_PROVIDER_NAME) ? 0 : vm_host.io_cpu_count
+        # Decide once, so the reserved CPUs and used_cores agree. Generic
+        # (BYOH) hosts reserve none (VmHost#reserved_io_cpu_count).
+        io_cpu_count = vm_host.reserved_io_cpu_count
         # A lower-tier host keeps one core for the host itself: its VMs'
         # vCPUs are host threads that may use all of their cores
         # (docs/byoh/EMULATED_HOSTS.md section 6.4).

@@ -143,6 +143,25 @@ RSpec.describe Prog::SetupHugepages do
       expect { sh.start }.to exit({"msg" => "hugepages installed"})
     end
 
+    it "counts every cpu as sellable on a generic arm64 host" do
+      vm_host = Prog::Vm::HostNexus.assemble("::1").subject
+      HostProvider.create do
+        it.id = vm_host.id
+        it.server_identifier = "byoh-arm"
+        it.provider_name = HostProvider::GENERIC_PROVIDER_NAME
+      end
+      vm_host.update(total_mem_gib: 512, arch: "arm64", total_cpus: 128, total_cores: 128)
+      sh = described_class.new(Strand.new(stack: [{"subject_id" => vm_host.id}], prog: "SetupHugepages"))
+      expect(sh.sshable).to receive(:_cmd).with(described_class::GRUB_CHECK).and_return("ok\n")
+      expect(sh.sshable).to receive(:_cmd).with("cat /proc/meminfo").and_return("MemAvailable: 520000000 kB\n")
+      expect(sh.sshable).to receive(:_cmd).with(described_class::STRIP_GRUB_TOKENS).ordered
+      expect(sh.sshable).to receive(:_cmd).with("sudo mkdir -p /etc/default/grub.d").ordered
+      expect(sh.sshable).to receive(:_cmd).with("sudo tee /etc/default/grub.d/99-ubicloud-hugepages.cfg > /dev/null",
+        stdin: "GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX hugetlb_free_vmemmap=on default_hugepagesz=1G hugepagesz=1G hugepages=410\"\n").ordered
+      expect(sh.sshable).to receive(:_cmd).with("sudo update-grub").ordered
+      expect { sh.start }.to exit({"msg" => "hugepages installed"})
+    end
+
     it "does not count freed vmemmap when clamping on arm64" do
       vm_host = Prog::Vm::HostNexus.assemble("::1").subject
       vm_host.update(total_mem_gib: 128, arch: "arm64", total_cpus: 64, total_cores: 64)

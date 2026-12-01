@@ -1160,6 +1160,24 @@ RSpec.describe VmHost do
     end
   end
 
+  describe "#reserved_io_cpu_count" do
+    it "reserves the io cpus on other hosts" do
+      vm_host.total_cpus = 96
+      expect(vm_host.reserved_io_cpu_count).to eq(4)
+    end
+
+    it "reserves no cpus on a generic host, while io_cpu_count stays for SPDK" do
+      HostProvider.create do
+        it.id = vm_host.id
+        it.server_identifier = "byoh-1"
+        it.provider_name = HostProvider::GENERIC_PROVIDER_NAME
+      end
+      vm_host.total_cpus = 96
+      expect(vm_host.reserved_io_cpu_count).to eq(0)
+      expect(vm_host.io_cpu_count).to eq(4)
+    end
+  end
+
   describe "#min_slice_hugepages" do
     it "is 8 on x64" do
       vm_host.arch = "x64"

@@ -50,6 +50,18 @@ RSpec.describe Prog::MoveIoCpusToWholeCores do
     it "hops to move the io cpus" do
       expect { nx.start }.to hop("move_io_cpus")
     end
+
+    it "leaves a generic host, which has no io cpus, without io cpus" do
+      HostProvider.create do
+        it.id = vm_host.id
+        it.server_identifier = "byoh-1"
+        it.provider_name = HostProvider::GENERIC_PROVIDER_NAME
+      end
+      vm_host.cpus_dataset.update(io: false)
+      expect { nx.start }.to hop("move_io_cpus")
+      expect { nx.move_io_cpus }.to hop("update_storage_daemons")
+      expect(vm_host.cpus_dataset.where(io: true).count).to eq 0
+    end
   end
 
   describe "#move_io_cpus" do

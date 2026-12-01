@@ -39,7 +39,7 @@ class Prog::SetupHugepages < Prog::Base
     # beyond that stay unused while the host OS runs short of memory. x64 is
     # not capped, as GPU VMs get more memory per vCPU.
     if vm_host.arch == "arm64"
-      sellable_cnt = ((vm_host.total_cpus - vm_host.io_cpu_count) * 3.2r).ceil
+      sellable_cnt = ((vm_host.total_cpus - vm_host.reserved_io_cpu_count) * 3.2r).ceil
       hugepage_cnt = sellable_cnt if sellable_cnt < hugepage_cnt
     end
 

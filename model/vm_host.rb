@@ -240,6 +240,14 @@ class VmHost < Sequel::Model
     end
   end
 
+  # The CPUs set aside for IO when the host's CPUs are learned. Generic
+  # (BYOH) hosts run vhost-block-backend, so they set none aside and sell
+  # every CPU. io_cpu_count itself stays provider-independent, as an SPDK
+  # installation on a generic host still needs its CPUs.
+  def reserved_io_cpu_count
+    (provider_name == HostProvider::GENERIC_PROVIDER_NAME) ? 0 : io_cpu_count
+  end
+
   # The 1G hugepages the smallest dedicated slice (2 vCPUs) books on this
   # host's architecture, using the allocator's memory to vCPU ratio.
   def min_slice_hugepages
