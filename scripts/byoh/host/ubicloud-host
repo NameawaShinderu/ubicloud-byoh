@@ -64,7 +64,7 @@ VERSION=1
 # rhizome/host/bin/setup-sysstat; rhizome/host/spec/ubicloud_host_parity_spec.rb
 # keeps the list complete): the apt simulation proves the archive serves
 # them.
-PREP_PACKAGES=(ruby-bundler qemu-utils mtools acl smartmontools nvme-cli systemd-coredump jq ethtool make gcc libaio-dev sysstat nftables dmidecode pciutils)
+PREP_PACKAGES=(ruby-bundler git netcat-openbsd qemu-utils mtools acl smartmontools nvme-cli systemd-coredump jq ethtool make gcc libaio-dev sysstat nftables dmidecode pciutils)
 # PrepHost's first download (rhizome/host/lib/htcat_setup.rb). GitHub
 # redirects release downloads to release-assets.githubusercontent.com, so
 # following the redirect proves egress to both hosts.
