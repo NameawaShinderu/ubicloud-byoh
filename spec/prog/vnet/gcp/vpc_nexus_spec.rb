@@ -2,6 +2,7 @@
 
 require "google/cloud/compute/v1"
 require "google/apis/cloudresourcemanager_v3"
+require "google/apis/iap_v1"
 require "googleauth"
 
 RSpec.describe Prog::Vnet::Gcp::VpcNexus do
@@ -32,6 +33,7 @@ RSpec.describe Prog::Vnet::Gcp::VpcNexus do
   let(:nfp_client) { instance_double(Google::Cloud::Compute::V1::NetworkFirewallPolicies::Rest::Client) }
   let(:global_ops_client) { instance_double(Google::Cloud::Compute::V1::GlobalOperations::Rest::Client) }
   let(:crm_client) { instance_double(Google::Apis::CloudresourcemanagerV3::CloudResourceManagerService) }
+  let(:iap_client) { instance_double(Google::Apis::IapV1::CloudIAPService) }
   let(:done_op) { Google::Cloud::Compute::V1::Operation.new(status: :DONE) }
 
   before do
@@ -39,7 +41,9 @@ RSpec.describe Prog::Vnet::Gcp::VpcNexus do
     allow(Google::Cloud::Compute::V1::NetworkFirewallPolicies::Rest::Client).to receive(:new).and_return(nfp_client)
     allow(Google::Cloud::Compute::V1::GlobalOperations::Rest::Client).to receive(:new).and_return(global_ops_client)
     allow(Google::Apis::CloudresourcemanagerV3::CloudResourceManagerService).to receive(:new).and_return(crm_client)
-    allow(crm_client).to receive(:authorization=)
+    allow(crm_client).to receive_messages("authorization=": nil, client_options: Google::Apis::ClientOptions.new)
+    allow(Google::Apis::IapV1::CloudIAPService).to receive(:new).and_return(iap_client)
+    allow(iap_client).to receive_messages("authorization=": nil, client_options: Google::Apis::ClientOptions.new)
     allow(Google::Auth::ServiceAccountCredentials).to receive(:make_creds).and_return(nil)
     stub_fetch_all_via_list(crm_client)
   end
@@ -54,6 +58,7 @@ RSpec.describe Prog::Vnet::Gcp::VpcNexus do
       expect(vpc).to be_a(GcpVpc)
       expect(vpc.name).to start_with("ubicloud-")
       expect(vpc.dedicated_for_subnet_id).to be_nil
+      expect(vpc.is_management).to be(false)
     end
 
     it "persists dedicated_for_subnet_id and uses a subnet-keyed GCP-side name when passed" do
@@ -511,6 +516,119 @@ RSpec.describe Prog::Vnet::Gcp::VpcNexus do
     end
   end
 
+  context "when the VPC is the management VPC" do
+    before { gcp_vpc.update(is_management: true) }
+
+    def capture_added_rules(count)
+      added = []
+      expect(nfp_client).to receive(:get_rule).exactly(count).times.and_raise(Google::Cloud::NotFoundError.new("not found"))
+      expect(nfp_client).to receive(:add_rule).exactly(count).times do |args|
+        expect(args).to include(project: "test-gcp-project", firewall_policy: vpc_name)
+        added << args[:firewall_policy_rule_resource]
+        instance_double(Gapic::GenericLRO::Operation, name: "op-rule")
+      end
+      added
+    end
+
+    it "creates the management rules instead of the VPC-wide deny rules" do
+      expect { nx.create_vpc_deny_rules }.to hop("create_management_rules")
+    end
+
+    it "allows SSH from the control plane CIDRs per address family and denies all egress" do
+      expect(Config).to receive(:control_plane_outbound_cidrs).and_return(["1.2.3.0/24", "2001:db8::/32", "5.6.7.8/32"])
+      added = capture_added_rules(4)
+
+      expect { nx.create_management_rules }.to hop("wait")
+      expect(added.map { [it.priority, it.direction, it.action, it.match.src_ip_ranges.to_a, it.match.dest_ip_ranges.to_a] }).to eq([
+        [1000, "INGRESS", "allow", ["1.2.3.0/24", "5.6.7.8/32"], []],
+        [1001, "INGRESS", "allow", ["2001:db8::/32"], []],
+        [1002, "EGRESS", "deny", [], ["0.0.0.0/0"]],
+        [1003, "EGRESS", "deny", [], ["::/0"]],
+      ])
+      expect(added[0].match.layer4_configs.map { [it.ip_protocol, it.ports.to_a] }).to eq([["tcp", ["22"]]])
+      expect(added[0].target_secure_tags).to be_empty
+    end
+
+    it "also allows SSH from the IAP TCP forwarding ranges when IAP is on" do
+      expect(Config).to receive(:control_plane_outbound_cidrs).and_return(["1.2.3.0/24", "2001:db8::/32"])
+      allow(Config).to receive(:gcp_postgres_mgmt_iap).and_return(true)
+      added = capture_added_rules(4)
+
+      expect { nx.create_management_rules }.to hop("create_iap_dest_group")
+      expect(added.first(2).map { [it.priority, it.match.src_ip_ranges.to_a] }).to eq([
+        [1000, ["1.2.3.0/24", "35.235.240.0/20"]],
+        [1001, ["2001:db8::/32", "2600:2d00:1:7::/64"]],
+      ])
+    end
+
+    it "removes the SSH rule of an address family that has no control plane CIDR" do
+      expect(Config).to receive(:control_plane_outbound_cidrs).and_return(["1.2.3.0/24"])
+      added = capture_added_rules(3)
+      expect(nfp_client).to receive(:remove_rule).with(project: "test-gcp-project", firewall_policy: vpc_name, priority: 1001)
+        .and_return(instance_double(Gapic::GenericLRO::Operation, name: "op-remove"))
+
+      expect { nx.create_management_rules }.to hop("wait")
+      expect(added.map(&:priority)).to eq([1000, 1002, 1003])
+    end
+
+    it "accepts a missing rule when it removes one" do
+      expect(Config).to receive(:control_plane_outbound_cidrs).and_return(["::/0"])
+      capture_added_rules(3)
+      expect(nfp_client).to receive(:remove_rule).with(hash_including(priority: 1000)).and_raise(Google::Cloud::NotFoundError.new("not found"))
+
+      expect { nx.create_management_rules }.to hop("wait")
+    end
+
+    it "accepts a rule the policy does not contain when it removes one" do
+      expect(Config).to receive(:control_plane_outbound_cidrs).and_return(["::/0"])
+      capture_added_rules(3)
+      expect(nfp_client).to receive(:remove_rule).with(hash_including(priority: 1000)).and_raise(Google::Cloud::InvalidArgumentError.new("does not contain a rule"))
+
+      expect { nx.create_management_rules }.to hop("wait")
+    end
+
+    it "raises instead of hopping to wait when the policy is not ready for the remove" do
+      expect(Config).to receive(:control_plane_outbound_cidrs).and_return(["1.2.3.0/24"])
+      capture_added_rules(1)
+      expect(nfp_client).to receive(:remove_rule).with(hash_including(priority: 1001)).and_raise(Google::Cloud::InvalidArgumentError.new("resource is not ready"))
+
+      expect { nx.create_management_rules }.to raise_error(Google::Cloud::InvalidArgumentError, "resource is not ready")
+    end
+
+    it "re-applies the management rules instead of syncing VM firewalls" do
+      st
+      gcp_vpc.incr_update_firewall_rules
+      expect { nx.update_firewall_rules }.to hop("create_management_rules")
+      expect(Semaphore.where(strand_id: gcp_vpc.id, name: "update_firewall_rules").count).to eq(0)
+    end
+
+    describe "#create_iap_dest_group" do
+      before do
+        ps = PrivateSubnet.create(name: "mgmt", location_id: location.id, project_id: project.id,
+          net6: "fd10:9b0b:6b4b:8fbb::/64", net4: "100.64.32.0/19", state: "waiting")
+        gcp_vpc.update(dedicated_for_subnet_id: ps.id)
+      end
+
+      it "creates a destination group for the management range, named after the VPC" do
+        expect(iap_client).to receive(:create_project_iap_tunnel_location_dest_group) do |parent, group, tunnel_dest_group_id:|
+          expect([parent, group.cidrs, tunnel_dest_group_id]).to eq(["projects/test-gcp-project/iap_tunnel/locations/us-central1", ["100.64.32.0/19"], vpc_name])
+          group
+        end
+        expect { nx.create_iap_dest_group }.to hop("wait")
+      end
+
+      it "accepts a destination group that already exists" do
+        expect(iap_client).to receive(:create_project_iap_tunnel_location_dest_group).and_raise(Google::Apis::ClientError.new("exists", status_code: 409))
+        expect { nx.create_iap_dest_group }.to hop("wait")
+      end
+
+      it "raises other IAP errors" do
+        expect(iap_client).to receive(:create_project_iap_tunnel_location_dest_group).and_raise(Google::Apis::ClientError.new("SERVICE_DISABLED", status_code: 403))
+        expect { nx.create_iap_dest_group }.to raise_error(Google::Apis::ClientError, "SERVICE_DISABLED")
+      end
+    end
+  end
+
   describe "#create_vpc_deny_rules" do
     it "creates four deny rules and hops to wait" do
       expect(nfp_client).to receive(:get_rule).exactly(4).times
@@ -640,16 +758,11 @@ RSpec.describe Prog::Vnet::Gcp::VpcNexus do
   end
 
   describe "#update_firewall_rules" do
-    it "pushes VpcUpdateFirewallRules and decrements the semaphore" do
+    it "pushes VpcUpdateFirewallRules, returning to wait, and decrements the semaphore" do
       st
       gcp_vpc.incr_update_firewall_rules
-      expect { nx.update_firewall_rules }.to hop("update_firewall_rules", "Vnet::Gcp::VpcUpdateFirewallRules")
+      expect { nx.update_firewall_rules }.to hop("update_firewall_rules", "Vnet::Gcp::VpcUpdateFirewallRules") { it.strand_update_args[:stack].first["link"] == [st.prog, "wait"] }
       expect(Semaphore.where(strand_id: gcp_vpc.id, name: "update_firewall_rules").count).to eq(0)
-    end
-
-    it "hops back to wait when the child prog pops with the expected message" do
-      st.update(retval: Sequel.pg_jsonb({"msg" => "firewall rules updated"}))
-      expect { nx.update_firewall_rules }.to hop("wait")
     end
   end
 
@@ -678,6 +791,29 @@ RSpec.describe Prog::Vnet::Gcp::VpcNexus do
       expect(gcp_vpc.destroy_set?(cached: false)).to be(false)
       expect(gcp_vpc.destroying_set?(cached: false)).to be(false)
       expect(nx.strand.stack.first["deadline_target"]).to be_nil
+    end
+
+    it "deletes the IAP destination group first for a management VPC when IAP is on" do
+      gcp_vpc.update(is_management: true)
+      allow(Config).to receive(:gcp_postgres_mgmt_iap).and_return(true)
+      expect { nx.destroy }.to hop("delete_iap_dest_group")
+    end
+  end
+
+  describe "#delete_iap_dest_group" do
+    it "deletes the destination group named after the VPC" do
+      expect(iap_client).to receive(:delete_project_iap_tunnel_location_dest_group).with("projects/test-gcp-project/iap_tunnel/locations/us-central1/destGroups/#{vpc_name}")
+      expect { nx.delete_iap_dest_group }.to hop("enumerate_destroy_state")
+    end
+
+    it "accepts a destination group that is already gone" do
+      expect(iap_client).to receive(:delete_project_iap_tunnel_location_dest_group).and_raise(Google::Apis::ClientError.new("not found", status_code: 404))
+      expect { nx.delete_iap_dest_group }.to hop("enumerate_destroy_state")
+    end
+
+    it "raises other IAP errors" do
+      expect(iap_client).to receive(:delete_project_iap_tunnel_location_dest_group).and_raise(Google::Apis::ClientError.new("denied", status_code: 403))
+      expect { nx.delete_iap_dest_group }.to raise_error(Google::Apis::ClientError, "denied")
     end
   end
 

@@ -22,7 +22,7 @@ class Prog::Minio::MinioPoolNexus < Prog::Base
       minio_pool.server_count.times do |i|
         Prog::Minio::MinioServerNexus.assemble(minio_pool.id, minio_pool.start_index + i)
       end
-      Strand.create_with_id(id, prog: "Minio::MinioPoolNexus", label: "wait_servers")
+      Strand.create_with_id(minio_pool, prog: "Minio::MinioPoolNexus", label: "wait_servers")
     end
   end
 
@@ -50,7 +50,7 @@ class Prog::Minio::MinioPoolNexus < Prog::Base
         cluster.incr_reconfigure
       end
 
-      hop_wait
+      nap_hop(6 * 60 * 60, :wait)
     end
 
     nap 5
@@ -61,7 +61,7 @@ class Prog::Minio::MinioPoolNexus < Prog::Base
   end
 
   label def destroy
-    register_deadline(nil, 10 * 60)
+    register_deadline(nil, 10 * 60, message: "finish destroying")
     decr_destroy
     minio_pool.servers.each(&:incr_destroy)
 

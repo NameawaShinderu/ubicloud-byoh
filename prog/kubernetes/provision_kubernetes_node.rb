@@ -45,7 +45,7 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
   end
 
   label def start
-    register_deadline(nil, 20 * 60)
+    register_deadline(nil, 20 * 60, message: "finish provisioning node")
     hop_create_node
   end
 
@@ -165,9 +165,25 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
           ip6 daddr #{kubernetes_cluster.private_subnet.net6} ct state established,related,new counter accept
         }
       }
+
+      # pod netns keep net.mptcp.enabled=1, so strip MPTCP from incoming SYNs (CVE-2026-98432)
+      table inet strip_mptcp {
+        chain prerouting {
+          type filter hook prerouting priority raw; policy accept;
+          tcp flags syn tcp option mptcp exists reset tcp option mptcp
+        }
+      }
     NFT
     vm.sshable.cmd("sudo tee /etc/nftables.conf > /dev/null", stdin: nft_rules)
     vm.sshable.cmd("sudo systemctl enable --now nftables")
+
+    # Node.js and newer Go releases listen on Multipath TCP when the kernel
+    # supports it, but nothing here depends on it. MPTCP listeners are a
+    # remote path to CVE-2026-98432, so that exposure costs more than it
+    # gives. Turn MPTCP off and let them fall back to plain TCP. This only
+    # narrows the exposure: a patched kernel is the fix.
+    vm.sshable.cmd("sudo tee /etc/sysctl.d/99-disable-mptcp.conf > /dev/null", stdin: "net.mptcp.enabled=0\n")
+    vm.sshable.cmd("sudo sysctl --system")
     vm.sshable.cmd "sudo systemctl enable --now kubelet"
   end
 

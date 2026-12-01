@@ -17,6 +17,7 @@ class Project < Sequel::Model
   one_to_many :vms, read_only: true
   one_to_many :minio_clusters, read_only: true
   one_to_many :private_subnets, read_only: true
+  one_to_many :private_link_services, read_only: true
   one_to_many :postgres_resources, read_only: true
   one_to_many :firewalls, read_only: true
   one_to_many :load_balancers, read_only: true
@@ -29,6 +30,8 @@ class Project < Sequel::Model
   RESOURCE_ASSOCIATIONS = %i[vms minio_clusters private_subnets postgres_resources firewalls load_balancers kubernetes_clusters github_runners github_installations]
 
   SERVICE_PROJECT_ID_CONFIGS = %i[
+    api_metrics_service_project_id
+    control_plane_metrics_service_project_id
     dns_service_project_id
     github_runner_service_project_id
     inference_endpoint_service_project_id
@@ -127,6 +130,10 @@ class Project < Sequel::Model
     false
   end
 
+  def verify_by_payment(amount)
+    update(reputation: "verified") if amount > 5
+  end
+
   def default_location
     location_max_capacity = DB[:vm_host]
       .join(:location, id: :location_id)
@@ -196,6 +203,12 @@ class Project < Sequel::Model
     visible && accounts_dataset.exclude(suspended_at: nil).empty?
   end
 
+  def cutoff?
+    return false unless cutoff_at
+    now = Time.now.utc
+    cutoff_at > Time.utc(now.year, now.month)
+  end
+
   def current_invoice(since: nil, discounts_and_credits_hashes: nil)
     end_time = Time.now.utc
     begin_time = since || invoices_dataset.where(Sequel[:end_time] < end_time).get(:end_time) || Time.utc(end_time.year, end_time.month)
@@ -220,7 +233,7 @@ class Project < Sequel::Model
 
   def current_resource_usage(resource_type)
     case resource_type
-    when "VmVCpu" then vms_dataset.sum(:vcpus) || 0
+    when "VmVCpu" then vms_dataset.exclude(location_id: dedicated_location_ids_dataset).sum(:vcpus) || 0
     when "GithubRunnerVCpu" then GithubRunner.where(installation_id: github_installations_dataset.select(:id)).exclude(Sequel.like(Sequel[:github_runner][:label], "%-arm%")).metal_active_runner_vcpus
     when "GithubRunnerVCpuArm" then GithubRunner.where(installation_id: github_installations_dataset.select(:id)).where(Sequel.like(Sequel[:github_runner][:label], "%-arm%")).metal_active_runner_vcpus
     when "GithubRunnerVCpuAws" then GithubRunner.where(installation_id: github_installations_dataset.select(:id)).exclude(Sequel.like(Sequel[:github_runner][:label], "%-arm%")).aws_active_runner_vcpus
@@ -261,6 +274,14 @@ class Project < Sequel::Model
     ps || Prog::Vnet::SubnetNexus.assemble(id, name:, location_id:).subject
   end
 
+  def visible_location_names
+    (get_ff_visible_locations || []) | Location.where(id: DB[:vm_host].where(project_id: id).select(:location_id)).select_map(:name)
+  end
+
+  def dedicated_location_ids_dataset
+    Location.where(dedicated: true, id: DB[:vm_host].where(project_id: id).select(:location_id)).select(:id)
+  end
+
   def total_github_amount(begin_time, end_time)
     BillingRecord.total_amount_by_rate(project_id: id, billing_rate_id: Github::MINUTE_BILLING_RATE_IDS, begin_time:, end_time:)
       .sum { |billing_rate_id, total_amount| total_amount * BillingRate.from_id(billing_rate_id)["unit_price"] }
@@ -284,19 +305,18 @@ class Project < Sequel::Model
     :allocator_diagnostics,
     :authentication_audit_log,
     :aws_alien_runners_ratio,
-    :aws_alien_runners_shared_vpc,
     :aws_cloudwatch_logs,
     :early_jit_registration,
     :enable_aws_48xlarge,
-    :enable_c3_standard,
-    :enable_c3d_highmem,
-    :enable_c3d_standard,
-    :enable_c4_highmem,
-    :enable_c4_standard,
-    :enable_c4a_highmem,
-    :enable_c4a_standard,
-    :enable_c4d_highmem,
-    :enable_c4d_standard,
+    :enable_c3_standard_lssd,
+    :enable_c3d_highmem_lssd,
+    :enable_c3d_standard_lssd,
+    :enable_c4_highmem_lssd,
+    :enable_c4_standard_lssd,
+    :enable_c4a_highmem_lssd,
+    :enable_c4a_standard_lssd,
+    :enable_c4d_highmem_lssd,
+    :enable_c4d_standard_lssd,
     :enable_c6gd,
     :enable_c6id,
     :enable_c7gd,
@@ -309,17 +329,25 @@ class Project < Sequel::Model
     :enable_m6gd,
     :enable_m7gd,
     :enable_m8id,
+    :enable_n2d_highmem,
+    :enable_n2d_standard,
     :enable_r6gd,
     :enable_r6id,
     :enable_r7gd,
     :enable_r8gd,
     :enable_r8id,
-    :enable_z3_highlssd,
-    :enable_z3_standardlssd,
+    :enable_z3_highmem_highlssd,
+    :enable_z3_highmem_standardlssd,
     :free_runner_upgrade_until,
+    :gcp_alien_runners_ratio,
     :github_billing_by_repository,
     :gpu_vm,
+    :hard_runner_concurrency_limit,
+    :invoice_in_eur,
     :ipv6_disabled,
+    :kvm_alien_runner_repositories,
+    :no_alien_runner_repositories,
+    :no_alien_runners,
     :postgres_enable_maintenance_window_days,
     :postgres_hostname_override,
     :postgres_init_script,
@@ -331,6 +359,8 @@ class Project < Sequel::Model
     :visible_locations,
     :visible_postgres_locations,
     :vm_public_ssh_keys,
+    :vpc_peering_aws,
+    :vpc_peering_gcp,
     :postgres_aws_use_different_azs_for_standbys,
     :postgres_backup_download_minio,
     :postgres_instance_type_fallback,
@@ -338,6 +368,10 @@ class Project < Sequel::Model
     :postgres_walg_direct_io_disabled,
     :cache_proxy_download_url,
     :postgres_aws_ssh_ipv6,
+    :private_link_service_aws,
+    :private_link_service_gcp,
+    :postgres_gcp_dual_nic,
+    :postgres_gcp_ssh_ipv6,
   )
 end
 
@@ -347,20 +381,18 @@ end
 #  name                      | text                     | NOT NULL
 #  visible                   | boolean                  | NOT NULL DEFAULT true
 #  billing_info_id           | uuid                     |
-#  credit                    | numeric                  | NOT NULL DEFAULT 0
-#  discount                  | integer                  | NOT NULL DEFAULT 0
 #  created_at                | timestamp with time zone | NOT NULL DEFAULT now()
 #  feature_flags             | jsonb                    | NOT NULL DEFAULT '{}'::jsonb
 #  billable                  | boolean                  | NOT NULL DEFAULT true
 #  reputation                | text                     | NOT NULL DEFAULT 'new'::text
 #  gcp_dedicated_subnet_vpcs | boolean                  | NOT NULL DEFAULT false
+#  cutoff_at                 | timestamp with time zone |
 # Indexes:
 #  project_pkey                      | PRIMARY KEY btree (id)
 #  project_right(id::text, 10)_index | UNIQUE btree ("right"(id::text, 10))
+#  project_billing_info_id_index     | btree (billing_info_id)
 # Check constraints:
-#  max_discount_amount | (discount <= 100)
-#  min_credit_amount   | (credit >= 0::numeric)
-#  reputation_check    | (reputation = ANY (ARRAY['new'::text, 'verified'::text, 'limited'::text]))
+#  reputation_check | (reputation = ANY (ARRAY['new'::text, 'verified'::text, 'limited'::text]))
 # Foreign key constraints:
 #  project_billing_info_id_fkey | (billing_info_id) REFERENCES billing_info(id)
 # Referenced By:
@@ -369,6 +401,7 @@ end
 #  account_default_project   | account_default_project_project_id_fkey   | (project_id) REFERENCES project(id) ON DELETE CASCADE
 #  action_tag                | action_tag_project_id_fkey                | (project_id) REFERENCES project(id)
 #  api_key                   | api_key_project_id_fkey                   | (project_id) REFERENCES project(id)
+#  detachable_volume         | detachable_volume_project_id_fkey         | (project_id) REFERENCES project(id)
 #  dns_zone                  | dns_zone_project_id_fkey                  | (project_id) REFERENCES project(id)
 #  firewall                  | firewall_project_id_fkey                  | (project_id) REFERENCES project(id)
 #  gcp_vpc                   | gcp_vpc_project_id_fkey                   | (project_id) REFERENCES project(id)
@@ -394,3 +427,4 @@ end
 #  usage_alert               | usage_alert_project_id_fkey               | (project_id) REFERENCES project(id)
 #  victoria_metrics_resource | victoria_metrics_resource_project_id_fkey | (project_id) REFERENCES project(id)
 #  vm                        | vm_project_id_fkey                        | (project_id) REFERENCES project(id)
+#  vm_host                   | vm_host_project_id_fkey                   | (project_id) REFERENCES project(id)

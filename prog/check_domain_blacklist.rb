@@ -23,6 +23,12 @@ class Prog::CheckDomainBlacklist < Prog::Base
   label def start
     domain = account.email.split("@", 2)[1]
 
+    unless DB[:blocked_email_domain].where(domain:).empty?
+      Clog.emit("Account email domain blocked", {account_email_domain_blocked: {account_ubid: account.ubid, domain:}})
+      account.suspend(send_email: false)
+      pop "domain is blocked"
+    end
+
     begin
       result = Resolv::DNS.new(nameserver: SURBL_DNS_NAMESERVER).getaddress("#{domain}.multi.surbl.org").to_s
     rescue Resolv::ResolvError
@@ -38,7 +44,7 @@ class Prog::CheckDomainBlacklist < Prog::Base
     matched_lists = SURBL_LISTS.filter_map { |name, bit| name if (last_octet & bit) > 0 }
     if matched_lists.any?
       Clog.emit("Account email domain listed in SURBL", {account_surbl_hit: {account_ubid: account.ubid, domain:, lists: matched_lists}})
-      account.suspend
+      account.suspend(send_email: false)
     end
 
     pop "domain check completed"

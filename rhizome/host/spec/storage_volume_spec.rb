@@ -240,9 +240,10 @@ RSpec.describe StorageVolume do
     end
 
     it "can purge a vhost backend service" do
-      expect(encrypted_vhost_sv).to receive(:stop_service_if_loaded).with("test-2-storage.service").at_least(:once)
-      expect(encrypted_vhost_sv).to receive(:rm_if_exists).with("/etc/systemd/system/test-2-storage.service")
-      expect(encrypted_vhost_sv).to receive(:rm_if_exists).with("/var/storage/test/2/vhost.sock")
+      expect(encrypted_vhost_sv).to receive(:_run_command).with("systemctl", "stop", "test-2-storage.service")
+      expect(FileUtils).to receive(:rm_r).with("/etc/systemd/system/test-2-storage.service")
+      expect(FileUtils).to receive(:rm_r).with("/etc/systemd/system.control/test-2-storage.service.d").and_raise(Errno::ENOENT)
+      expect(FileUtils).to receive(:rm_r).with("/var/storage/test/2/vhost.sock")
 
       encrypted_vhost_sv.purge_spdk_artifacts
     end
@@ -540,10 +541,7 @@ RSpec.describe StorageVolume do
     it "can create vhost backend config" do
       config_path = "/var/storage/test/2/vhost-backend.conf"
       f = instance_double(File)
-      expect(f).to receive(:path).and_return(config_path).at_least(:once)
-      expect(encrypted_vhost_sv).to receive(:safe_write_to_file).with(config_path).and_yield(f)
-      expect(FileUtils).to receive(:chown).with("test", "test", config_path)
-      expect(File).to receive(:chmod).with(0o600, config_path)
+      expect(encrypted_vhost_sv).to receive(:safe_write_to_file).with(config_path, perm: 0o600, owner: "test").and_yield(f)
       expect(f).to receive(:write).with(/image_path/)
       expect(encrypted_vhost_sv).to receive(:fsync_or_fail).with(f)
       expect(encrypted_vhost_sv).to receive(:sync_parent_dir).with(config_path)
@@ -601,10 +599,65 @@ RSpec.describe StorageVolume do
           lines.include?("include = [\"vhost-backend-stripe-source.conf\", \"vhost-backend-secrets.conf\"]") &&
             lines.include?("[device]") &&
             lines.include?("[tuning]") &&
+            lines.include?("seg_count_max = 4") &&
+            lines.include?("seg_size_max = 65536") &&
             !lines.include?("[danger_zone]")
         })
 
       encrypted_vhost_v2_sv.vhost_backend_create_config(encryption_key, key_wrapping_secrets)
+    end
+
+    it "writes the segment limits given in the volume params to the v2 config" do
+      sv = described_class.new("test", {
+        "disk_index" => 2,
+        "device_id" => "xyz01",
+        "encrypted" => true,
+        "size_gib" => 12,
+        "vhost_block_backend_version" => "v0.4.0",
+        "seg_count_max" => 64,
+        "seg_size_max" => 4096,
+      })
+      expect(sv).to receive(:write_through_device?).and_return(false)
+      expect(sv).to receive(:write_config_file).with("/var/storage/test/2/vhost-backend-secrets.conf", anything)
+      expect(sv).to receive(:write_config_file).with("/var/storage/test/2/vhost-backend.conf", satisfy { |content|
+        lines = content.split("\n")
+        lines.include?("seg_count_max = 64") && lines.include?("seg_size_max = 4096")
+      })
+      sv.vhost_backend_create_config(encryption_key, key_wrapping_secrets)
+    end
+
+    it "enables disposable volume optimizations in the v2 config when asked" do
+      sv = described_class.new("test", {
+        "disk_index" => 2,
+        "device_id" => "xyz01",
+        "encrypted" => true,
+        "size_gib" => 12,
+        "vhost_block_backend_version" => "v0.7.0",
+        "allow_disposable_volume_optimizations" => true,
+      })
+      expect(sv).to receive(:write_through_device?).and_return(false)
+      expect(sv).to receive(:write_config_file).with("/var/storage/test/2/vhost-backend-secrets.conf", anything)
+      expect(sv).to receive(:write_config_file).with("/var/storage/test/2/vhost-backend.conf", satisfy { |content|
+        lines = content.split("\n")
+        lines.include?("[danger_zone]") &&
+          lines.include?("enabled = true") &&
+          lines.include?("allow_disposable_volume_optimizations = true")
+      })
+      sv.vhost_backend_create_config(encryption_key, key_wrapping_secrets)
+    end
+
+    it "refuses disposable volume optimizations before ubiblk v0.7.0" do
+      sv = described_class.new("test", {
+        "disk_index" => 2,
+        "device_id" => "xyz01",
+        "encrypted" => true,
+        "size_gib" => 12,
+        "vhost_block_backend_version" => "v0.6.0",
+        "allow_disposable_volume_optimizations" => true,
+      })
+      expect(sv).not_to receive(:write_config_file)
+      expect { sv.vhost_backend_create_config(encryption_key, key_wrapping_secrets) }
+        .to raise_error(RuntimeError, "vhost block backend version v0.6.0 does not support disposable volume optimizations")
     end
 
     it "writes v2 config with archive source" do
@@ -756,14 +809,10 @@ RSpec.describe StorageVolume do
       }
       metadata_path = "/var/storage/test/2/metadata"
       f = instance_double(File)
-      expect(f).to receive(:path).and_return(metadata_path).at_least(:once)
-      expect(encrypted_vhost_sv).to receive(:rm_if_exists).with(metadata_path)
-      expect(encrypted_vhost_sv).to receive(:safe_write_to_file).with(metadata_path).and_yield(f)
-      expect(FileUtils).to receive(:chown).with("test", "test", metadata_path)
-      expect(File).to receive(:chmod).with(0o600, metadata_path)
+      expect(encrypted_vhost_sv).to receive(:safe_write_to_file).with(metadata_path, perm: 0o600, owner: "test").and_yield(f)
       expect(f).to receive(:truncate).with(8 * 1024 * 1024)
       expect(encrypted_vhost_sv).to receive(:vhost_backend_create_encrypted_metadata).with(key_wrapping_secrets)
-      expect(encrypted_vhost_sv).to receive(:sync_parent_dir).with(metadata_path).at_least(:once)
+      expect(encrypted_vhost_sv).to receive(:sync_parent_dir).with(metadata_path)
       encrypted_vhost_sv.vhost_backend_create_metadata(key_wrapping_secrets)
     end
   end
@@ -947,6 +996,60 @@ RSpec.describe StorageVolume do
       })
       expect(sv.systemd_io_rate_limits).to eq("")
     end
+
+    it "returns empty string while boosting for a first-boot warm-up" do
+      sv = described_class.new("test", {
+        "disk_index" => 1,
+        "device_id" => "xyz01",
+        "max_read_mbytes_per_sec" => 2000,
+        "encrypted" => true,
+        "boost_io_until_caught_up" => true,
+      })
+      expect(sv.systemd_io_rate_limits).to eq("")
+    end
+  end
+
+  describe "#apply_io_limits" do
+    it "sets the rate limits on the service" do
+      sv = described_class.new("test", {
+        "disk_index" => 1,
+        "device_id" => "xyz01",
+        "vhost_block_backend_version" => "v0.1",
+        "max_read_mbytes_per_sec" => 2000,
+        "max_write_mbytes_per_sec" => 3000,
+        "encrypted" => true,
+      })
+      expect(File).to receive(:stat).with("/var/storage/test/1").and_return(instance_double(File::Stat, dev_major: 259, dev_minor: 1))
+      expect(Dir).to receive(:[]).with("/dev/disk/by-id/*").and_return(["/dev/disk/by-id/nvme-eui.01"])
+      expect(File).to receive(:realpath).with("/dev/disk/by-id/nvme-eui.01").and_return("/dev/nvme0n1p1")
+      expect(File).to receive(:stat).with("/dev/nvme0n1p1").and_return(instance_double(File::Stat, rdev_major: 259, rdev_minor: 1))
+      expect(sv).to receive(:_run_command).with("systemctl", "set-property", "test-1-storage.service",
+        "IOReadBandwidthMax=/dev/disk/by-id/nvme-eui.01 2097152000",
+        "IOWriteBandwidthMax=/dev/disk/by-id/nvme-eui.01 3145728000")
+      sv.apply_io_limits
+    end
+
+    it "does nothing when no rate limits are set" do
+      sv = described_class.new("test", {
+        "disk_index" => 1,
+        "device_id" => "xyz01",
+        "vhost_block_backend_version" => "v0.1",
+        "encrypted" => true,
+      })
+      expect(sv).not_to receive(:_run_command)
+      sv.apply_io_limits
+    end
+
+    it "does nothing for a volume without a vhost backend" do
+      sv = described_class.new("test", {
+        "disk_index" => 1,
+        "device_id" => "xyz01",
+        "max_read_mbytes_per_sec" => 2000,
+        "encrypted" => true,
+      })
+      expect(sv).not_to receive(:_run_command)
+      sv.apply_io_limits
+    end
   end
 
   describe "#persistent_device_id" do
@@ -974,6 +1077,17 @@ RSpec.describe StorageVolume do
       expect(File).to receive(:stat).with("/dev/nvme0n1").and_return(instance_double(File::Stat, rdev_major: 259, rdev_minor: 0)).twice
       expect(File).to receive(:stat).with("/dev/nvme0n2").and_return(instance_double(File::Stat, rdev_major: 259, rdev_minor: 1)).twice
       expect(File).to receive(:stat).with("storage_path").and_return(instance_double(File::Stat, dev_major: 259, dev_minor: 1))
+      expect(encrypted_sv.persistent_device_id("storage_path")).to eq(paths.last)
+    end
+
+    it "returns the persistent device id for a path with NVMe device identified by vendor, serial and model" do
+      paths = ["nvme-INTEL_SSDPE2KX040T8_BTLJ115201JF4P0DGN-part3",
+        "nvme-nvme.8086-42544c4a3131353230314a4634503044474e-494e54454c205353445045324b583034305438-00000001-part3"]
+      expect(Dir).to receive(:[]).with("/dev/disk/by-id/*").and_return(paths)
+      expect(File).to receive(:realpath).with(paths[0]).and_return("/dev/nvme0n1p3")
+      expect(File).to receive(:realpath).with(paths[1]).and_return("/dev/nvme0n1p3")
+      expect(File).to receive(:stat).with("/dev/nvme0n1p3").and_return(instance_double(File::Stat, rdev_major: 259, rdev_minor: 3)).twice
+      expect(File).to receive(:stat).with("storage_path").and_return(instance_double(File::Stat, dev_major: 259, dev_minor: 3))
       expect(encrypted_sv.persistent_device_id("storage_path")).to eq(paths.last)
     end
 
@@ -1051,216 +1165,6 @@ RSpec.describe StorageVolume do
       expect(encrypted_vhost_sv).to receive(:_run_command).with("systemctl", "stop", "test-2-storage.service")
         .and_raise(CommandFail.new("unexpected error", "some output", "Some error"))
       expect { encrypted_vhost_sv.stop_service_if_loaded("test-2-storage.service") }.to raise_error(CommandFail, /unexpected error/)
-    end
-  end
-
-  describe "#rewrite_secrets" do
-    let(:dir) { Dir.mktmpdir }
-    let(:old_kek) { make_kek }
-    let(:new_kek) { make_kek }
-    let(:dek_key) { SecureRandom.random_bytes(32).unpack1("H*") }
-    let(:dek_key2) { SecureRandom.random_bytes(32).unpack1("H*") }
-    let(:dek) { {cipher: "AES_XTS", key: dek_key, key2: dek_key2} }
-    let(:spdk_file) { File.join(dir, "data_encryption_key.json") }
-    let(:legacy_file) { File.join(dir, "vhost-backend.conf") }
-    let(:v2_file) { File.join(dir, "vhost-backend-secrets.conf") }
-
-    after { FileUtils.rm_rf(dir) }
-
-    def make_kek(key = SecureRandom.random_bytes(32))
-      {
-        "algorithm" => "aes-256-gcm",
-        "key" => Base64.strict_encode64(key),
-        "init_vector" => Base64.strict_encode64(SecureRandom.random_bytes(12)),
-        "auth_data" => "Ubicloud-Storage-Auth",
-      }
-    end
-
-    def volume(version)
-      params = {"disk_index" => 0, "storage_device" => "nvme0", "device_id" => "vm12345_0",
-                "encrypted" => true, "size_gib" => 20, "vhost_block_backend_version" => version}
-      vol = StorageVolume.new("vm12345", params)
-      allow(vol.send(:sp)).to receive(:storage_dir).and_return(dir)
-      vol
-    end
-
-    # Write each backend's on-disk file the way prep does, wrapped with +kek+.
-    def write_spdk(kek)
-      StorageKeyEncryption.new(kek).write_encrypted_dek(spdk_file, dek)
-    end
-
-    def write_legacy(kek)
-      ke = StorageKeyEncryption.new(kek)
-      wrap = ->(hex) { Base64.strict_encode64(ke.wrap_key([hex].pack("H*")).join) }
-      File.write(legacy_file, {"path" => "/d/disk.raw", "encryption_key" => [wrap.call(dek_key), wrap.call(dek_key2)]}.to_yaml)
-    end
-
-    def kek_secret(vol, kek, name, plaintext)
-      inline = Base64.strict_encode64(StorageKeyEncryption.aes256gcm_encrypt(Base64.decode64(kek["key"]), name, plaintext))
-      vol.wrapped_kek_secret(inline)
-    end
-
-    def expect_secret_rejected(vol, secret, msg)
-      File.write(v2_file, PerfectTOML.generate({"secrets" => {"xts-key" => secret}}))
-      expect { vol.rewrap_config_v2_secrets(v2_file, old_kek, new_kek) }.to raise_error(msg)
-      expect { vol.config_v2_secret_plaintexts(v2_file, old_kek) }.to raise_error(msg)
-    end
-
-    # After rotation the live file unwraps to the original DEK under the new KEK,
-    # and no longer under the old KEK.
-    def expect_rotated(vol)
-      live = vol.config_key_file
-      expect(vol.read_config_dek(live, new_kek)).to eq(dek)
-      expect { vol.read_config_dek(live, old_kek) }.to raise_error(OpenSSL::Cipher::CipherError)
-      expect(File.exist?("#{live}.new")).to be(false)
-    end
-
-    # rewrite_secrets rewraps from the backup that back_up_key made in the prior step.
-    def rotate(vol)
-      vol.back_up_key(old_kek)
-      vol.rewrite_secrets(old_kek, new_kek)
-    end
-
-    it "config_key_file points at each backend's key file" do
-      expect(volume(nil).config_key_file).to eq(spdk_file)
-      expect(volume("v0.4.2").config_key_file).to eq(v2_file)
-      expect(volume("v0.3.1").config_key_file).to eq(legacy_file)
-    end
-
-    it "backs up the live key file byte for byte, 0600 and owned by the VM user" do
-      write_spdk(old_kek)
-      vol = volume(nil)
-      backup = vol.key_file_backup(old_kek)
-      # secret files are written 0600 and handed to the VM user; the runner can't chown, so assert the call.
-      expect(FileUtils).to receive(:chown).with("vm12345", "vm12345", "#{backup}.tmp")
-      vol.back_up_key(old_kek)
-      expect(File.read(backup)).to eq(File.read(spdk_file))
-      expect(File.stat(backup).mode & 0o777).to eq(0o600)
-    end
-
-    it "rotates an spdk volume" do
-      write_spdk(old_kek)
-      vol = volume(nil)
-      expect(FileUtils).to receive(:chown).with("vm12345", "vm12345", "#{vol.key_file_backup(old_kek)}.tmp")
-      expect(FileUtils).to receive(:chown).with("vm12345", "vm12345", "#{spdk_file}.new.tmp")
-      rotate(vol)
-      expect_rotated(vol)
-      expect(File.exist?(spdk_file)).to be(true) # spdk file is the rotation target
-    end
-
-    it "rotates a legacy ubiblk volume, writing the rotated file 0600 owned by the VM user" do
-      write_legacy(old_kek)
-      vol = volume("v0.3.1")
-      expect(FileUtils).to receive(:chown).with("vm12345", "vm12345", "#{vol.key_file_backup(old_kek)}.tmp")
-      expect(FileUtils).to receive(:chown).with("vm12345", "vm12345", "#{legacy_file}.new.tmp")
-      rotate(vol)
-      expect_rotated(vol)
-      expect(File.stat(legacy_file).mode & 0o777).to eq(0o600)
-    end
-
-    it "rotates a config-v2 (TOML) volume, re-wrapping every secret 0600 owned by the VM user" do
-      vol = volume("v0.4.2")
-      xts_plaintext = [dek_key].pack("H*") + [dek_key2].pack("H*")
-      File.write(v2_file, PerfectTOML.generate({"secrets" => {
-        "xts-key" => kek_secret(vol, old_kek, "xts-key", xts_plaintext),
-        "kek" => {"source" => {"file" => "/kek.pipe"}, "encoding" => "base64"},
-        "archive-access-key" => kek_secret(vol, old_kek, "archive-access-key", "AKIA-secret"),
-      }}))
-      expect(FileUtils).to receive(:chown).with("vm12345", "vm12345", "#{vol.key_file_backup(old_kek)}.tmp")
-      expect(FileUtils).to receive(:chown).with("vm12345", "vm12345", "#{v2_file}.new.tmp")
-      rotate(vol)
-      expect(File.stat(v2_file).mode & 0o777).to eq(0o600)
-      expect(File.exist?("#{v2_file}.new")).to be(false)
-      # Every secret now unwraps under the new KEK to its original plaintext, and no longer under the old KEK.
-      expect(vol.config_v2_secret_plaintexts(v2_file, new_kek)).to eq("xts-key" => xts_plaintext, "archive-access-key" => "AKIA-secret")
-      expect { vol.config_v2_secret_plaintexts(v2_file, old_kek) }.to raise_error(OpenSSL::Cipher::CipherError)
-    end
-
-    it "fails on a config-v2 secret that is not an inline base64 kek secret" do
-      vol = volume("v0.4.2")
-
-      secret = kek_secret(vol, old_kek, "xts-key", "secret")
-      secret["encrypted_by"]["ref"] = "other"
-      expect_secret_rejected(vol, secret, "config-v2 secret xts-key is not wrapped by the kek")
-
-      secret = kek_secret(vol, old_kek, "xts-key", "secret")
-      secret["encoding"] = "hex"
-      expect_secret_rejected(vol, secret, "config-v2 secret xts-key is not base64 encoded")
-
-      secret = kek_secret(vol, old_kek, "xts-key", "secret")
-      secret["source"].delete("inline")
-      expect_secret_rejected(vol, secret, "config-v2 secret xts-key has no inline value")
-    end
-
-    it "removes the stale spdk key file when rotating a migrated ubiblk volume" do
-      write_spdk(old_kek) # leftover from before the spdk -> ubiblk migration
-      write_legacy(old_kek)
-      vol = volume("v0.3.1")
-      expect(FileUtils).to receive(:chown).with("vm12345", "vm12345", "#{vol.key_file_backup(old_kek)}.tmp")
-      expect(FileUtils).to receive(:chown).with("vm12345", "vm12345", "#{legacy_file}.new.tmp")
-      expect(File.exist?(spdk_file)).to be(true)
-      rotate(vol)
-      expect_rotated(vol)
-      expect(File.exist?(spdk_file)).to be(false)
-    end
-
-    it "is a safe no-op on retry after a completed rotation (lost ack)" do
-      write_legacy(old_kek)
-      vol = volume("v0.3.1")
-      expect(FileUtils).to receive(:chown).with("vm12345", "vm12345", "#{vol.key_file_backup(old_kek)}.tmp")
-      expect(FileUtils).to receive(:chown).with("vm12345", "vm12345", "#{legacy_file}.new.tmp").twice # rewrite runs twice
-      rotate(vol)
-      expect { vol.rewrite_secrets(old_kek, new_kek) }.not_to raise_error # re-derives from the same backup
-      expect_rotated(vol)
-    end
-
-    it "raises and leaves the live file intact when it opens with neither KEK" do
-      unrelated = make_kek # wrapped with a KEK that is neither old nor new
-      write_spdk(unrelated)
-      vol = volume(nil)
-      expect(FileUtils).to receive(:chown).with("vm12345", "vm12345", "#{vol.key_file_backup(old_kek)}.tmp")
-      vol.back_up_key(old_kek)
-      expect { vol.rewrite_secrets(old_kek, new_kek) }.to raise_error(OpenSSL::Cipher::CipherError)
-      expect(File.exist?("#{spdk_file}.new")).to be(false)
-      expect(vol.read_config_dek(spdk_file, unrelated)).to eq(dek) # live untouched, .new never renamed
-    end
-
-    it "verify_rotated_secrets fails when the rotated file encodes a different DEK" do
-      vol = volume(nil)
-      backup = "#{spdk_file}.old"
-      rotated = "#{spdk_file}.new"
-      StorageKeyEncryption.new(old_kek).write_encrypted_dek(backup, dek)
-      different = {cipher: "AES_XTS", key: SecureRandom.random_bytes(32).unpack1("H*"), key2: dek_key2}
-      StorageKeyEncryption.new(new_kek).write_encrypted_dek(rotated, different)
-      expect { vol.verify_rotated_secrets(backup, old_kek, rotated, new_kek) }.to raise_error("secrets changed after rotation")
-      expect(File.exist?(rotated)).to be(true)
-    end
-
-    it "verify_rotated_secrets catches a config-v2 non-xts secret that rewrapped to a different value" do
-      vol = volume("v0.4.2")
-      source = "#{v2_file}.old"
-      rotated = "#{v2_file}.new"
-      xts_plaintext = [dek_key].pack("H*") + [dek_key2].pack("H*")
-      File.write(source, PerfectTOML.generate({"secrets" => {
-        "xts-key" => kek_secret(vol, old_kek, "xts-key", xts_plaintext),
-        "archive-access-key" => kek_secret(vol, old_kek, "archive-access-key", "AKIA-original"),
-      }}))
-      File.write(rotated, PerfectTOML.generate({"secrets" => {
-        "xts-key" => kek_secret(vol, new_kek, "xts-key", xts_plaintext),
-        "archive-access-key" => kek_secret(vol, new_kek, "archive-access-key", "AKIA-corrupted"),
-      }}))
-      expect { vol.verify_rotated_secrets(source, old_kek, rotated, new_kek) }.to raise_error("secrets changed after rotation")
-    end
-
-    it "retire_key_backup removes the old key's backup, leaving the live file" do
-      vol = volume("v0.3.1")
-      live = vol.config_key_file
-      File.write(live, "current")
-      backup = vol.key_file_backup(old_kek)
-      File.write(backup, "old")
-      vol.retire_key_backup(old_kek)
-      expect(File.exist?(backup)).to be(false)
-      expect(File.read(live)).to eq "current"
     end
   end
 end

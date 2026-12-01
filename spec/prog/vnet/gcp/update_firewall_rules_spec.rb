@@ -39,7 +39,7 @@ RSpec.describe Prog::Vnet::Gcp::UpdateFirewallRules do
     v = Prog::Vm::Nexus.assemble_with_sshable(project.id,
       location_id: location.id, unix_user: "test-user",
       boot_image: "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64",
-      name: "testvm", size: "c4a-standard-8", arch: "arm64").subject
+      name: "testvm", size: "c4a-standard-lssd-8", arch: "arm64").subject
     DB[:private_subnet_gcp_vpc].insert(private_subnet_id: v.user_nic.private_subnet.id, gcp_vpc_id: gcp_vpc.id)
     v
   }
@@ -421,13 +421,12 @@ RSpec.describe Prog::Vnet::Gcp::UpdateFirewallRules do
     end
   end
 
-  describe "namespaced name helpers" do
-    it "constructs firewall tag namespaced name from project_id and firewall ubid" do
-      expect(nx.send(:firewall_tag_namespaced_name, firewall)).to eq("test-gcp-project/ubicloud-fw-#{firewall.ubid}/active")
-    end
-
-    it "constructs subnet tag namespaced name from project_id and subnet ubid" do
-      expect(nx.send(:subnet_tag_namespaced_name)).to eq("test-gcp-project/ubicloud-subnet-#{ps.ubid}/active")
+  describe ".desired_tag_values" do
+    it "names the tag of each firewall with rules and the subnet tag, namespaced by project" do
+      expect(described_class.desired_tag_values(vm, "test-gcp-project")).to eq([
+        "test-gcp-project/ubicloud-fw-#{firewall.ubid}/active",
+        "test-gcp-project/ubicloud-subnet-#{ps.ubid}/active",
+      ])
     end
   end
 

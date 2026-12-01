@@ -34,12 +34,22 @@ class Prog::SetupHugepages < Prog::Base
     # get no hugepages rather than a negative count.
     hugepage_cnt = [vm_host.total_mem_gib * 42 / 43 - 5, 0].max
 
+    # arm64 VMs get 3.2 GiB per vCPU (see Scheduling::Allocator), and the IO
+    # CPUs are not sold to VMs. On hosts with more memory per CPU, hugepages
+    # beyond that stay unused while the host OS runs short of memory. x64 is
+    # not capped, as GPU VMs get more memory per vCPU.
+    if vm_host.arch == "arm64"
+      sellable_cnt = ((vm_host.total_cpus - vm_host.io_cpu_count) * 3.2r).ceil
+      hugepage_cnt = sellable_cnt if sellable_cnt < hugepage_cnt
+    end
+
     # Platforms with large kernel or driver preallocations keep less usable
     # memory than physical memory implies; clamp against measured
     # MemAvailable so the reservation cannot starve the host OS. With
-    # hugetlb_free_vmemmap=on, the kernel returns 16380 KiB of struct page
-    # memory per 1G page once the pages are reserved at boot, so add it back
-    # to the measurement taken before the reservation exists.
+    # hugetlb_free_vmemmap=on, the x64 kernel returns 16380 KiB of struct
+    # page memory per 1G page once the pages are reserved at boot, so add it
+    # back to the measurement taken before the reservation exists. The arm64
+    # kernel does not support it and frees nothing.
     host_meminfo = sshable.cmd("cat /proc/meminfo")
     available_memory_match = host_meminfo.match(/^MemAvailable:\s+(\d+) kB$/)
     fail "Couldn't extract available memory" unless available_memory_match
@@ -47,14 +57,14 @@ class Prog::SetupHugepages < Prog::Base
 
     # When the setup runs again on a host that booted with hugepages
     # reserved, MemAvailable no longer includes them. Add them back, minus
-    # the struct page memory already returned for 1G pages, so the clamp
-    # measures the same memory as on the first run.
+    # the struct page memory already returned for 1G pages on x64, so the
+    # clamp measures the same memory as on the first run.
     reserved_hugepages = host_meminfo[/^HugePages_Total:\s+(\d+)$/, 1].to_i
     reserved_hugepage_kib = host_meminfo[/^Hugepagesize:\s+(\d+) kB$/, 1].to_i
-    freed_vmemmap_kib = (reserved_hugepage_kib == 1048576) ? reserved_hugepages * 16380 : 0
+    freed_vmemmap_kib = (reserved_hugepage_kib == 1048576 && vm_host.arch != "arm64") ? reserved_hugepages * 16380 : 0
     available_kib += reserved_hugepages * reserved_hugepage_kib - freed_vmemmap_kib
 
-    vmemmap_kib = hugepage_cnt * 16380
+    vmemmap_kib = (vm_host.arch == "arm64") ? 0 : hugepage_cnt * 16380
     available_limit = [(available_kib + vmemmap_kib) / 1048576 - 4, 0].max
     if available_limit < hugepage_cnt
       Clog.emit("hugepage count clamped to available memory", {hugepage_clamp: {formula_count: hugepage_cnt, clamped_count: available_limit}})

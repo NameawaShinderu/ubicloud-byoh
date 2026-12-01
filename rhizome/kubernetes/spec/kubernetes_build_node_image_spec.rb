@@ -36,6 +36,8 @@ RSpec.describe KubernetesBuildNodeImage do
 
       expect(commands).to eq [
         "tee /etc/sysctl.d/72-clover-forward-packets.conf > /dev/null",
+        "mkdir -p /etc/systemd/networkd.conf.d",
+        "tee /etc/systemd/networkd.conf.d/90-clover-keep-foreign.conf > /dev/null",
         "apt-get update",
         "apt-get full-upgrade -y",
         "apt-get install -y ca-certificates curl gpg",
@@ -46,17 +48,21 @@ RSpec.describe KubernetesBuildNodeImage do
         "echo deb\\ \\[signed-by\\=/etc/apt/keyrings/kubernetes-apt-keyring.gpg\\]\\ https://pkgs.k8s.io/core:/stable:/v1.35/deb/\\ / | tee /etc/apt/sources.list.d/kubernetes.list > /dev/null",
         "apt-get update",
         "apt-get install -y containerd cri-tools kubelet kubeadm kubectl ruby-bundler",
-        "apt-get install -y linux-modules-extra-$(linux-version list | linux-version sort | tail -1)",
         "mkdir -p /etc/containerd",
         "containerd config default",
         "tee /etc/containerd/config.toml > /dev/null",
         "kubernetes/bin/install-node-exporter",
         "kubernetes/bin/install-prometheus",
         "apt-mark hold kubelet kubeadm kubectl",
-        "systemctl disable unattended-upgrades",
       ]
       expect(stdins).to eq(
         "tee /etc/sysctl.d/72-clover-forward-packets.conf > /dev/null" => described_class::SYSCTL_CONF,
+        "tee /etc/systemd/networkd.conf.d/90-clover-keep-foreign.conf > /dev/null" => <<~CONF,
+          [Network]
+          ManageForeignRoutingPolicyRules=no
+          ManageForeignRoutes=no
+          ManageForeignNextHops=no
+        CONF
         "tee /etc/containerd/config.toml > /dev/null" => "  SystemdCgroup = true\n",
       )
       expect(ENV["DEBIAN_FRONTEND"]).to eq "noninteractive"

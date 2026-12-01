@@ -6,21 +6,36 @@ RSpec.describe Prog::Vm::HostNexus do
   subject(:nx) { described_class.new(st) }
 
   let(:st) { described_class.assemble("192.168.0.1") }
-  let(:hetzner_ips) {
-    [
-      ["127.0.0.1/32", "127.0.0.1"],
-      ["30.30.30.32/29", "127.0.0.1"],
-      ["2a01:4f8:10a:128b::/64", "127.0.0.1"],
-    ].map {
-      Hosting::HetznerApis::IpInfo.new(ip_address: _1, source_host_ip: _2)
-    }
-  }
-
   let(:vm_host) { nx.vm_host }
   let(:sshable) { nx.sshable }
 
   before do
     allow(sshable).to receive(:start_fresh_session).and_return(Net::SSH::Connection::Session.allocate)
+  end
+
+  describe ".set_custom_kernel_version" do
+    it "sets the version in the frame of the host nexus" do
+      frame = st.stack.first
+      st.update(stack: [{"subject_id" => st.id}, frame])
+
+      described_class.set_custom_kernel_version([st.id], "6.8.0-1.1+ubi1")
+      expect(st.reload.stack).to eq([{"subject_id" => st.id}, frame.merge("custom_kernel_version" => "6.8.0-1.1+ubi1")])
+      expect(described_class.custom_kernel_version(st.id)).to eq("6.8.0-1.1+ubi1")
+
+      described_class.set_custom_kernel_version(st.id, false)
+      expect(described_class.custom_kernel_version(st.id)).to be(false)
+    end
+  end
+
+  describe ".custom_kernel_strands" do
+    it "returns the host nexus strands with the version" do
+      other = described_class.assemble("192.168.0.2")
+      described_class.set_custom_kernel_version([st.id, other.id], "6.8.0-1.1+ubi1")
+      described_class.set_custom_kernel_version(other.id, "6.8.0-2.2+ubi1")
+      described_class.assemble("192.168.0.3")
+
+      expect(described_class.custom_kernel_strands("6.8.0-1.1+ubi1").select_map(:id)).to eq([st.id])
+    end
   end
 
   describe ".assemble" do
@@ -42,115 +57,49 @@ RSpec.describe Prog::Vm::HostNexus do
       expect(st.subject.provider).to be_nil
     end
 
-    it "creates addresses properly and sets the server name for a hetzner host" do
-      api = instance_double(Hosting::HetznerApis)
-      allow(Hosting::ProviderApis).to receive(:for).and_return(api)
-      expect(api).to receive(:pull_ips).and_return(hetzner_ips)
-      expect(api).to receive(:pull_data_center).and_return("fsn1-dc14")
-      expect(api).to receive(:pull_inventory).and_return(server_model: "AX102")
-      expect(api).to receive(:set_server_name).and_return(nil)
+    it "creates the given ipv4 subnets and populates their addresses" do
+      st = described_class.assemble("127.0.0.1", ipv4_subnets: ["89.117.242.160/28", "89.117.243.8/30"])
+      expect(st.subject.assigned_subnets.map { it.cidr.to_s }).to contain_exactly("127.0.0.1/32", "89.117.242.160/28", "89.117.243.8/30")
+      expect(st.subject.assigned_host_addresses.map { it.ip.to_s }).to eq(["127.0.0.1/32"])
+      expect(DB[:ipv4_address].select_order_map(:ip).map(&:to_s)).to eq((160..175).map { "89.117.242.#{it}" } + (8..11).map { "89.117.243.#{it}" })
+    end
+
+    it "keeps the host ip, network and broadcast address out of the pool of a subnet holding the host ip" do
+      st = described_class.assemble("146.94.217.2", ipv4_subnets: ["146.94.217.2/28"])
+      expect(st.subject.assigned_subnets.map { it.cidr.to_s }).to contain_exactly("146.94.217.2/32", "146.94.217.0/28")
+      expect(DB[:ipv4_address].select_order_map(:ip).map(&:to_s)).to eq(["146.94.217.1"] + (3..14).map { "146.94.217.#{it}" })
+    end
+
+    it "creates the provider and the host address for a provider without an api" do
+      st = described_class.assemble("127.0.0.1", provider_name: "other", server_identifier: "1")
+      expect(st.subject.provider_name).to eq("other")
+      expect(st.subject.provider.server_identifier).to eq("1")
+      expect(st.subject.assigned_subnets.map { it.cidr.to_s }).to eq(["127.0.0.1/32"])
+      expect(st.subject.assigned_host_addresses.map { it.ip.to_s }).to eq(["127.0.0.1/32"])
+    end
+
+    it "sets the server name and leaves the other provider api pulls to the strand for a hetzner host" do
+      rename = stub_request(:post, "https://robot-ws.your-server.de/server/1").to_return(status: 200, body: "{}")
       st = described_class.assemble("127.0.0.1", provider_name: HostProvider::HETZNER_PROVIDER_NAME, server_identifier: "1")
-      expect(st).to be_a Strand
+      expect(rename.with(body: {server_name: st.subject.ubid})).to have_been_requested.once
       expect(st.label).to eq("start")
-      expect(st.subject.inventory.server_model).to eq "AX102"
-      expect(st.subject.assigned_subnets.count).to eq(3)
-      expect(st.subject.assigned_subnets.map { it.cidr.to_s }.sort).to eq(["127.0.0.1/32", "30.30.30.32/29", "2a01:4f8:10a:128b::/64"].sort)
-
-      expect(st.subject.assigned_host_addresses.count).to eq(1)
-      expect(st.subject.assigned_host_addresses.first.ip.to_s).to eq("127.0.0.1/32")
       expect(st.subject.provider_name).to eq(HostProvider::HETZNER_PROVIDER_NAME)
-      expect(st.subject.data_center).to eq("fsn1-dc14")
+      expect(st.subject.assigned_subnets).to eq []
+      expect(st.subject.data_center).to be_nil
+      expect(st.subject.inventory).to be_nil
     end
 
-    it "creates addresses from the leaseweb api" do
-      allow(Config).to receive_messages(
-        leaseweb_connection_string: "https://api.leaseweb.com",
-        leaseweb_api_key: "key123",
-      )
-      rows = [
-        {ip: "216.22.50.197/26", prefixLength: 26, type: "NORMAL_IP", networkType: "PUBLIC", mainIp: true, gateway: "216.22.50.254"},
-        {ip: "216.22.15.64/26", prefixLength: 26, type: "NORMAL_IP", networkType: "PUBLIC", mainIp: false, gateway: ""},
-        {ip: "216.22.15.65/26", prefixLength: 26, type: "NORMAL_IP", networkType: "PUBLIC", mainIp: false, gateway: ""},
-        {ip: "2607:f5b7:3:104::_64/64", prefixLength: 64, type: "NORMAL_IP", networkType: "PUBLIC", mainIp: false, gateway: ""},
-      ]
-      stub_request(:get, "https://api.leaseweb.com/bareMetals/v2/servers/123/ips").with(query: {limit: 50, offset: 0})
-        .to_return(status: 200, body: JSON.generate(ips: rows, _metadata: {totalCount: rows.length}))
-      stub_request(:get, "https://api.leaseweb.com/bareMetals/v2/servers/123")
-        .to_return(status: 200, body: JSON.generate(
-          location: {site: "AMS-01", suite: "8", rack: "9200"},
-          rack: {capacity: "10G"},
-          specs: {
-            chassis: "HPE RL300",
-            cpu: {type: "Ampere Altra Max M128-30", quantity: 2},
-            ram: {size: 512, unit: "GB"},
-            hdd: [{size: 3.84, unit: "TB", amount: 2, type: "NVME"}],
-          },
-          contract: {billingCycle: 1, billingFrequency: "MONTH", pricePerFrequency: "512.34", currency: "EUR"},
-        ))
-      stub_request(:put, "https://api.leaseweb.com/bareMetals/v2/servers/123").to_return(status: 204)
-
-      st = described_class.assemble("216.22.50.197", provider_name: HostProvider::LEASEWEB_PROVIDER_NAME, server_identifier: "123")
-      expect(st.subject.provider_name).to eq(HostProvider::LEASEWEB_PROVIDER_NAME)
-      expect(st.subject.data_center).to eq("AMS-01-8-9200")
-      expect(st.subject.inventory).to have_attributes(
-        server_model: "HPE RL300",
-        cpu: "2x Ampere Altra Max M128-30",
-        memory: "512GB",
-        storage: "2x 3.84TB NVMe SSD",
-        uplink: "10Gbps",
-        gpu: nil,
-        monthly_price: BigDecimal("512.34"),
-        currency: "EUR",
-      )
-      expect(st.subject.assigned_subnets.map { it.cidr.to_s }.sort).to eq(["216.22.15.64/26", "216.22.50.197/32", "2607:f5b7:3:104::/64"])
-      # Only the gatewayed main IP is claimed; the routed block and prefix are VM space.
-      expect(st.subject.assigned_host_addresses.map { it.ip.to_s }).to eq ["216.22.50.197/32"]
-      # The block's network and broadcast addresses stay out of the VM pool.
-      expect(DB[:ipv4_address].select_order_map(:ip).map(&:to_s)).to eq((65..126).map { "216.22.15.#{it}" })
-    end
-
-    it "creates addresses from the leaseweb-eu org with its own key" do
-      allow(Config).to receive_messages(
-        leaseweb_connection_string: "https://api.leaseweb.com",
-        leaseweb_eu_api_key: "eu-key",
-      )
-      rows = [
-        {ip: "212.95.60.214/26", prefixLength: 26, type: "NORMAL_IP", networkType: "PUBLIC", mainIp: true, gateway: "212.95.60.254"},
-      ]
-      eu = {headers: {"X-Lsw-Auth" => "eu-key"}}
-      stub_request(:get, "https://api.leaseweb.com/bareMetals/v2/servers/456/ips").with(query: {limit: 50, offset: 0}, **eu)
-        .to_return(status: 200, body: JSON.generate(ips: rows, _metadata: {totalCount: rows.length}))
-      stub_request(:get, "https://api.leaseweb.com/bareMetals/v2/servers/456").with(**eu)
-        .to_return(status: 200, body: JSON.generate(
-          location: {site: "FRA-10", suite: "2", rack: "11"},
-          rack: {capacity: "10G"},
-          specs: {
-            chassis: "Dell R6615",
-            cpu: {type: "AMD EPYC 9354P", quantity: 1},
-            ram: {size: 384, unit: "GB"},
-            hdd: [{size: 1.92, unit: "TB", amount: 2, type: "NVME"}],
-          },
-          contract: {billingCycle: 1, billingFrequency: "MONTH", pricePerFrequency: "441.00", currency: "EUR"},
-        ))
-      stub_request(:put, "https://api.leaseweb.com/bareMetals/v2/servers/456").with(**eu).to_return(status: 204)
-
-      st = described_class.assemble("212.95.60.214", provider_name: HostProvider::LEASEWEB_EU_PROVIDER_NAME, server_identifier: "456")
-      expect(st.subject.provider_name).to eq(HostProvider::LEASEWEB_EU_PROVIDER_NAME)
-      expect(st.subject.data_center).to eq("FRA-10-2-11")
-      expect(st.subject.inventory.monthly_price).to eq(BigDecimal("441.00"))
-      expect(st.subject.assigned_host_addresses.map { it.ip.to_s }).to eq ["212.95.60.214/32"]
+    it "fails for a server identifier the provider does not know" do
+      stub_request(:post, "https://robot-ws.your-server.de/server/1").to_return(status: 404, body: "{}")
+      expect {
+        described_class.assemble("127.0.0.1", provider_name: HostProvider::HETZNER_PROVIDER_NAME, server_identifier: "1")
+      }.to raise_error(Excon::Error::NotFound)
     end
 
     it "does not set the server name in development" do
       expect(Config).to receive(:development?).and_return(true)
-      api = instance_double(Hosting::HetznerApis)
-      allow(Hosting::ProviderApis).to receive(:for).and_return(api)
-      expect(api).to receive(:pull_ips).and_return(hetzner_ips)
-      expect(api).to receive(:pull_data_center).and_return("fsn1-dc14")
-      expect(api).to receive(:pull_inventory).and_return(server_model: "AX102")
-      expect(api).not_to receive(:set_server_name)
-
-      described_class.assemble("127.0.0.1", provider_name: HostProvider::HETZNER_PROVIDER_NAME, server_identifier: "1")
+      st = described_class.assemble("127.0.0.1", provider_name: HostProvider::HETZNER_PROVIDER_NAME, server_identifier: "1")
+      expect(st.label).to eq("start")
     end
 
     it "stores vhost_block_backend settings in stack" do
@@ -159,6 +108,22 @@ RSpec.describe Prog::Vm::HostNexus do
 
       st = described_class.assemble("1.2.3.4")
       expect(st.stack.first["vhost_block_backend_version"]).to eq(Config.vhost_block_backend_version)
+    end
+
+    it "stores install_os in stack" do
+      st = described_class.assemble("127.0.0.1")
+      expect(st.stack.first["install_os"]).to be false
+
+      st = described_class.assemble("1.2.3.4", install_os: true)
+      expect(st.stack.first["install_os"]).to be true
+
+      st = described_class.assemble("1.2.3.5", install_os: "Debian-1300-trixie-amd64-base.tar.gz")
+      expect(st.stack.first["install_os"]).to eq "Debian-1300-trixie-amd64-base.tar.gz"
+    end
+
+    it "stores ipv6_disabled on the host" do
+      expect(described_class.assemble("127.0.0.1").subject.ipv6_disabled).to be false
+      expect(described_class.assemble("1.2.3.4", ipv6_disabled: true).subject.ipv6_disabled).to be true
     end
 
     it "takes pinned host keys only for a generic provider host" do
@@ -376,23 +341,173 @@ RSpec.describe Prog::Vm::HostNexus do
         expect(st.subject.ipv6_mode).to eq("ula")
       end
     end
-
-    it "stores install_os in stack" do
-      st = described_class.assemble("127.0.0.1")
-      expect(st.stack.first["install_os"]).to be false
-
-      st = described_class.assemble("1.2.3.4", install_os: true)
-      expect(st.stack.first["install_os"]).to be true
-    end
   end
 
   def assemble_hetzner_host(**)
-    api = instance_double(Hosting::HetznerApis, pull_ips: nil, pull_data_center: "fsn1-dc14", pull_inventory: {server_model: "AX102"}, set_server_name: nil)
-    allow(Hosting::ProviderApis).to receive(:for).and_return(api)
+    stub_request(:post, "https://robot-ws.your-server.de/server/1").to_return(status: 200, body: "{}")
     described_class.assemble("127.0.0.1", provider_name: HostProvider::HETZNER_PROVIDER_NAME, server_identifier: "1", **)
   end
 
+  def stub_hetzner_server(dc: "fsn1-dc14")
+    stub_request(:get, "https://robot-ws.your-server.de/server/1").to_return(status: 200, body: JSON.generate(server: {dc:, product: "AX102"}))
+  end
+
+  describe "#create_addresses" do
+    let(:st) { assemble_hetzner_host }
+
+    before do
+      stub_request(:get, "https://robot-ws.your-server.de/ip").to_return(status: 200, body: JSON.generate([{ip: {ip: "127.0.0.1", server_ip: "127.0.0.1"}}]))
+      stub_request(:get, "https://robot-ws.your-server.de/subnet").to_return(status: 200, body: JSON.generate([
+        {subnet: {ip: "30.30.30.32", mask: 29, server_ip: "127.0.0.1"}},
+        {subnet: {ip: "2a01:4f8:10a:128b::", mask: 64, server_ip: "127.0.0.1"}},
+      ]))
+      stub_request(:get, "https://robot-ws.your-server.de/failover").to_return(status: 404)
+    end
+
+    it "creates the addresses from the provider api, sets a deadline, and hops to pull_server_info" do
+      expect { nx.create_addresses }.to hop("pull_server_info")
+      expect(vm_host.assigned_subnets_dataset.select_map(:cidr).map(&:to_s).sort).to eq ["127.0.0.1/32", "2a01:4f8:10a:128b::/64", "30.30.30.32/29"]
+      expect(vm_host.assigned_host_addresses_dataset.select_map(:ip).map(&:to_s)).to eq ["127.0.0.1/32"]
+      expect(nx.strand.stack.first["deadline_target"]).to eq("setup_ssh_keys")
+    end
+
+    it "does not create the addresses again when run again" do
+      counts = -> { [Address.count, AssignedHostAddress.count, DB[:ipv4_address].count] }
+      expect { nx.create_addresses }.to hop("pull_server_info")
+      expect(counts.call).to eq [3, 1, 8]
+      expect { described_class.new(Strand[st.id]).create_addresses }.to hop("pull_server_info")
+      expect(counts.call).to eq [3, 1, 8]
+    end
+  end
+
+  describe "#pull_server_info" do
+    let(:st) { assemble_hetzner_host }
+
+    it "sets the data center, creates the inventory, and hops to setup_ssh_keys" do
+      stub_hetzner_server
+      expect { nx.pull_server_info }.to hop("setup_ssh_keys")
+      expect(vm_host.reload.data_center).to eq "fsn1-dc14"
+      expect(vm_host.inventory.server_model).to eq "AX102"
+    end
+
+    it "updates the data center and keeps the existing inventory when run again" do
+      VmHostInventory.create(server_model: "AX102", monthly_price: 100, currency: "EUR") { it.id = vm_host.id }
+      stub_hetzner_server(dc: "fsn1-dc15")
+      expect { nx.pull_server_info }.to hop("setup_ssh_keys")
+      expect(vm_host.reload.data_center).to eq "fsn1-dc15"
+      expect(vm_host.inventory).to have_attributes(server_model: "AX102", monthly_price: 100, currency: "EUR")
+    end
+
+    context "when installing the OS" do
+      let(:st) { assemble_hetzner_host(install_os: true) }
+
+      it "hops to install_host_os" do
+        stub_hetzner_server
+        expect { nx.pull_server_info }.to hop("install_host_os")
+      end
+    end
+  end
+
+  describe "leaseweb provider labels" do
+    def run_provider_labels(st)
+      nx = described_class.new(st)
+      expect { nx.start }.to hop("create_addresses")
+      expect { nx.create_addresses }.to hop("pull_server_info")
+      expect { nx.pull_server_info }.to hop("setup_ssh_keys")
+      st.subject.reload
+    end
+
+    it "creates addresses and inventory from the leaseweb api" do
+      allow(Config).to receive_messages(
+        leaseweb_connection_string: "https://api.leaseweb.com",
+        leaseweb_api_key: "key123",
+      )
+      rows = [
+        {ip: "216.22.50.197/26", prefixLength: 26, type: "NORMAL_IP", networkType: "PUBLIC", mainIp: true, gateway: "216.22.50.254"},
+        {ip: "216.22.15.64/26", prefixLength: 26, type: "NORMAL_IP", networkType: "PUBLIC", mainIp: false, gateway: ""},
+        {ip: "216.22.15.65/26", prefixLength: 26, type: "NORMAL_IP", networkType: "PUBLIC", mainIp: false, gateway: ""},
+        {ip: "2607:f5b7:3:104::_64/64", prefixLength: 64, type: "NORMAL_IP", networkType: "PUBLIC", mainIp: false, gateway: ""},
+      ]
+      stub_request(:get, "https://api.leaseweb.com/bareMetals/v2/servers/123/ips").with(query: {limit: 50, offset: 0})
+        .to_return(status: 200, body: JSON.generate(ips: rows, _metadata: {totalCount: rows.length}))
+      stub_request(:get, "https://api.leaseweb.com/bareMetals/v2/servers/123")
+        .to_return(status: 200, body: JSON.generate(
+          location: {site: "AMS-01", suite: "8", rack: "9200"},
+          rack: {capacity: "10G"},
+          specs: {
+            chassis: "HPE RL300",
+            cpu: {type: "Ampere Altra Max M128-30", quantity: 2},
+            ram: {size: 512, unit: "GB"},
+            hdd: [{size: 3.84, unit: "TB", amount: 2, type: "NVME"}],
+          },
+          contract: {billingCycle: 1, billingFrequency: "MONTH", pricePerFrequency: "512.34", currency: "EUR"},
+        ))
+      stub_request(:put, "https://api.leaseweb.com/bareMetals/v2/servers/123").to_return(status: 204)
+
+      vmh = run_provider_labels(described_class.assemble("216.22.50.197", provider_name: HostProvider::LEASEWEB_PROVIDER_NAME, server_identifier: "123"))
+      expect(vmh.provider_name).to eq(HostProvider::LEASEWEB_PROVIDER_NAME)
+      expect(vmh.data_center).to eq("AMS-01-8-9200")
+      expect(vmh.inventory).to have_attributes(
+        server_model: "HPE RL300",
+        cpu: "2x Ampere Altra Max M128-30",
+        memory: "512GB",
+        storage: "2x 3.84TB NVMe SSD",
+        uplink: "10Gbps",
+        gpu: nil,
+        monthly_price: BigDecimal("512.34"),
+        currency: "EUR",
+      )
+      expect(vmh.assigned_subnets.map { it.cidr.to_s }.sort).to eq(["216.22.15.64/26", "216.22.50.197/32", "2607:f5b7:3:104::/64"])
+      # Only the gatewayed main IP is claimed; the routed block and prefix are VM space.
+      expect(vmh.assigned_host_addresses.map { it.ip.to_s }).to eq ["216.22.50.197/32"]
+      # The block's network and broadcast addresses stay out of the VM pool.
+      expect(DB[:ipv4_address].select_order_map(:ip).map(&:to_s)).to eq((65..126).map { "216.22.15.#{it}" })
+    end
+
+    it "creates addresses from the leaseweb-eu org with its own key" do
+      allow(Config).to receive_messages(
+        leaseweb_connection_string: "https://api.leaseweb.com",
+        leaseweb_eu_api_key: "eu-key",
+      )
+      rows = [
+        {ip: "212.95.60.214/26", prefixLength: 26, type: "NORMAL_IP", networkType: "PUBLIC", mainIp: true, gateway: "212.95.60.254"},
+      ]
+      eu = {headers: {"X-Lsw-Auth" => "eu-key"}}
+      stub_request(:get, "https://api.leaseweb.com/bareMetals/v2/servers/456/ips").with(query: {limit: 50, offset: 0}, **eu)
+        .to_return(status: 200, body: JSON.generate(ips: rows, _metadata: {totalCount: rows.length}))
+      stub_request(:get, "https://api.leaseweb.com/bareMetals/v2/servers/456").with(**eu)
+        .to_return(status: 200, body: JSON.generate(
+          location: {site: "FRA-10", suite: "2", rack: "11"},
+          rack: {capacity: "10G"},
+          specs: {
+            chassis: "Dell R6615",
+            cpu: {type: "AMD EPYC 9354P", quantity: 1},
+            ram: {size: 384, unit: "GB"},
+            hdd: [{size: 1.92, unit: "TB", amount: 2, type: "NVME"}],
+          },
+          contract: {billingCycle: 1, billingFrequency: "MONTH", pricePerFrequency: "441.00", currency: "EUR"},
+        ))
+      stub_request(:put, "https://api.leaseweb.com/bareMetals/v2/servers/456").with(**eu).to_return(status: 204)
+
+      vmh = run_provider_labels(described_class.assemble("212.95.60.214", provider_name: HostProvider::LEASEWEB_EU_PROVIDER_NAME, server_identifier: "456"))
+      expect(vmh.provider_name).to eq(HostProvider::LEASEWEB_EU_PROVIDER_NAME)
+      expect(vmh.data_center).to eq("FRA-10-2-11")
+      expect(vmh.inventory.monthly_price).to eq(BigDecimal("441.00"))
+      expect(vmh.assigned_host_addresses.map { it.ip.to_s }).to eq ["212.95.60.214/32"]
+    end
+  end
+
   describe "#start" do
+    it "hops to create_addresses for a host with a provider" do
+      nx = described_class.new(assemble_hetzner_host(install_os: true))
+      expect { nx.start }.to hop("create_addresses")
+    end
+
+    it "hops to setup_ssh_keys for a host whose provider has no api" do
+      st = described_class.assemble("192.168.0.2", provider_name: "other", server_identifier: "1")
+      expect { described_class.new(st).start }.to hop("setup_ssh_keys")
+    end
+
     it "hops to install_host_os when assembled with install_os" do
       st = described_class.assemble("192.168.0.2", install_os: true)
       expect { described_class.new(st).start }.to hop("install_host_os")
@@ -410,15 +525,31 @@ RSpec.describe Prog::Vm::HostNexus do
       expect(nx.strand.stack.first["deadline_target"]).to eq("setup_ssh_keys")
     end
 
+    it "extends the shorter setup_ssh_keys deadline set by create_addresses" do
+      nx = described_class.new(assemble_hetzner_host(install_os: true))
+      nx.register_deadline("setup_ssh_keys", 10 * 60, message: "create addresses and pull server info")
+      expect { nx.install_host_os }.to hop("start", "Hetzner::InstallOs")
+      expect(Time.new(nx.strand.stack.first["deadline_at"])).to be_within(5).of(Time.now + 2 * 60 * 60)
+    end
+
     it "hops to setup_ssh_keys without installing when the host is not on Hetzner" do
       st = described_class.assemble("192.168.0.2", install_os: true)
       expect { described_class.new(st).install_host_os }.to hop("setup_ssh_keys")
     end
 
-    it "hops to setup_ssh_keys once the OS is installed" do
+    it "does not set os_image_filename when install_os is true" do
       nx = described_class.new(assemble_hetzner_host(install_os: true))
-      nx.strand.retval = {"msg" => "operating system installed"}
-      expect { nx.install_host_os }.to hop("setup_ssh_keys")
+      expect { nx.install_host_os }.to hop("start", "Hetzner::InstallOs") { !it.strand_update_args[:stack].first.key?("os_image_filename") }
+    end
+
+    it "passes the image filename to Hetzner::InstallOs when install_os is a string" do
+      nx = described_class.new(assemble_hetzner_host(install_os: "Debian-1300-trixie-amd64-base.tar.gz"))
+      expect { nx.install_host_os }.to hop("start", "Hetzner::InstallOs") { it.strand_update_args[:stack].first["os_image_filename"] == "Debian-1300-trixie-amd64-base.tar.gz" }
+    end
+
+    it "returns to setup_ssh_keys once the OS is installed" do
+      nx = described_class.new(assemble_hetzner_host(install_os: true))
+      expect { nx.install_host_os }.to hop("start", "Hetzner::InstallOs") { it.strand_update_args[:stack].first["link"] == ["Vm::HostNexus", "setup_ssh_keys"] }
     end
   end
 
@@ -521,27 +652,99 @@ RSpec.describe Prog::Vm::HostNexus do
   end
 
   describe "#bootstrap_rhizome" do
-    it "pushes a bootstrap rhizome process" do
+    it "pushes a bootstrap rhizome process, returning to check_ip_reachability" do
       expect { nx.bootstrap_rhizome }.to hop("start", "BootstrapRhizome") { |hop|
-        expect(hop.strand_update_args[:stack].first).to include("target_folder" => "host")
+        expect(hop.strand_update_args[:stack].first).to include("target_folder" => "host", "link" => ["Vm::HostNexus", "check_ip_reachability"])
         expect(hop.strand_update_args[:stack].first).not_to have_key("pin_host_keys")
       }
     end
+  end
 
-    it "hops to check_ip_reachability once BootstrapRhizome has returned" do
-      nx.strand.retval = {"msg" => "rhizome user bootstrapped and source installed"}
-      expect { nx.bootstrap_rhizome }.to hop("check_ip_reachability")
+  describe "#configure_storage_trim" do
+    it "pushes the setup program, returning to wait" do
+      expect { nx.configure_storage_trim }.to hop("start", "SetupStorageTrim") { |hop|
+        expect(hop.strand_update_args[:stack].first).to include("link" => ["Vm::HostNexus", "wait"])
+      }
+    end
+  end
+
+  describe "#enable_csum_guard" do
+    it "pushes the setup program to install the guard" do
+      expect { nx.enable_csum_guard }.to hop("start", "SetupCsumGuard") { |hop|
+        expect(hop.strand_update_args[:stack].first).to include("enable" => true)
+      }
+    end
+
+    it "decrements the semaphore and hops to wait once the guard is installed" do
+      nx.incr_enable_csum_guard
+      nx.strand.retval = {"msg" => "csum guard installed"}
+      expect { nx.enable_csum_guard }.to hop("wait")
+      expect(vm_host.enable_csum_guard_set?).to be false
+    end
+
+    it "decrements the semaphore and hops to wait after a failed install, which paged" do
+      nx.incr_enable_csum_guard
+      nx.strand.retval = {"msg" => "csum guard install failed"}
+      expect { nx.enable_csum_guard }.to hop("wait")
+      expect(vm_host.enable_csum_guard_set?).to be false
+    end
+  end
+
+  describe "#disable_csum_guard" do
+    it "pushes the setup program to uninstall the guard" do
+      expect { nx.disable_csum_guard }.to hop("start", "SetupCsumGuard") { |hop|
+        expect(hop.strand_update_args[:stack].first).to include("enable" => false)
+      }
+    end
+
+    it "decrements the semaphore and hops to wait once the guard is uninstalled" do
+      nx.incr_disable_csum_guard
+      nx.strand.retval = {"msg" => "csum guard uninstalled"}
+      expect { nx.disable_csum_guard }.to hop("wait")
+      expect(vm_host.disable_csum_guard_set?).to be false
+    end
+  end
+
+  describe "#upgrade_ubiblk" do
+    let(:version) { Config.vhost_block_backend_version }
+
+    before do
+      vm_host.update(arch: "x64")
+      nx.incr_upgrade_ubiblk
+    end
+
+    it "buds the setup of the latest version when the host doesn't have it" do
+      VhostBlockBackend.create(version: "v0.2.2", allocation_weight: 100, vm_host_id: vm_host.id)
+      expect { nx.upgrade_ubiblk }.to hop("wait_upgrade_ubiblk")
+      child = Strand.first(parent_id: st.id, prog: "Storage::SetupVhostBlockBackend")
+      expect(child.stack.first).to include("version" => version, "allocation_weight" => 100, "disable_others" => true)
+      expect(vm_host.upgrade_ubiblk_set?).to be false
+    end
+
+    it "logs and hops to wait when the host already has the latest version" do
+      latest = VhostBlockBackend.create(version:, allocation_weight: 0, vm_host_id: vm_host.id)
+      expect(Clog).to receive(:emit).with("Skipping ubiblk upgrade, version already installed", ubiblk_upgrade_skipped: {vm_host_ubid: vm_host.ubid, version:})
+      expect { nx.upgrade_ubiblk }.to hop("wait")
+      expect(latest.reload.allocation_weight).to eq(0)
+      expect(Strand.where(parent_id: st.id)).to be_empty
+      expect(vm_host.upgrade_ubiblk_set?).to be false
+    end
+  end
+
+  describe "#wait_upgrade_ubiblk" do
+    it "hops to wait once the setup is done" do
+      expect { nx.wait_upgrade_ubiblk }.to hop("wait")
+    end
+
+    it "donates its time while the setup is running" do
+      Strand.create(parent_id: st.id, prog: "Storage::SetupVhostBlockBackend", label: "start", lease: Time.now + 10)
+      expect { nx.wait_upgrade_ubiblk }.to nap(120)
     end
   end
 
   describe "#check_ip_reachability" do
-    it "pushes the ip reachability program" do
-      expect { nx.check_ip_reachability }.to hop("start", "CheckIpReachability")
-    end
-
-    it "hops to prep once CheckIpReachability has returned" do
-      nx.strand.retval = {"msg" => "all ip addresses are reachable"}
-      expect { nx.check_ip_reachability }.to hop("prep")
+    it "pushes the ip reachability program, returning to prep" do
+      expect { nx.check_ip_reachability }.to hop("start", "CheckIpReachability") { it.strand_update_args[:stack].first["link"] == ["Vm::HostNexus", "prep"] }
     end
 
     it "skips the check for BYOH hosts" do
@@ -565,14 +768,19 @@ RSpec.describe Prog::Vm::HostNexus do
         "InstallDnsmasq",
         "LearnCpu",
         "LearnMemory",
+        "LearnNetwork",
         "LearnOs",
         "LearnPci",
         "LearnStorage",
+        "SetupCsumGuard",
         "SetupNftables",
         "SetupNodeExporter",
+        "SetupStorageTrim",
         "SetupSysstat",
         "Vm::PrepHost",
       ])
+      csum_guard = Strand.first(parent_id: st.id, prog: "SetupCsumGuard")
+      expect(csum_guard.stack.first["enable"]).to be true
     end
 
     it "sets up the egress NAT on a BYOH host only" do
@@ -603,22 +811,6 @@ RSpec.describe Prog::Vm::HostNexus do
       expect(Strand.where(parent_id: st.id).select_map(:prog)).to include("SetupNdpProxy")
     end
 
-    it "sets up the ndp proxy alongside LearnNetwork when net6 is not known yet" do
-      vm_host.update(ndp_needed: true)
-
-      expect { nx.prep }.to hop("wait_prep")
-
-      child_progs = Strand.where(parent_id: st.id).select_map(:prog)
-      expect(child_progs).to include("SetupNdpProxy", "LearnNetwork")
-    end
-
-    it "learns the network from the host if it is not set a-priori" do
-      expect { nx.prep }.to hop("wait_prep")
-
-      child_progs = Strand.where(parent_id: st.id).select_map(:prog)
-      expect(child_progs).to include("LearnNetwork")
-    end
-
     it "passes format_storage to LearnStorage when assembled with install_os, regardless of provider" do
       st = described_class.assemble("192.168.0.2", install_os: true)
       expect { described_class.new(st).prep }.to hop("wait_prep")
@@ -634,9 +826,11 @@ RSpec.describe Prog::Vm::HostNexus do
   end
 
   describe "#os_supports_slices?" do
-    it "returns true if the OS supports slices" do
+    it "returns true unless the OS is Ubuntu 22.04" do
       expect(nx.os_supports_slices?("ubuntu-22.04")).to be false
       expect(nx.os_supports_slices?("ubuntu-24.04")).to be true
+      expect(nx.os_supports_slices?("ubuntu-26.04")).to be true
+      expect(nx.os_supports_slices?("debian-13")).to be true
     end
   end
 
@@ -644,7 +838,7 @@ RSpec.describe Prog::Vm::HostNexus do
     it "updates the vm_host record from the finished programs" do
       Strand.create(parent_id: st.id, prog: "LearnMemory", label: "start", exitval: {"mem_gib" => 1})
       Strand.create(parent_id: st.id, prog: "LearnOs", label: "start", exitval: {"os_version" => "ubuntu-24.04"})
-      Strand.create(parent_id: st.id, prog: "LearnCpu", label: "start", exitval: {"arch" => "arm64", "total_sockets" => 2, "total_dies" => 3, "total_cores" => 4, "total_cpus" => 5, "cpu_numa_nodes" => [0, 0, 1, 1, nil]})
+      Strand.create(parent_id: st.id, prog: "LearnCpu", label: "start", exitval: {"arch" => "arm64", "total_sockets" => 2, "total_dies" => 3, "total_cores" => 4, "total_cpus" => 5, "cpu_numa_nodes" => [0, 0, 1, 1, nil], "cpu_cores" => [0, 1, 2, 3, 0]})
       Strand.create(parent_id: st.id, prog: "ArbitraryOtherProg", label: "start", exitval: {})
 
       expect { nx.wait_prep }.to hop("setup_hugepages")
@@ -657,8 +851,17 @@ RSpec.describe Prog::Vm::HostNexus do
       expect(vm_host.total_cpus).to eq 5
       expect(vm_host.total_dies).to eq 3
       expect(vm_host.total_sockets).to eq 2
-      expect(VmHostCpu.where(vm_host_id: vm_host.id).select_order_map([:cpu_number, :io, :numa_node])).to eq [[0, true, 0], [1, true, 0], [2, false, 1], [3, false, 1], [4, false, nil]]
+      expect(VmHostCpu.where(vm_host_id: vm_host.id).select_order_map([:cpu_number, :io, :numa_node, :core_number])).to eq [[0, true, 0, 0], [1, false, 0, 1], [2, false, 1, 2], [3, false, 1, 3], [4, true, nil, 0]]
       expect(vm_host.used_cores).to eq 1
+    end
+
+    it "makes the io cpus whole cores when a core's hyperthreads are not numbered next to each other" do
+      Strand.create(parent_id: st.id, prog: "LearnCpu", label: "start", exitval: {"arch" => "x64", "total_sockets" => 1, "total_dies" => 1, "total_cores" => 4, "total_cpus" => 8, "cpu_numa_nodes" => [0] * 8, "cpu_cores" => [0, 1, 2, 3, 0, 1, 2, 3]})
+
+      expect { nx.wait_prep }.to hop("setup_hugepages")
+
+      expect(VmHostCpu.where(vm_host_id: vm_host.id, io: true).select_order_map(:cpu_number)).to eq [0, 4]
+      expect(vm_host.reload.used_cores).to eq 1
     end
 
     it "reserves no IO cpus on generic hosts" do
@@ -667,7 +870,7 @@ RSpec.describe Prog::Vm::HostNexus do
         hp.provider_name = HostProvider::GENERIC_PROVIDER_NAME
         hp.server_identifier = "byoh-1"
       end
-      Strand.create(parent_id: st.id, prog: "LearnCpu", label: "start", exitval: {"arch" => "x64", "total_sockets" => 1, "total_dies" => 1, "total_cores" => 4, "total_cpus" => 8, "cpu_numa_nodes" => [0] * 8})
+      Strand.create(parent_id: st.id, prog: "LearnCpu", label: "start", exitval: {"arch" => "x64", "total_sockets" => 1, "total_dies" => 1, "total_cores" => 4, "total_cpus" => 8, "cpu_numa_nodes" => [0] * 8, "cpu_cores" => [0, 1, 2, 3, 0, 1, 2, 3]})
 
       expect { nx.wait_prep }.to hop("setup_hugepages")
 
@@ -678,19 +881,19 @@ RSpec.describe Prog::Vm::HostNexus do
 
     it "creates vm_host_cpu rows for the online cpus a BYOH host reports" do
       cpu_numbers = [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15]
-      Strand.create(parent_id: st.id, prog: "LearnCpu", label: "start", exitval: {"arch" => "x64", "total_sockets" => 1, "total_dies" => 1, "total_cores" => 7, "total_cpus" => 14, "cpu_numa_nodes" => [0] * 7 + [1] * 7, "cpu_numbers" => cpu_numbers})
+      Strand.create(parent_id: st.id, prog: "LearnCpu", label: "start", exitval: {"arch" => "x64", "total_sockets" => 1, "total_dies" => 1, "total_cores" => 7, "total_cpus" => 14, "cpu_numa_nodes" => [0] * 7 + [1] * 7, "cpu_numbers" => cpu_numbers, "cpu_cores" => [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6]})
       expect(vm_host).to receive(:io_cpu_count).and_return(2)
 
       expect { nx.wait_prep }.to hop("setup_hugepages")
 
-      expect(VmHostCpu.where(vm_host_id: vm_host.id).select_order_map([:cpu_number, :io, :numa_node])).to eq(
-        cpu_numbers.each_with_index.map { |cpu, index| [cpu, index < 2, (index < 7) ? 0 : 1] },
+      expect(VmHostCpu.where(vm_host_id: vm_host.id).select_order_map([:cpu_number, :io, :numa_node, :core_number])).to eq(
+        cpu_numbers.each_with_index.map { |cpu, index| [cpu, index < 2, (index < 7) ? 0 : 1, index / 2] },
       )
       expect(vm_host.reload.used_cores).to eq 1
     end
 
     it "crashes if LearnCpu reports cpu numbers that do not match the cpu count" do
-      Strand.create(parent_id: st.id, prog: "LearnCpu", label: "start", exitval: {"arch" => "x64", "total_sockets" => 1, "total_dies" => 1, "total_cores" => 2, "total_cpus" => 2, "cpu_numa_nodes" => [0], "cpu_numbers" => [0]})
+      Strand.create(parent_id: st.id, prog: "LearnCpu", label: "start", exitval: {"arch" => "x64", "total_sockets" => 1, "total_dies" => 1, "total_cores" => 2, "total_cpus" => 2, "cpu_numa_nodes" => [0], "cpu_numbers" => [0], "cpu_cores" => [0]})
       expect { nx.wait_prep }.to raise_error RuntimeError, "LearnCpu reported 1 cpu numbers for 2 cpus"
     end
 
@@ -711,27 +914,29 @@ RSpec.describe Prog::Vm::HostNexus do
   end
 
   describe "#setup_hugepages" do
-    it "pushes the hugepage program" do
-      expect { nx.setup_hugepages }.to hop("start", "SetupHugepages")
-    end
-
-    it "hops once SetupHugepages has returned" do
-      nx.strand.retval = {"msg" => "hugepages installed"}
-      expect { nx.setup_hugepages }.to hop("setup_storage_backend")
+    it "pushes the hugepage program, returning to setup_storage_backend" do
+      expect { nx.setup_hugepages }.to hop("start", "SetupHugepages") { it.strand_update_args[:stack].first["link"] == ["Vm::HostNexus", "setup_storage_backend"] }
     end
   end
 
   describe "#setup_storage_backend" do
-    it "pushes the vhost_block_backend program by default" do
+    it "buds the vhost_block_backend program" do
       vm_host.update(arch: "x64")
-      expect { nx.setup_storage_backend }.to hop("start", "Storage::SetupVhostBlockBackend") { |hop|
-        expect(hop.strand_update_args[:stack].first).to include("allocation_weight" => 100)
-      }
+      expect { nx.setup_storage_backend }.to hop("wait_storage_backend")
+      child = Strand.where(parent_id: st.id, prog: "Storage::SetupVhostBlockBackend").first
+      expect(child.stack.first).to include("version" => Config.vhost_block_backend_version, "allocation_weight" => 100)
+      expect(VhostBlockBackend.where(vm_host_id: vm_host.id).all.map(&:allocation_weight)).to eq([0])
+    end
+  end
+
+  describe "#wait_storage_backend" do
+    it "hops to download_boot_images once the backend is set up" do
+      expect { nx.wait_storage_backend }.to hop("download_boot_images")
     end
 
-    it "hops once SetupVhostBlockBackend has returned" do
-      nx.strand.retval = {"msg" => "VhostBlockBackend was setup"}
-      expect { nx.setup_storage_backend }.to hop("download_boot_images")
+    it "donates its time while the backend is being set up" do
+      Strand.create(parent_id: st.id, prog: "Storage::SetupVhostBlockBackend", label: "start", lease: Time.now + 10)
+      expect { nx.wait_storage_backend }.to nap(120)
     end
   end
 
@@ -768,6 +973,48 @@ RSpec.describe Prog::Vm::HostNexus do
       expect { nx.patch }.to nap(60)
     end
 
+    describe "with a custom_kernel_version" do
+      before do
+        vm_host.update(os_version: "ubuntu-24.04", arch: "x64")
+        expect(nx.vm_host.sshable).to receive(:d_check).with("apply_patches").and_return("NotStarted")
+      end
+
+      it "fails without a change on the host when the version is unknown" do
+        refresh_frame(nx, new_values: {"custom_kernel_version" => "6.8.0-1.1+ubi0"})
+        expect(nx.vm_host.sshable).not_to receive(:d_run)
+        expect { nx.patch }.to raise_error(RuntimeError, "No custom kernel 6.8.0-1.1+ubi0 for ubuntu-24.04 x64")
+      end
+
+      # stub_const does not work on frozen classes.
+      if Config.unfrozen_test?
+        describe "in CUSTOM_KERNELS" do
+          before do
+            stub_const("#{described_class}::CUSTOM_KERNELS", {["ubuntu-24.04", "x64", "6.8.0-1.1+ubi1"] => "abc"})
+            refresh_frame(nx, new_values: {"custom_kernel_version" => "6.8.0-1.1+ubi1"})
+          end
+
+          it "runs apply_patches with an R2 URL of the kernel" do
+            expect(Prog::DownloadBootImage).to receive(:r2_signed_url).with("kernel-ubuntu-24.04-x64-6.8.0-1.1-ubi1.tar.gz").and_return("https://r2.example.com/k")
+            expect(nx.vm_host.sshable).to receive(:d_run).with("apply_patches", "sudo", "host/bin/apply-patches",
+              stdin: JSON.generate({url: "https://r2.example.com/k", version: "6.8.0-1.1+ubi1", sha256: "abc"}))
+            expect { nx.patch }.to nap(60)
+          end
+
+          it "fails without a change on the host when the version is not for the host" do
+            vm_host.update(arch: "arm64")
+            expect(nx.vm_host.sshable).not_to receive(:d_run)
+            expect { nx.patch }.to raise_error(RuntimeError, "No custom kernel 6.8.0-1.1+ubi1 for ubuntu-24.04 arm64")
+          end
+        end
+      end
+
+      it "runs remove-custom-kernel when the version is false" do
+        refresh_frame(nx, new_values: {"custom_kernel_version" => false})
+        expect(nx.vm_host.sshable).to receive(:d_run).with("apply_patches", "sudo", "host/bin/remove-custom-kernel")
+        expect { nx.patch }.to nap(60)
+      end
+    end
+
     it "naps if in progress" do
       expect(nx.vm_host.sshable).to receive(:d_check).with("apply_patches").and_return("InProgress")
       expect { nx.patch }.to nap(60)
@@ -777,6 +1024,27 @@ RSpec.describe Prog::Vm::HostNexus do
       expect(nx.vm_host.sshable).to receive(:d_check).with("apply_patches").and_return("Succeeded")
       expect(nx.vm_host.sshable).to receive(:d_clean).with("apply_patches")
       expect { nx.patch }.to hop("prep_reboot")
+    end
+
+    describe "when apply_patches succeeds with a custom_kernel_version" do
+      before do
+        expect(nx.vm_host.sshable).to receive(:d_check).with("apply_patches").and_return("Succeeded")
+        expect(nx.vm_host.sshable).to receive(:d_clean).with("apply_patches")
+      end
+
+      it "keeps the version if the host installed it" do
+        refresh_frame(nx, new_values: {"custom_kernel_version" => "6.8.0-1.1+ubi1"})
+        frame = nx.strand.stack[0].dup
+        expect { nx.patch }.to hop("prep_reboot")
+        expect(nx.strand.stack).to eq([frame])
+      end
+
+      it "deletes the version if the host went back to the stock kernel" do
+        refresh_frame(nx, new_values: {"custom_kernel_version" => false})
+        frame = nx.strand.stack[0].except("custom_kernel_version")
+        expect { nx.patch }.to hop("prep_reboot")
+        expect(nx.strand.stack).to eq([frame])
+      end
     end
   end
 
@@ -803,6 +1071,33 @@ RSpec.describe Prog::Vm::HostNexus do
     it "hops to configure_metrics when needed" do
       nx.incr_configure_metrics
       expect { nx.wait }.to hop("configure_metrics")
+    end
+
+    it "hops to configure_storage_trim when needed" do
+      nx.incr_configure_storage_trim
+      expect { nx.wait }.to hop("configure_storage_trim")
+      expect(vm_host.configure_storage_trim_set?).to be false
+    end
+
+    it "hops to enable_csum_guard when needed" do
+      nx.incr_enable_csum_guard
+      expect { nx.wait }.to hop("enable_csum_guard")
+    end
+
+    it "hops to disable_csum_guard when needed" do
+      nx.incr_disable_csum_guard
+      expect { nx.wait }.to hop("disable_csum_guard")
+    end
+
+    it "hops to upgrade_ubiblk when needed" do
+      nx.incr_upgrade_ubiblk
+      expect { nx.wait }.to hop("upgrade_ubiblk")
+    end
+
+    it "enables the checksum guard before disabling it when both are set" do
+      nx.incr_enable_csum_guard
+      nx.incr_disable_csum_guard
+      expect { nx.wait }.to hop("enable_csum_guard")
     end
 
     it "hops to unavailable based on the host's available status" do
@@ -883,18 +1178,28 @@ RSpec.describe Prog::Vm::HostNexus do
     end
 
     it "registers a short deadline if host is unavailable" do
-      expect(nx).to receive(:register_deadline).with("wait", 90)
+      expect(nx).to receive(:register_deadline).with("wait", 90, message: "become available")
       expect(nx).to receive(:available?).and_return(false)
       expect { nx.unavailable }.to nap(30)
     end
 
-    it "checks the boot_id and hops to wait if an available host did not reboot" do
+    it "checks the boot_id, repopulates its vms' nics that skipped a rekey and hops to wait if an available host did not reboot" do
       nx.incr_checkup
       expect(nx).to receive(:available?).and_return(true)
       vm_host.update(last_boot_id: "boot-id")
       expect(nx).to receive(:get_boot_id).and_return("boot-id")
+      ps = PrivateSubnet.create(name: "ps", location_id: Location::HETZNER_FSN1_ID, net6: "fd10:9b0b:6b4b:8fbb::/64", net4: "10.0.0.0/26", state: "waiting", project_id: Project.create(name: "test").id)
+      nic = Prog::Vnet::NicNexus.assemble(ps.id, name: "nic").subject
+      nic.update(vm_id: create_vm(vm_host_id: vm_host.id).id)
+      nic.incr_rekey_skipped
+      not_skipped_nic = Prog::Vnet::NicNexus.assemble(ps.id, name: "not-skipped-nic").subject
+      not_skipped_nic.update(vm_id: create_vm(vm_host_id: vm_host.id).id)
+      other_host_nic = Prog::Vnet::NicNexus.assemble(ps.id, name: "other-host-nic").subject
+      other_host_nic.update(vm_id: create_vm(vm_host_id: create_vm_host.id).id)
+      other_host_nic.incr_rekey_skipped
       expect { nx.unavailable }.to hop("wait")
       expect(nx.checkup_set?).to be false
+      expect(Semaphore.where(name: "repopulate").select_map(:strand_id)).to eq [nic.id]
     end
 
     it "restarts the VMs when an available host had an out-of-band reboot" do
@@ -925,16 +1230,17 @@ RSpec.describe Prog::Vm::HostNexus do
       expect { nx.destroy }.to nap(15)
     end
 
-    it "deletes and exits, resolving dns egress pages" do
+    it "deletes and exits, resolving dns egress and kernel taint pages" do
       vm_host.update(allocation_state: "draining")
       Prog::PageNexus.assemble("#{vm_host.ubid} IPv6 DNS egress failing", ["VmHostDnsEgressIpv6", vm_host.id], vm_host.ubid, resource_id: vm_host.id, severity: "warning")
-      page = Page.from_tag_parts("VmHostDnsEgressIpv6", vm_host.id)
+      Prog::PageNexus.assemble("#{vm_host.ubid} kernel tainted (oops): investigate", ["VmHostKernelTainted", vm_host.id], vm_host.ubid, resource_id: vm_host.id, severity: "warning")
+      pages = [Page.from_tag_parts("VmHostDnsEgressIpv6", vm_host.id), Page.from_tag_parts("VmHostKernelTainted", vm_host.id)]
       Prog::PageNexus.assemble("#{vm_host.ubid} not a BYOH host", ["ByohVirtTier", vm_host.ubid], vm_host.ubid, resource_id: vm_host.id)
       expect(vm_host).to receive(:destroy)
       expect(sshable).to receive(:destroy)
       expect { nx.destroy }.to exit({"msg" => "vm host deleted"})
-      # Only that page: the BYOH page sweep is for generic hosts only.
-      expect(Semaphore.where(name: "resolve").select_map(:strand_id)).to eq [page.id]
+      # Only those pages: the BYOH page sweep is for generic hosts only.
+      expect(Semaphore.where(name: "resolve").select_order_map(:strand_id)).to eq pages.map(&:id).sort
     end
   end
 
@@ -978,6 +1284,7 @@ RSpec.describe Prog::Vm::HostNexus do
       expect(sshable).to receive(:_cmd).with("sudo tee /etc/systemd/system/vmhost-metrics.timer > /dev/null", stdin: "[Unit]\nDescription=Run VmHost Metrics Collection Periodically\n\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=15s\nAccuracySec=1s\n\n[Install]\nWantedBy=timers.target\n")
       expect(sshable).to receive(:_cmd).with("sudo systemctl daemon-reload")
       expect(sshable).to receive(:_cmd).with("sudo systemctl enable --now vmhost-metrics.timer")
+      expect(sshable).to receive(:_cmd).with("sudo host/bin/setup-nvme-write-metrics")
       expect { nx.configure_metrics }.to hop("wait")
     end
   end

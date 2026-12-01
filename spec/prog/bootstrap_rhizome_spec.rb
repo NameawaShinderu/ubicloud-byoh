@@ -46,10 +46,13 @@ RSpec.describe Prog::BootstrapRhizome do
       expect(Net::SSH).to receive(:start).and_yield(session)
       expect(session).to receive(:_exec!).with(<<'FIXTURE').and_return(Net::SSH::Connection::Session::StringWithExitstatus.new("", 0))
 set -ueo pipefail
-if [ false = false ]; then
+if [ false = false ] || ! command -v git >/dev/null; then
   sudo apt-get update
+fi
+if [ false = false ]; then
   sudo apt-get -y install ruby-bundler
 fi
+command -v git >/dev/null || sudo apt-get -y install git netcat-openbsd
 sudo which bundle
 if id rhizome &>/dev/null; then
   procs=$(ps -u rhizome -o pid,comm,args --no-headers) || [ $? -eq 1 ]
@@ -97,6 +100,9 @@ echo \#\ Supported\ HostKey\ algorithms\ by\ order\ of\ preference.'
 '\#\ Reduce\ the\ time\ allowed\ for\ login.'
 'LoginGraceTime\ 20s'
 ' | sudo tee /etc/ssh/sshd_config.d/10-clover.conf > /dev/null
+if [ -f /etc/pam.d/sshd ] && ! grep -q 'pam_succeed_if.so quiet user = rhizome' /etc/pam.d/sshd; then
+  sudo sed -i -E '/^session[[:blank:]]+optional[[:blank:]]+pam_motd[.]so/i session [success=1 default=ignore] pam_succeed_if.so quiet user = rhizome' /etc/pam.d/sshd
+fi
 echo ssh-ed25519\ AAAAC3NzaC1lZDI1NTE5AAAAIDtqJ7zOtqQtYqOo0CpvDXNlMhV3HeJDpjrASKGLWdop | sudo tee /home/rhizome/.ssh/authorized_keys > /dev/null
 sync
 FIXTURE

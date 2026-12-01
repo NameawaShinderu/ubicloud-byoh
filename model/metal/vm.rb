@@ -82,6 +82,10 @@ class Vm < Sequel::Model
       incr_update_spdk_dependency
     end
 
+    def ipv6_disabled?
+      project.get_ff_ipv6_disabled || vm_host.ipv6_disabled
+    end
+
     def params_json(swap_size_bytes: nil, hypervisor: nil, ch_version: nil, firmware_version: nil, hugepages: nil)
       topo = cloud_hypervisor_cpu_topology
 
@@ -94,7 +98,7 @@ class Vm < Sequel::Model
       # shouldn't be stored in the host for security reasons.
       params = {
         vm_name: name,
-        public_ipv6: project.get_ff_ipv6_disabled ? user_nic.private_subnet.random_private_ipv6.to_s : ephemeral_net6.to_s,
+        public_ipv6: ipv6_disabled? ? user_nic.private_subnet.random_private_ipv6.to_s : ephemeral_net6.to_s,
         public_ipv4: ip4.to_s,
         local_ipv4: local_vetho_ip.to_s,
         dns_ipv4: user_nic.private_subnet.net4.nth(2).to_s,
@@ -118,7 +122,7 @@ class Vm < Sequel::Model
         firmware_version:,
         hugepages:,
         init_script: init_script&.init_script || "",
-        ipv6_disabled: project.get_ff_ipv6_disabled || false,
+        ipv6_disabled: ipv6_disabled?,
         append_serial_console: location_id == Location::GITHUB_RUNNERS_ID,
       }
       params[:byoh_host] = true if byoh_host?
@@ -170,14 +174,27 @@ class Vm < Sequel::Model
       (ula48 && ByohNetworkProfile.covers?(ula48, net6)) ? ula48 : net6
     end
 
+    RUNNER_STORAGE_TUNING = {
+      "allow_disposable_volume_optimizations" => true,
+      "stripe_sector_count_shift" => 6,
+      "seg_count_max" => 64,
+      "seg_size_max" => 4096,
+    }.freeze
+
+    def runner_storage_tuning?(volume)
+      location_id == Location::GITHUB_RUNNERS_ID &&
+        !volume.two_layer_boot? &&
+        !!volume.vhost_block_backend&.supports_disposable_volume_optimizations?
+    end
+
     def storage_volumes
       if vm_host_slice
         pool_cpus = (vm_host_slice.cpus.map(&:cpu_number) +
           vm_host.cpus.filter_map { |cpu| cpu.cpu_number if cpu.io }).sort!.uniq
       end
 
-      vm_storage_volumes.map { |s|
-        {
+      vm_storage_volumes.flat_map { |s|
+        volume = {
           "boot" => s.boot,
           "image" => s.boot_image&.name,
           "image_version" => s.boot_image&.version,
@@ -203,7 +220,14 @@ class Vm < Sequel::Model
           v["allowed_cpus"] = pool_cpus if pool_cpus
           v["archive_source"] = storage_archive_source(s) if s.machine_image_version_id
           v["remote_source"] = storage_remote_source(s) if s.remote_storage_server_id
+          v["boost_io_until_caught_up"] = true if s.boost_io_until_caught_up?
+          v.merge!(RUNNER_STORAGE_TUNING) if runner_storage_tuning?(s)
         }
+
+        next [volume] unless s.two_layer_boot?
+
+        [volume.merge("size_gib" => 0, "read_only" => true, "encrypted" => false),
+          volume.merge("image" => nil, "image_version" => nil)]
       }
     end
 

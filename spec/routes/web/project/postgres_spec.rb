@@ -120,7 +120,61 @@ RSpec.describe Clover, "postgres" do
         expect(page).to have_flash_notice("'#{name}' will be ready in a few minutes")
         expect(PostgresResource.count).to eq(1)
         expect(PostgresResource.first.project_id).to eq(project.id)
-        expect(PostgresResource.first.flavor).to eq(PostgresResource::Flavor::STANDARD)
+      end
+
+      it "can create a PostgreSQL database with a private subnet IPv4 range" do
+        visit "#{project.path}/postgres/create"
+        fill_in "Name", with: "new-pg-db"
+        choose option: Location::HETZNER_FSN1_UBID
+        choose option: "standard-2"
+        choose option: PostgresResource::HaType::NONE
+        find("summary", text: "Private IPv4 range").click
+        fill_in "private_subnet_ipv4_range", with: "172.17.0.0/20"
+        click_button "Create"
+
+        expect(page).to have_flash_notice("'new-pg-db' will be ready in a few minutes")
+        expect(PostgresResource.first.private_subnet.net4.to_s).to eq("172.17.0.0/20")
+      end
+
+      it "shows an error for an invalid private subnet IPv4 range" do
+        visit "#{project.path}/postgres/create"
+        fill_in "Name", with: "new-pg-db"
+        choose option: Location::HETZNER_FSN1_UBID
+        choose option: "standard-2"
+        choose option: PostgresResource::HaType::NONE
+        find("summary", text: "Private IPv4 range").click
+        fill_in "private_subnet_ipv4_range", with: "172.17.0.0/27"
+        click_button "Create"
+
+        expect(page).to have_flash_error("Validation failed for following fields: private_subnet_ipv4_range")
+        expect(page).to have_content "/27 is too small. Use /16 to /26."
+        expect(page).to have_css("details[open]")
+        expect(page).to have_css("input[name=private_subnet_ipv4_range][aria-label='Private IPv4 range']")
+        expect(PostgresResource.count).to eq(0)
+      end
+
+      it "prices n2d storage from the family's own rate on the create page" do
+        project.set_ff_enable_n2d_highmem(true)
+        project.set_ff_visible_postgres_locations(["gcp-us-central1"])
+        visit "#{project.path}/postgres/create"
+
+        rate = BillingRate.from_resource_properties("PostgresStorage", "standard-n2d-highmem", "gcp-us-central1")
+        expect(page.html).to include("$#{"%.2f" % (3000 * rate["unit_price"].to_f * 60 * 672)}/mo")
+      end
+
+      it "cannot create new PostgreSQL database if project has hit spending cutoff" do
+        cutoff_project(project)
+        visit "#{project.path}/postgres/create"
+
+        fill_in "Name", with: "new-pg-db"
+        choose option: Location::HETZNER_FSN1_UBID
+        choose option: "standard-2"
+        choose option: PostgresResource::HaType::NONE
+
+        click_button "Create"
+
+        expect_cutoff_redirect(project)
+        expect(PostgresResource.count).to eq(0)
       end
 
       it "can create new PostgreSQL database in a custom AWS region" do
@@ -160,7 +214,7 @@ RSpec.describe Clover, "postgres" do
       it "pre-selects the default version rather than the newest one offered" do
         visit "#{project.path}/postgres/create"
 
-        checked = all("input[name=version]", visible: false).select(&:checked?).map { |input| input.value }
+        checked = all("input[name=version]", visible: :all).select(&:checked?).map { |input| input.value }
         expect(checked).to eq([PostgresResource.default_version])
       end
 
@@ -565,7 +619,7 @@ RSpec.describe Clover, "postgres" do
       it "can update PostgreSQL instance size configuration" do
         # Low disk usage, so that no storage option is disabled for not
         # holding the data in use.
-        POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].insert(postgres_server_id: pg.representative_server.id, data_disk_usage_percent: 5, observed_at: Time.now)
+        DB[:postgres_disk_usage_monitor].insert(postgres_server_id: pg.representative_server.id, data_disk_usage_percent: 5, observed_at: Time.now)
         visit "#{project.path}#{pg.path}/resize"
 
         choose option: "standard-8"
@@ -579,20 +633,27 @@ RSpec.describe Clover, "postgres" do
         pg.reload
         expect(pg.target_vm_size).to eq("standard-8")
         expect(pg.target_storage_size_gib).to eq(256)
-      ensure
-        POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].where(postgres_server_id: pg.representative_server.id).delete
+      end
+
+      it "cannot update PostgreSQL instance size configuration if project has hit spending cutoff" do
+        visit "#{project.path}#{pg.path}/resize"
+        cutoff_project(project)
+
+        choose option: "standard-8"
+        click_button "Update"
+
+        expect_cutoff_redirect(project)
+        expect(pg.reload.target_vm_size).to eq("standard-2")
       end
 
       it "disables the storage sizes that cannot hold the data in use" do
-        POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].insert(postgres_server_id: pg.representative_server.id, data_disk_usage_percent: 60, observed_at: Time.now)
+        DB[:postgres_disk_usage_monitor].insert(postgres_server_id: pg.representative_server.id, data_disk_usage_percent: 60, observed_at: Time.now)
         visit "#{project.path}#{pg.path}/resize"
 
         expect(page).to have_content "76.8 GB of 128 GB is used"
         expect(page).to have_content "Too small for 76.8 GB used"
         expect(page).to have_css("label.form_size_standard-2.option-unavailable input[value='64'][disabled]")
         expect(page).to have_no_css("label.form_size_standard-2.option-unavailable input[value='128']")
-      ensure
-        POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].where(postgres_server_id: pg.representative_server.id).delete
       end
 
       it "disables the smaller storage sizes when the disk usage is unknown" do
@@ -629,15 +690,13 @@ RSpec.describe Clover, "postgres" do
       end
 
       it "shows pending resize and high disk usage on the resize page" do
-        POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].insert(postgres_server_id: pg.representative_server.id, data_disk_usage_percent: 90, observed_at: Time.now)
+        DB[:postgres_disk_usage_monitor].insert(postgres_server_id: pg.representative_server.id, data_disk_usage_percent: 90, observed_at: Time.now)
         pg.update(target_vm_size: "standard-4", target_storage_size_gib: 256)
         visit "#{project.path}#{pg.path}/resize"
 
         expect(page).to have_content("Resizing to standard-4")
         expect(page).to have_content("Resizing to 256 GB")
         expect(page).to have_css("span.text-red-600", text: "115.2 GB is used (90%)")
-      ensure
-        POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].where(postgres_server_id: pg.representative_server.id).delete
       end
 
       it "can update PostgreSQL high availability" do
@@ -664,11 +723,27 @@ RSpec.describe Clover, "postgres" do
         expect(page.title).to eq("Ubicloud - pg-with-permission")
         expect(page).to have_flash_error("empty string provided for parameter restore_target")
 
-        fill_in "Target Time (UTC)", with: restore_target.strftime("%Y-%m-%d %H:%M"), visible: false
+        fill_in "Target Time (UTC)", with: restore_target.strftime("%Y-%m-%d %H:%M"), visible: :all
         click_button "Fork"
         expect(page.status_code).to eq(200)
         expect(page.title).to eq("Ubicloud - restored-server")
         expect(page).to have_flash_notice("'restored-server' will be ready in a few minutes")
+      end
+
+      it "cannot restore PostgreSQL database if project has hit spending cutoff" do
+        create_minio_cluster_for_blob_storage
+        backup = Struct.new(:key, :last_modified)
+        restore_target = Time.now.utc
+        expect(Minio::Client).to receive(:new).and_return(instance_double(Minio::Client, list_objects: [backup.new("basebackups_005/backup_stop_sentinel.json", restore_target - 10 * 60)])).at_least(:once)
+
+        visit "#{project.path}#{pg.path}/backup-restore"
+        cutoff_project(project)
+        fill_in "#{pg.name}-fork", with: "restored-server"
+        fill_in "Target Time (UTC)", with: restore_target.strftime("%Y-%m-%d %H:%M"), visible: :all
+        click_button "Fork"
+
+        expect_cutoff_redirect(project)
+        expect(PostgresResource[name: "restored-server"]).to be_nil
       end
 
       it "shows proper message when there is no backups to restore" do
@@ -729,6 +804,18 @@ RSpec.describe Clover, "postgres" do
 
         visit "#{project.path}#{pg.path}/read-replica"
         expect(page).to have_content("my-read-replica")
+      end
+
+      it "cannot create a read replica if project has hit spending cutoff" do
+        pg.timeline.update(cached_earliest_backup_at: Time.now.utc.to_datetime.rfc3339)
+        visit "#{project.path}#{pg.path}/read-replica"
+        cutoff_project(project)
+
+        fill_in "#{pg.name}-read-replica", with: "my-read-replica"
+        find(".pg-read-replica-create-btn").click
+
+        expect_cutoff_redirect(project)
+        expect(PostgresResource[name: "my-read-replica"]).to be_nil
       end
 
       it "cannot create a read replica if there is no backup, yet" do
@@ -796,7 +883,21 @@ RSpec.describe Clover, "postgres" do
 
           expect(page).to have_flash_notice("The AAAA DNS record will be added in a few seconds")
           expect(pg.reload.semaphores_dataset.where(name: "refresh_dns_record").count).to eq(1)
-          expect(pg.dns_zone.records_dataset.where(type: "AAAA").get(:name)).to eq(pg.hostname + ".")
+          vm = pg.representative_server.vm
+          expect(pg.dns_zone.records_dataset.where(type: "AAAA").select_map([:name, :data])).to contain_exactly(
+            [pg.hostname + ".", vm.ip6_string], [pg.private_hostname + ".", vm.private_ipv6_string],
+          )
+        end
+
+        it "adds only the public AAAA record for GCP databases" do
+          pg.update(location_id: Location[name: "gcp-us-central1"].id)
+          visit "#{project.path}#{pg.path}/settings"
+          click_button "Add AAAA Record"
+
+          expect(page).to have_flash_notice("The AAAA DNS record will be added in a few seconds")
+          expect(pg.dns_zone.records_dataset.where(type: "AAAA").select_map([:name, :data])).to eq [
+            [pg.hostname + ".", pg.representative_server.vm.ip6_string],
+          ]
         end
 
         it "does not show button if AAAA record already exists" do
@@ -953,7 +1054,6 @@ RSpec.describe Clover, "postgres" do
 
         expect(page).to have_content "Firewall Rules"
         expect(page).to have_no_content "0.0.0.0/0"
-        expect(page).to have_no_content "5432"
         expect(page).to have_content "You can manage firewall rules using the firewall for this PostgreSQL database"
         click_link "manage firewall rules using the firewall for this PostgreSQL database"
         expect(page.title).to eq "Ubicloud - #{pg.ubid}-firewall"
@@ -967,10 +1067,192 @@ RSpec.describe Clover, "postgres" do
 
         expect(page).to have_content "Firewall Rules"
         expect(page).to have_no_content "0.0.0.0/0"
-        expect(page).to have_no_content "5432"
         expect(page).to have_content "The firewall related to this PostgreSQL database was deleted or detached from the related private subnet"
         click_link "private subnet"
         expect(page.title).to eq "Ubicloud - #{pg.ubid}-subnet"
+      end
+    end
+
+    describe "vpc peering" do
+      let(:aws_location) {
+        Location.create(name: "us-west-2", provider: "aws", display_name: "aws-us-west-2", ui_name: "AWS US West 2", visible: true).tap {
+          LocationAz.create(location_id: it.id, az: "a", zone_id: "usw2-az1")
+        }
+      }
+
+      let(:aws_pg) {
+        Prog::Postgres::PostgresResourceNexus.assemble(
+          project_id: project.id,
+          location_id: aws_location.id,
+          name: "pg-aws",
+          target_vm_size: "standard-2",
+          target_storage_size_gib: 128,
+          target_version: "16",
+        ).subject
+      }
+
+      let(:intro) { "Reach this database from your own AWS VPC over private addresses. Your connection string does not change." }
+      let(:replica_note) { "This read replica has its own private subnet and needs its own peering." }
+      let(:primary_note) { "Each read replica has its own private subnet. Open a replica's Networking tab to peer it." }
+      let(:delete_note) { "The database will no longer be reachable over the VPC peerings of its private subnet." }
+
+      before do
+        allow(Config).to receive(:vpc_peering_enabled).and_return(true)
+      end
+
+      it "links the networking tab to the VPC peering tab of the database's private subnet only while VPC peering is enabled" do
+        allow(Config).to receive(:vpc_peering_enabled).and_return(false)
+        visit "#{project.path}#{aws_pg.path}/networking"
+        expect(page).to have_content "Firewall Rules"
+        expect(page).to have_no_content intro
+
+        allow(Config).to receive(:vpc_peering_enabled).and_return(true)
+        page.refresh
+        expect(page).to have_content "VPC Peering"
+        expect(page).to have_content intro
+        expect(page).to have_no_content replica_note
+        expect(page).to have_no_content primary_note
+
+        click_link "Manage VPC peering"
+        expect(page.title).to eq "Ubicloud - #{aws_pg.ubid}-subnet"
+        expect(page).to have_current_path "#{project.path}#{aws_pg.private_subnet.path}/vpc-peering"
+        expect(page).to have_content "No VPC peerings yet."
+      end
+
+      it "hides the link to the VPC peering tab from a user who cannot view the private subnet" do
+        aws_pg
+        AccessControlEntry.dataset.destroy
+        AccessControlEntry.create(project_id: project.id, subject_id: user.id, action_id: ActionType::NAME_MAP["Postgres:view"])
+        visit "#{project.path}#{aws_pg.path}/networking"
+
+        expect(page).to have_content intro
+        expect(page).to have_no_link "Manage VPC peering"
+      end
+
+      it "tells a read replica and its primary that each one needs its own peering" do
+        replica = Prog::Postgres::PostgresResourceNexus.assemble(
+          project_id: project.id,
+          location_id: aws_location.id,
+          name: "pg-aws-replica",
+          target_vm_size: "standard-2",
+          target_storage_size_gib: 128,
+          parent_id: aws_pg.id,
+        ).subject
+
+        visit "#{project.path}#{replica.path}/networking"
+        expect(page).to have_content replica_note
+        expect(page).to have_no_content primary_note
+        click_link "Manage VPC peering"
+        expect(page.title).to eq "Ubicloud - #{replica.ubid}-subnet"
+
+        visit "#{project.path}#{aws_pg.path}/networking"
+        expect(page).to have_content primary_note
+        expect(page).to have_no_content replica_note
+      end
+
+      it "warns in the delete card only when the database's private subnet has VPC peerings and VPC peering is enabled" do
+        visit "#{project.path}#{aws_pg.path}/settings"
+        expect(page).to have_content "This action will permanently delete this PostgreSQL database."
+        expect(page).to have_no_content delete_note
+
+        other_ps = Prog::Vnet::SubnetNexus.assemble(project.id, name: "other-ps", location_id: aws_location.id).subject
+        Prog::Vnet::VpcPeeringNexus.assemble(other_ps, peer_account_id: "111122223333", peer_vpc_id: "vpc-0cccccccccccccccc", aws: {peer_region: "us-west-2"})
+        page.refresh
+        expect(page).to have_no_content delete_note
+
+        Prog::Vnet::VpcPeeringNexus.assemble(aws_pg.private_subnet, peer_account_id: "111122223333", peer_vpc_id: "vpc-0bbbbbbbbbbbbbbbb", aws: {peer_region: "us-west-2"})
+        page.refresh
+        expect(page).to have_content delete_note
+
+        allow(Config).to receive(:vpc_peering_enabled).and_return(false)
+        page.refresh
+        expect(page).to have_no_content delete_note
+      end
+
+      it "does not offer the private connection string for an active VPC peering" do
+        Prog::Vnet::VpcPeeringNexus.assemble(aws_pg.private_subnet, peer_account_id: "111122223333", peer_vpc_id: "vpc-0bbbbbbbbbbbbbbbb", aws: {peer_region: "us-west-2"}).subject.update(state: "active")
+        aws_pg.strand.update(label: "wait")
+        visit "#{project.path}#{aws_pg.path}/connection"
+
+        expect(page).to have_no_content "No connection information available"
+        expect(page).to have_no_content "Use Private DNS?"
+      end
+    end
+
+    describe "vpc peering in GCP" do
+      let(:gcp_location) { Location[name: "gcp-us-central1"] }
+
+      let(:gcp_pg) {
+        Prog::Postgres::PostgresResourceNexus.assemble(
+          project_id: project.id,
+          location_id: gcp_location.id,
+          name: "pg-gcp",
+          target_vm_size: "c4a-standard-lssd-4",
+          target_storage_size_gib: 375,
+          target_version: "16",
+        ).subject.tap {
+          Prog::Vnet::Gcp::VpcNexus.assemble(project.id, gcp_location.id, dedicated_for_subnet_id: it.private_subnet_id).subject.add_private_subnet(it.private_subnet)
+        }
+      }
+
+      let(:intro) { "Reach this database from your own GCP VPC network over private addresses. Once a peering is active, use the private connection string on the Connection tab." }
+
+      before do
+        LocationCredentialGcp.create_with_id(gcp_location, project_id: "ubicloud-test", service_account_email: "test@ubicloud-test.iam.gserviceaccount.com", credentials_json: "{}")
+        allow(Config).to receive(:vpc_peering_enabled).and_return(true)
+        project.set_ff_vpc_peering_gcp(true)
+      end
+
+      def assemble_peering
+        Prog::Vnet::VpcPeeringNexus.assemble(gcp_pg.private_subnet, peer_account_id: "customer-project", peer_vpc_id: "projects/customer-project/global/networks/customer-vpc").subject
+      end
+
+      it "links the networking tab to the VPC peering tab of the database's private subnet for users who can view it" do
+        visit "#{project.path}#{gcp_pg.path}/networking"
+        expect(page).to have_content intro
+        expect(page).to have_no_content "Your connection string does not change."
+
+        click_link "Manage VPC peering"
+        expect(page.title).to eq "Ubicloud - #{gcp_pg.ubid}-subnet"
+        expect(page).to have_current_path "#{project.path}#{gcp_pg.private_subnet.path}/vpc-peering"
+        expect(page).to have_content "Ubicloud VPC network #{gcp_pg.private_subnet.gcp_vpc.name}", normalize_ws: true
+
+        AccessControlEntry.dataset.destroy
+        AccessControlEntry.create(project_id: project.id, subject_id: user.id, action_id: ActionType::NAME_MAP["Postgres:view"])
+        visit "#{project.path}#{gcp_pg.path}/networking"
+        expect(page).to have_content intro
+        expect(page).to have_no_link "Manage VPC peering"
+      end
+
+      it "offers the private connection string only while a VPC peering of the database's private subnet is active" do
+        DnsZone.create(project_id: postgres_project.id, name: gcp_pg.hostname_suffix)
+        gcp_pg.strand.update(label: "wait")
+        visit "#{project.path}#{gcp_pg.path}/connection"
+        expect(page).to have_no_content "No connection information available"
+        expect(page).to have_no_content "Use Private DNS?"
+
+        vp = assemble_peering
+        page.refresh
+        expect(page).to have_no_content "Use Private DNS?"
+
+        vp.update(state: "active")
+        page.refresh
+        expect(page).to have_content "Use Private DNS?"
+        expect(page.find(".connection-info-box-url-5432-private .copyable-content")["data-content"]).to start_with "postgresql://postgres:#{gcp_pg.superuser_password}@#{gcp_pg.private_hostname}:5432/postgres?"
+
+        vp.incr_destroy
+        page.refresh
+        expect(page).to have_no_content "Use Private DNS?"
+      end
+
+      it "warns in the delete card when the database's private subnet has VPC peerings" do
+        visit "#{project.path}#{gcp_pg.path}/settings"
+        expect(page).to have_content "This action will permanently delete this PostgreSQL database."
+        expect(page).to have_no_content "The database will no longer be reachable over the VPC peerings of its private subnet."
+
+        assemble_peering
+        page.refresh
+        expect(page).to have_content "The database will no longer be reachable over the VPC peerings of its private subnet."
       end
     end
 
@@ -1195,15 +1477,16 @@ RSpec.describe Clover, "postgres" do
 
       it "redisplays otlp log destination form on validation failure" do
         visit "#{project.path}#{pg.path}/logs"
-        _csrf = all("input[name='_csrf']", visible: false).last.value
+        _csrf = all("input[name='_csrf']", visible: :all).last.value
         page.driver.post "#{project.path}#{pg.path}/log-destination", {
-          name: "nr", type: "otlp", url: "not-a-url",
+          name: "nr", type: "otlp", url_suffix: "bad host",
           header_keys: ["api-key", ""],
           header_values: ["secret", "ignored"],
           _csrf:,
         }
         expect(page.status_code).to eq(400)
         expect(page.body).to include("OTLP Endpoint URL")
+        expect(Capybara.string(page.body)).to have_field("url-display", with: "bad host")
         expect(page.body).to include('value="api-key"')
         expect(page.body).not_to include('value="ignored"')
         expect(page.body).not_to include("No logs found")
@@ -1212,9 +1495,9 @@ RSpec.describe Clover, "postgres" do
 
       it "redisplays syslog log destination form on validation failure" do
         visit "#{project.path}#{pg.path}/logs"
-        _csrf = all("input[name='_csrf']", visible: false).last.value
+        _csrf = all("input[name='_csrf']", visible: :all).last.value
         page.driver.post "#{project.path}#{pg.path}/log-destination", {
-          name: "mezmo", type: "syslog", url: "https://logs.example.com",
+          name: "mezmo", type: "syslog", url_suffix: "logs.example.com",
           structured_data_ids: ["honeybadger@61642", "", "honeybadger@61642"],
           structured_data_keys: ["api_key", "ignored", ""],
           structured_data_values: ["secret", "ignored", "ignored"],
@@ -1222,12 +1505,13 @@ RSpec.describe Clover, "postgres" do
         }
         expect(page.status_code).to eq(400)
         expect(page.body).to include("Syslog TCP Endpoint")
+        expect(Capybara.string(page.body)).to have_field("url-display", with: "logs.example.com")
         expect(page.body).to include('data-sd-id="honeybadger@61642"')
         expect(page.body).to include('value="secret"')
         expect(page.body).not_to include('value="ignored"')
 
         page.driver.post "#{project.path}#{pg.path}/log-destination", {
-          name: "mezmo", type: "syslog", url: "https://logs.example.com",
+          name: "mezmo", type: "syslog", url_suffix: "logs.example.com",
           structured_data_ids: [""],
           structured_data_keys: [""],
           structured_data_values: [""],
@@ -1241,12 +1525,10 @@ RSpec.describe Clover, "postgres" do
 
       it "can create an otlp log destination" do
         visit "#{project.path}#{pg.path}/logs"
-        _csrf = all("input[name='_csrf']", visible: false).last.value
-        page.driver.post "#{project.path}#{pg.path}/log-destination", {
-          name: "nr", type: "otlp", url: "https://otlp.nr-data.net",
-          _csrf:,
-        }
-        expect(page.status_code).to eq(302)
+        fill_in "Name", with: "nr"
+        fill_in "url-display", with: "otlp.nr-data.net"
+        click_button "Add"
+        expect(page).to have_flash_notice("Log destination is created")
         ld = pg.reload.log_destinations.first
         expect(ld.name).to eq "nr"
         expect(ld.type).to eq "otlp"
@@ -1256,9 +1538,9 @@ RSpec.describe Clover, "postgres" do
 
       it "can create an otlp log destination with headers, ignoring rows with empty keys" do
         visit "#{project.path}#{pg.path}/logs"
-        _csrf = all("input[name='_csrf']", visible: false).last.value
+        _csrf = all("input[name='_csrf']", visible: :all).last.value
         page.driver.post "#{project.path}#{pg.path}/log-destination", {
-          name: "nr", type: "otlp", url: "https://otlp.nr-data.net",
+          name: "nr", type: "otlp", url_suffix: "otlp.nr-data.net",
           header_keys: ["api-key", ""],
           header_values: ["secret", "ignored"],
           _csrf:,
@@ -1269,15 +1551,11 @@ RSpec.describe Clover, "postgres" do
 
       it "can create a syslog log destination without structured_data" do
         visit "#{project.path}#{pg.path}/logs"
-        _csrf = all("input[name='_csrf']", visible: false).last.value
-        page.driver.post "#{project.path}#{pg.path}/log-destination", {
-          name: "mezmo", type: "syslog", url: "tcp://syslog-a.logdna.com:6514",
-          structured_data_ids: [""],
-          structured_data_keys: [""],
-          structured_data_values: [""],
-          _csrf:,
-        }
-        expect(page.status_code).to eq(302)
+        fill_in "Name", with: "mezmo"
+        find_by_id("log-destination-type", visible: :all).set("syslog")
+        fill_in "url-display", with: "syslog-a.logdna.com:6514"
+        click_button "Add"
+        expect(page).to have_flash_notice("Log destination is created")
         ld = pg.reload.log_destinations.first
         expect(ld.name).to eq "mezmo"
         expect(ld.type).to eq "syslog"
@@ -1287,9 +1565,9 @@ RSpec.describe Clover, "postgres" do
 
       it "can create a syslog log destination with structured_data, ignoring rows with empty sd_id or key" do
         visit "#{project.path}#{pg.path}/logs"
-        _csrf = all("input[name='_csrf']", visible: false).last.value
+        _csrf = all("input[name='_csrf']", visible: :all).last.value
         page.driver.post "#{project.path}#{pg.path}/log-destination", {
-          name: "mezmo", type: "syslog", url: "tcp://logs.example.com:6514",
+          name: "mezmo", type: "syslog", url_suffix: "logs.example.com:6514",
           structured_data_ids: ["honeybadger@61642", "honeybadger@61642", "", "honeybadger@61642"],
           structured_data_keys: ["api_key", "env", "ignored", ""],
           structured_data_values: ["secret", "prod", "ignored", "ignored"],

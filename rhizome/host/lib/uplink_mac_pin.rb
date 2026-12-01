@@ -10,11 +10,13 @@ class UplinkMacPin
   REFERENCING_TYPES = %w[bonds bridges vrfs].freeze
 
   def run
-    ifname = uplink_interface
-    return "the default route is multipath, nothing to pin" if ifname == :multipath
+    ifnames = uplink_interfaces
+    entries = ifnames.filter_map { |ifname| name_keyed_entry(ifname) }
+    return "netplan does not select #{ifnames.join(", ")} by name, nothing to pin" if entries.empty?
+    fail "netplan selects uplinks #{ifnames.join(", ")} of a multipath default route by name, which can't all be pinned as uplink" if ifnames.size > 1
 
-    path, id = name_keyed_entry(ifname)
-    return "netplan does not select #{ifname} by name, nothing to pin" unless path
+    ifname = ifnames.first
+    path, id = entries.first
     # Re-keying the entry would leave a VLAN, bond, bridge or VRF that names
     # it pointing at an id that no longer exists, which netplan refuses.
     return "netplan definitions refer to #{ifname} by name, nothing to pin" if referenced?(id)
@@ -31,12 +33,10 @@ class UplinkMacPin
 
   private
 
-  # A multipath default route, as on a host with two BGP uplinks, names
-  # its devices under nexthops and has no single uplink.
-  def uplink_interface
-    routes = JSON.parse(r("ip", "-j", "route", "show", "default"))
-    fail "no default route to identify the uplink interface" if routes.empty?
-    routes.filter_map { |route| route["dev"] }.first || :multipath
+  def uplink_interfaces
+    route = JSON.parse(r("ip", "-j", "route", "show", "default")).find { |route| route["dev"] || route["nexthops"] }
+    fail "no default route to identify the uplink interface" unless route
+    route["dev"] ? [route["dev"]] : route["nexthops"].map { |nexthop| nexthop["dev"] }.uniq
   end
 
   def referenced?(id)

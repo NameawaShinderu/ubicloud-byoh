@@ -39,6 +39,8 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
         location_id:,
         firewall_id: customer_firewall.id,
         ipv4_range_size: 16,
+        # Each node hands out pod addresses from its NIC block (ubicni).
+        nic_ipv4_prefix_len: 24,
         **byoh_options,
       ).subject
 
@@ -66,9 +68,9 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
       )
 
       id = ubid.to_uuid
-      KubernetesCluster.create_with_id(id, name:, version:, cp_node_count:, location_id:, target_node_size:, target_node_storage_size_gib:, project_id: project.id, private_subnet_id: subnet.id, byoh_service_cidr4: byoh_service_cidr4&.to_s, byoh_single_host:)
+      kubernetes_cluster = KubernetesCluster.create_with_id(id, name:, version:, cp_node_count:, location_id:, target_node_size:, target_node_storage_size_gib:, project_id: project.id, private_subnet_id: subnet.id, byoh_service_cidr4: byoh_service_cidr4&.to_s, byoh_single_host:)
 
-      Strand.create_with_id(id, prog: "Kubernetes::KubernetesClusterNexus", label: "start", stack: [{"machine_image_version_id" => machine_image_version_id, "hostname_version" => hostname_version}])
+      Strand.create_with_id(kubernetes_cluster, prog: "Kubernetes::KubernetesClusterNexus", label: "start", stack: [{"machine_image_version_id" => machine_image_version_id, "hostname_version" => hostname_version}])
     end
   end
 
@@ -81,7 +83,7 @@ class Prog::Kubernetes::KubernetesClusterNexus < Prog::Base
   end
 
   label def start
-    register_deadline("wait", 120 * 60)
+    register_deadline("wait", 120 * 60, message: "finish provisioning")
     Prog::Kubernetes::EtcdBackupNexus.assemble(kubernetes_cluster.id)
     incr_install_metrics_server
     incr_install_prometheus_rbac

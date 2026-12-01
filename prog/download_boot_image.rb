@@ -36,7 +36,7 @@ class Prog::DownloadBootImage < Prog::Base
     arch_versions = BOOT_IMAGE_SHA256.dig(image_name, vm_host.arch)
     fail "Unknown boot image: #{image_name}" unless arch_versions && !arch_versions.empty?
 
-    arch_versions.keys.max
+    (arch_versions.keys - [VmStorageVolume::TWO_LAYER_IMAGE_VERSION]).max
   end
 
   def download_from_r2?
@@ -77,7 +77,7 @@ class Prog::DownloadBootImage < Prog::Base
         suffix = suffixes.fetch(image_family, nil)
         arch = image_name.start_with?("ai-model") ? "-" : "-#{vm_host.arch}-"
         key = "#{image_name}#{arch}#{version}.#{suffix}"
-        download_from_r2? ? r2_signed_url(key) : minio_signed_url(key)
+        download_from_r2? ? self.class.r2_signed_url(key) : minio_signed_url(key)
       else
         self.class.upstream_url(image_name, version, vm_host.arch)
       end
@@ -197,42 +197,48 @@ class Prog::DownloadBootImage < Prog::Base
     },
     "github-ubuntu-2604" => {
       "x64" => {
-        "20260801.1.1" => "0112190ab751c1dd374794780a373f857add7e8d9161e9fd19075486317286f2",
-        "20260901.1.0" => "e3ea65f2d998e7a9bf7b3278bb927c3b1f5ab140f1b9055c189e5092ad1ed27b",
+        "20261105.1.0" => "1bf1de7fbb1c45f91b701543c081d64947a29299e566b982bcb7eb6773a4f598",
+        "20261108.1.2" => "9ac7bdc61057e372c698a45e9fcf2ccbb7987b998920273c9eab822d5db1a0f2", # Two layer runner test boot image
+        "20261123.1.0" => "7e359e92c50a29409cb1285f6170dd76afc61565c0bef72b83a17180ec00f91a",
       },
       "arm64" => {
-        "20260801.1.1" => "b2a65a26528deee5ed3a2239a9d1da6a6f72db5d1296808d68e814e6d73a4704",
-        "20260901.1.0" => "0c28ab59c6e395448b384a052af1e52e99c026d9505090b7131dba40bb0eb659",
+        "20261105.1.0" => "180bab0df01feb9d2059393a5c636dc420b9732a7153cddec24d981ec6fd9709",
+        "20261108.1.2" => "f0fd3027dfe4dc614ae663f460ea414f23a84628fb25c767694948bc99ab630a", # Two layer runner test boot image
+        "20261123.1.0" => "47583f8ca44b4f184d7e4c6303ce2580072978624b738eacf5b9d9dd72f037b4",
       },
     },
     "github-ubuntu-2404" => {
       "x64" => {
-        "20260801.1.1" => "1919053fa4416bae9e77a226afe05677ea7751be9fdfe069473fff658c6a6e34",
-        "20260901.1.0" => "44ac3a4d0b80a79a7c6b4ea790bd7715101cc7fe1272ecaf6ab78e9d18a3f8fc",
+        "20261105.1.0" => "d6e86dd9011f0057b712721ceb289ffe6ab1be14082faa2794f62bd1840f656b",
+        "20261108.1.2" => "a4635061ebc7c4ff5d25dae8603dc619b88e1e2ccf170291bdc8b61fef30c9e2", # Two layer runner test boot image
+        "20261123.1.0" => "648c9c1c14e7e81b6457a28343bfd574b939e52f8755c7e06f7be3d7cb78e23b",
       },
       "arm64" => {
-        "20260801.1.1" => "a2e21f6b04f5945333759c64d64e4af2eb4546162122be4c57ad2726cf5a0d64",
-        "20260901.1.0" => "74f6b0cf95aa8c219561c2266d234518167f5a2bb63359db679dcadb792995c1",
+        "20261105.1.0" => "714251c5f8fd9a3d44a72b20d891825d144065c7c104eeaf46f62c34be4c44b2",
+        "20261108.1.2" => "6b6bc29079d51200d84f55a8ebd3471af8c88fa70cc020de2f53944c954fddad", # Two layer runner test boot image
+        "20261123.1.0" => "4a70f50a6bfe280d37af79bd502c3268587147c5330fe3ae610a1e6efc118648",
       },
     },
     "github-ubuntu-2204" => {
       "x64" => {
-        "20260801.1.1" => "4a96f264f8a124bd4fe87bef81b7610fcdc648a9b9655669617b1a81c024944b",
-        "20260901.1.0" => "db5f9699f6e5bb7fb8421d950416f85c00f6fb10f563e8390c4ecd43c571e6ec",
+        "20261105.1.0" => "9a9120ba2ff04fe50740b93639d2f19634945354188a25d8140c380d39ad68f3",
+        "20261108.1.2" => "6b418a6bc3ccc493f39d6d93569d81c2a49892f2021cfdd03bbf9301a3dfc5d0", # Two layer runner test boot image
+        "20261123.1.0" => "588cfac86d4f9cc28a0eb7f131d27cdf269bb9da257ea45f3ba2079381ebdbb4",
       },
       "arm64" => {
-        "20260801.1.1" => "11c78971de17d77f1e75b259398e73eb066533e3141c6802f071517fc22a5539",
-        "20260901.1.0" => "3fd96907abcc8ca840da49c657ef72243b9b36b0e8567d3514369deb45b9de42",
+        "20261105.1.0" => "c65af7b04fc6498f2476393081aed7ce02895fd4ce6d81e18ccebf2b508c3b89",
+        "20261108.1.2" => "b0c5a45b2b3ae8cd6c861d7ef91b0f34c4ff7adf6f13d88a40b1d8ab28edc4f7", # Two layer runner test boot image
+        "20261123.1.0" => "b49c1579e965aac536af9b57fba7a6616daa548e9f4306235690e62b7e3f4e32",
       },
     },
     "postgres-ubuntu-2204" => {
       "x64" => {
-        "20261007.1.0" => "8c8f404307bcec1108c4c0e7d8da32180d9af7d517eca4a219181d6aabc79ca9",
+        "20261119.1.2" => "100b6d80b476bdc65ec6f5c083ef8b0638279a4153a267302dc1c7870054d3e9",
       },
     },
     "postgres-ubuntu-2604" => {
       "x64" => {
-        "20261007.1.0" => "83031340fd897412d3b0742e6dd2d5f104470b3a8ab9300b109658d5df1934b9",
+        "20261119.1.2" => "0e69b6ea217bfee82de89e98abc3e01b20c5f2de1b20e078457e7027d4f8297e",
       },
     },
     "ai-ubuntu-2404-nvidia" => {
@@ -351,6 +357,11 @@ class Prog::DownloadBootImage < Prog::Base
         "20251017.1.0" => "b87829c6bc71718ff0dffe2948d2586ca7ff95a02dbb03f68d18ec8c223b312c",
       },
     },
+    "gpu-ubuntu-resolute" => {
+      "x64" => {
+        "20261009.1.0" => "22778c6f8d28d7ff962af60feb892a75af2ab16365b557266a902bd803ad47e0",
+      },
+    },
   }.each_value do |archs|
     archs.each_value(&:freeze)
     archs.freeze
@@ -362,7 +373,7 @@ class Prog::DownloadBootImage < Prog::Base
     sum
   end
 
-  def r2_signed_url(key)
+  def self.r2_signed_url(key)
     client = Aws::S3::Client.new(
       endpoint: Config.ubicloud_images_r2_endpoint,
       access_key_id: Config.ubicloud_images_r2_access_key,
@@ -390,7 +401,7 @@ class Prog::DownloadBootImage < Prog::Base
   end
 
   label def start
-    register_deadline(nil, 24 * 60 * 60)
+    register_deadline(nil, 24 * 60 * 60, message: "finish downloading boot image")
 
     pop "Image already exists on host" unless vm_host.boot_images_dataset.where(name: image_name, version:).empty?
 

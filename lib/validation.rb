@@ -3,6 +3,7 @@
 require "time"
 require "netaddr"
 require "excon"
+require "aws-sdk-core"
 
 module Validation
   class ValidationFailed < CloverError
@@ -72,6 +73,12 @@ module Validation
   # - Must start with a letter or number
   ALLOWED_MACHINE_IMAGE_VERSION_LABEL_PATTERN = %r{\A[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\z}
 
+  AWS_ACCOUNT_ID_PATTERN = %r{\A\d{12}\z}
+  AWS_VPC_ID_PATTERN = %r{\Avpc-(?:[0-9a-f]{8}|[0-9a-f]{17})\z}
+  GCP_PROJECT_ID_PATTERN = %r{\A[a-z][a-z0-9-]{4,28}[a-z0-9]\z}
+  GCP_NETWORK_NAME_PATTERN = %r{\A[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?\z}
+  GCP_NETWORK_PATH_PATTERN = %r{\Aprojects/([^/]+)/global/networks/([^/]+)\z}
+
   def self.validate_name(name)
     msg = "Name must only contain lowercase letters, numbers, and hyphens and have max length 63."
     fail ValidationFailed.new({name: msg}) unless name&.match?(ALLOWED_NAME_PATTERN)
@@ -122,7 +129,7 @@ module Validation
     storage_size
   end
 
-  def self.validate_vm_gpu(gpu, location, project, vm_size)
+  def self.validate_vm_gpu(gpu, location, project, vm_size, require_gpu_size: false)
     if (match = gpu.match(/^(\d+):(.*)$/))
       gpu_count, gpu_device = match[1].to_i, match[2]
     else
@@ -137,6 +144,10 @@ module Validation
     fail ValidationFailed.new({gpu: "gpu not available for this project"}) unless project.get_ff_gpu_vm
     fail ValidationFailed.new({gpu: "gpu type must be specified when gpu count is greater than 0."}) if gpu_device.nil? || gpu_device.empty?
     fail ValidationFailed.new({gpu: "gpu type unsupported"}) unless !!BillingRate.from_resource_properties("Gpu", gpu_device, location)
+    gpu_sizes = Option::VmSizes.select { it.gpu_device == gpu_device }.map(&:name)
+    if require_gpu_size && !gpu_sizes.empty? && vm_size&.gpu_device != gpu_device
+      fail ValidationFailed.new({size: "#{PciDevice.device_name(gpu_device)} GPUs are only available with the sizes #{gpu_sizes.join(", ")}"})
+    end
 
     [gpu_count, gpu_device]
   end
@@ -193,9 +204,7 @@ module Validation
   end
 
   def self.validate_date(date, param = "date")
-    # I use DateTime.parse instead of Time.parse because it uses UTC as default
-    # timezone but Time.parse uses local timezone
-    DateTime.parse(date.to_s).to_time
+    Time.parse(date.to_s, zone: "UTC")
   rescue ArgumentError
     msg = "\"#{date}\" is not a valid date for \"#{param}\"."
     fail ValidationFailed.new({param => msg})
@@ -226,6 +235,82 @@ module Validation
     end
   rescue NetAddr::ValidationError
     fail ValidationFailed.new({cidr: "Invalid CIDR"})
+  end
+
+  IPV4_CIDR_PATTERN = %r{\A\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}\z}
+
+  def self.validate_private_subnet_ipv4_range(range, project:, location:, key:)
+    max_prefix = location.aws? ? 24 : 26
+    range = range.strip
+    net = begin
+      NetAddr::IPv4Net.parse(range) if range.match?(IPV4_CIDR_PATTERN)
+    rescue NetAddr::ValidationError
+      nil
+    end
+
+    prefix = net.netmask.prefix_len if net
+    message = if net.nil?
+      "Enter an address and a size, such as 10.20.0.0/20."
+    elsif PrivateSubnet::PRIVATE_IPV4_NETS.none? { [0, 1].include?(it.rel(net)) }
+      "#{range} isn't a private range. Use one inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16."
+    elsif prefix > max_prefix
+      "/#{prefix} is too small#{" for an AWS location" if location.aws?}. Use /16 to /#{max_prefix}."
+    elsif prefix < 16
+      "/#{prefix} is too large. Use /16 to /#{max_prefix}."
+    elsif net.to_s != range
+      "A /#{prefix} can't start at #{range.split("/").first}. Use #{net}."
+    end
+    fail ValidationFailed.new({key => message}) if message
+
+    unless project.private_subnets_dataset.where(location_id: location.id).overlapping_net4(net).empty?
+      fail ValidationFailed.new({key => "#{net} overlaps another private subnet of the project in this location."})
+    end
+
+    net.to_s
+  end
+
+  # "*" or the IAM ARN of an account root, user or role, as a VPC endpoint
+  # service accepts.
+  AWS_PRINCIPAL_RESOURCE = %r{\A(root|(user|role)/[\w+=,.@/-]+)\z}
+
+  def self.validate_aws_principals(principals)
+    invalid = principals.reject { aws_principal?(it) }
+    return if invalid.empty?
+
+    fail ValidationFailed.new({"allowed_principals" => "Each principal must be \"*\" or an IAM ARN of an account root, user or role, like arn:aws:iam::123456789012:root or arn:aws:iam::123456789012:role/name; invalid: #{invalid.join(", ")}"})
+  end
+
+  # An AWS resource id is its type prefix and 17 hexadecimal characters; the
+  # EC2 API model carries no pattern for it.
+  AWS_VPC_ENDPOINT_ID = /\Avpce-[0-9a-f]{17}\z/
+  AWS_VPC_ENDPOINT_DESCRIPTION = /\A[[:print:]]{0,255}\z/
+
+  def self.validate_aws_vpc_endpoints(entries)
+    ids = entries.map(&:first)
+    invalid = ids.grep_v(AWS_VPC_ENDPOINT_ID)
+    unless invalid.empty?
+      fail ValidationFailed.new({"allowed_vpc_endpoints" => "Each entry needs a VPC endpoint id like vpce-0123456789abcdef0; invalid: #{invalid.join(", ")}"})
+    end
+    unless ids.uniq.length == ids.length
+      fail ValidationFailed.new({"allowed_vpc_endpoints" => "Each VPC endpoint can be listed once; repeated: #{ids.tally.select { |_, n| n > 1 }.keys.join(", ")}"})
+    end
+    unless entries.all? { |_, description| description.match?(AWS_VPC_ENDPOINT_DESCRIPTION) }
+      fail ValidationFailed.new({"allowed_vpc_endpoints" => "A description is one line of at most 255 printable characters"})
+    end
+  end
+
+  def self.aws_principal?(principal)
+    return true if principal == "*"
+    return false unless Aws::ARNParser.arn?(principal)
+
+    arn = Aws::ARNParser.parse(principal)
+    Aws::Partitions.partitions.any? { it.name == arn.partition } &&
+      arn.service == "iam" &&
+      arn.region.empty? &&
+      arn.account_id.match?(/\A\d{12}\z/) &&
+      arn.resource.match?(AWS_PRINCIPAL_RESOURCE)
+  rescue Aws::Errors::InvalidARNError
+    false
   end
 
   ALLOWED_PROTOCOLS = %w[tcp udp].freeze
@@ -360,6 +445,27 @@ module Validation
     end
   end
 
+  def self.validate_aws_vpc_peering(peer_account_id:, peer_vpc_id:, peer_region:, region:)
+    details = {}
+    details["peer_account_id"] = "AWS account ID must be 12 digits, such as 123456789012. It is in the account menu at the top right of the AWS console." unless peer_account_id.match?(AWS_ACCOUNT_ID_PATTERN)
+    details["peer_vpc_id"] = "VPC ID must look like vpc-0123456789abcdef0. It is under Your VPCs in the AWS VPC console." unless peer_vpc_id.match?(AWS_VPC_ID_PATTERN)
+    details["aws.peer_region"] = "Cross-region VPC peering is not supported yet. The VPC must be in #{region}, the region of this private subnet." unless peer_region == region
+    fail ValidationFailed.new(details) unless details.empty?
+  end
+
+  def self.validate_gcp_vpc_peering(peer_account_id:, peer_vpc_id:)
+    details = {}
+    network = peer_vpc_id.delete_prefix("https://www.googleapis.com/compute/v1/")
+    if (m = GCP_NETWORK_PATH_PATTERN.match(network))
+      path_project, network = m.captures
+      details["peer_vpc_id"] = "The network path names project #{path_project}, not #{peer_account_id}." unless path_project == peer_account_id
+    end
+    details["peer_account_id"] = "GCP project ID must be 6 to 30 lowercase letters, digits or hyphens, start with a letter and not end with a hyphen, such as my-project-123. Use the project ID, not the project number." unless peer_account_id.match?(GCP_PROJECT_ID_PATTERN)
+    details["peer_vpc_id"] ||= "VPC network name must be 1 to 63 lowercase letters, digits or hyphens, start with a letter and not end with a hyphen." unless network.match?(GCP_NETWORK_NAME_PATTERN)
+    fail ValidationFailed.new(details) unless details.empty?
+    "projects/#{peer_account_id}/global/networks/#{network}"
+  end
+
   def self.validate_syslog_url(url)
     uri = URI.parse(url)
     fail ValidationFailed.new({url: "Invalid URL scheme. Only tcp URLs are supported for syslog."}) if uri.scheme != "tcp"
@@ -441,7 +547,7 @@ module Validation
 
   def self.validate_rfc3339_datetime_str(datetime_str, param = "time")
     # Try parsing as RFC 3339 datetime string
-    DateTime.rfc3339(datetime_str).to_time.utc
+    Time.rfc3339(datetime_str).utc
   rescue ArgumentError
     msg = "\"#{datetime_str}\" is not a valid date for \"#{param}\"."
     fail ValidationFailed.new({param => msg})
@@ -471,8 +577,8 @@ module Validation
     fail ValidationFailed.new({version: "Database is already at the latest version"}) unless postgres_resource.can_upgrade?
   end
 
-  def self.validate_postgres_version(version, flavor)
-    fail ValidationFailed.new({version: "Version #{version} is not supported for #{flavor} flavor"}) unless Option::POSTGRES_VERSION_OPTIONS[flavor].include?(version)
+  def self.validate_postgres_version(version)
+    fail ValidationFailed.new({version: "Version #{version} is not supported"}) unless Option::POSTGRES_VERSION_OPTIONS.include?(version)
   end
 
   # Hugepages come out of VM memory, so the ceiling is lower on small servers,

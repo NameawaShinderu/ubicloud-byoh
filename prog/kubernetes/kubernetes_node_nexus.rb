@@ -32,12 +32,12 @@ class Prog::Kubernetes::KubernetesNodeNexus < Prog::Base
         allow_private_subnet_in_other_project: true,
         exclude_host_ids:, **vm_placement).subject
 
-      KubernetesNode.create_with_id(id, vm_id: vm.id, kubernetes_cluster_id:, kubernetes_nodepool_id:)
+      kubernetes_node = KubernetesNode.create_with_id(id, vm_id: vm.id, kubernetes_cluster_id:, kubernetes_nodepool_id:)
 
       internal_firewall = kubernetes_nodepool_id ? cluster.internal_worker_vm_firewall : cluster.internal_cp_vm_firewall
       vm.add_vm_firewall(internal_firewall)
 
-      Strand.create_with_id(id, prog: "Kubernetes::KubernetesNodeNexus", label: "start")
+      Strand.create_with_id(kubernetes_node, prog: "Kubernetes::KubernetesNodeNexus", label: "start")
     end
   end
 
@@ -74,7 +74,7 @@ class Prog::Kubernetes::KubernetesNodeNexus < Prog::Base
   end
 
   label def configure_metrics
-    register_deadline("wait", 30 * 60)
+    register_deadline("wait", 30 * 60, message: "finish configuring metrics")
     decr_configure_metrics
 
     sshable = kubernetes_node.sshable
@@ -184,7 +184,7 @@ TIMER
   end
 
   label def renew_certs
-    register_deadline("wait", 10 * 60)
+    register_deadline("wait", 10 * 60, message: "finish renewing certificates")
     decr_renew_certs
 
     state = kubernetes_node.sshable.d_check("renew_certs")
@@ -221,12 +221,12 @@ TIMER
     end
 
     Clog.emit("KubernetesNode is unavailable due to mesh connectivity issues", {kubernetes_node_unavailable: {ubid: kubernetes_node.ubid, name: kubernetes_node.name}})
-    register_deadline("wait", 15 * 60)
+    register_deadline("wait", 15 * 60, message: "become available")
     nap 15
   end
 
   label def retire
-    register_deadline("destroy", 6 * 60 * 60)
+    register_deadline("destroy", 6 * 60 * 60, message: "finish retiring")
     kubernetes_node.update(state: "draining")
     sync_byoh_endpoint_hosts
     hop_retain_volumes
@@ -259,7 +259,7 @@ TIMER
       sshable.d_restart(unit_name)
       nap 10
     else
-      register_deadline("destroy", 0)
+      register_deadline("destroy", 0, message: "finish draining")
       nap 3 * 60 * 60
     end
   end
@@ -298,13 +298,12 @@ TIMER
     # cluster's sync_endpoint_hosts).
     nap 5 if sync_byoh_endpoint_hosts_pending?
 
-    # kubeadm reset is necessary for etcd member removal, deleting the node itself
-    # won't remove the node from the etcd cluster, hurting the etcd cluster health
-    kubernetes_node.sshable.cmd("sudo kubeadm reset --force")
-
     if nodepool
       cluster.services_lb.detach_vm(kubernetes_node.vm)
     else
+      # kubeadm reset is necessary for etcd member removal, deleting the node itself
+      # won't remove the node from the etcd cluster, hurting the etcd cluster health
+      kubernetes_node.sshable.cmd("sudo kubeadm reset --force")
       cluster.api_server_lb.detach_vm(kubernetes_node.vm)
     end
 

@@ -49,7 +49,7 @@ class Clover < Roda
 
   plugin :all_verbs
   plugin :assets, js: "app.js", css: "app.css", css_opts: {style: :compressed, cache: false}, timestamp_paths: true
-  plugin :disallow_file_uploads
+  plugin :disallow_multipart_parsing
   plugin :flash
   plugin :forme_route_csrf
   plugin :h
@@ -77,6 +77,15 @@ class Clover < Roda
     end
   end
 
+  plugin :class_matchers
+
+  class_matcher(Date, /(\d{4})-(\d\d)-(\d\d)/) do |y, m, d|
+    y = Integer(y, 10)
+    m = Integer(m, 10)
+    d = Integer(d, 10)
+    Date.new(y, m, d) if Date.valid_civil?(y, m, d)
+  end
+
   plugin :symbol_matchers
 
   symbol_matcher(:object_name, /([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)/, segment: true)
@@ -94,6 +103,7 @@ class Clover < Roda
     LoadBalancer,
     MachineImage,
     PostgresResource,
+    PrivateLinkService,
     PrivateSubnet,
     SshPublicKey,
     Vm,
@@ -141,6 +151,7 @@ class Clover < Roda
     ObjectTag
     PaymentMethod
     PostgresResource
+    PrivateLinkService
     PrivateSubnet
     SshPublicKey
     SubjectTag
@@ -213,7 +224,7 @@ class Clover < Roda
     $stderr
     # simplecov:enable
   end
-  plugin :common_logger, logger
+  plugin :common_logger, logger, use_request_ip: true
 
   plugin :not_found do
     next if runtime?
@@ -250,7 +261,7 @@ class Clover < Roda
     end
 
     case e
-    when Sequel::ValidationFailed, Roda::RodaPlugins::InvalidRequestBody::Error, Roda::RodaPlugins::TypecastParams::Error, Roda::RodaPlugins::DisallowFileUploads::Error
+    when Sequel::ValidationFailed, Roda::RodaPlugins::InvalidRequestBody::Error, Roda::RodaPlugins::TypecastParams::Error, Roda::RodaPlugins::DisallowMultipartParsing::Error
       code = 400
       type = "InvalidRequest"
       message = e.to_s
@@ -303,7 +314,7 @@ class Clover < Roda
           [],
           resource_id: nil,
           severity: "warning",
-          extra_data: {exception_class:, request_method: request.request_method, request_path: request.path, backtrace: e.backtrace[0...50]},
+          extra_data: Util.exception_to_hash(e, into: {request_method: request.request_method, request_path: request.path}),
         )
       rescue => page_exception
         Clog.emit("failed to page for unexpected error", Util.exception_to_hash(page_exception, into: {unexpected_error_page_failure: {original_exception: exception_class, request_path: request.path}}))
@@ -392,7 +403,10 @@ class Clover < Roda
 
     title_instance_variable :@page_title
     check_csrf? false
-    domain URI(Config.base_url).host
+
+    clover_domain = URI(Config.base_url).host.freeze
+    ::OmniAuth.config.allowed_hosts = [Config.test? ? "www.example.com" : clover_domain] # simplecov:disable
+    domain clover_domain
     base_url Config.base_url
     transaction_opts do
       opts = super()
@@ -528,7 +542,9 @@ class Clover < Roda
         redirect "/login"
       end
 
-      @saved_login_redirect = "/?setup=github_actions" if session["github_actions_setup"]
+      if (setup_path = session["github_actions_setup_path"])
+        @saved_login_redirect = setup_path
+      end
     end
 
     after_login do
@@ -567,6 +583,7 @@ class Clover < Roda
       super()
     end
 
+    before_create_account_route { scope.set_account_source }
     create_account_view { view "auth/create_account", "Create Account" }
     create_account_redirect { login_route }
     create_account_set_password? true
@@ -670,7 +687,9 @@ class Clover < Roda
 
     after_omniauth_create_account do
       scope.after_rodauth_create_account(account_id)
-      session[login_redirect_session_key] = "/?setup=github_actions" if session["github_actions_setup"]
+      if (setup_path = session["github_actions_setup_path"])
+        session[login_redirect_session_key] = setup_path
+      end
     end
 
     omniauth_on_failure do
@@ -774,6 +793,8 @@ class Clover < Roda
     end
     after_verify_login_change do
       remove_all_active_sessions_except_current
+      user = Account[account_id]
+      user.lift_limited_reputation unless user.free_email?
     end
 
     close_account_redirect "/login"
@@ -1066,6 +1087,12 @@ class Clover < Roda
         ""
       end
     end
+
+    hash_branch("set_github_actions_setup") do |r|
+      no_authorization_needed
+      session["github_actions_setup"] = true
+      ""
+    end
   end
 
   if Config.production? || ENV["FORCE_AUTOLOAD"] == "1"
@@ -1150,15 +1177,14 @@ class Clover < Roda
       rodauth.load_memory
       rodauth.check_active_session
 
+      # Sessions from before the setup return path was stored have a
+      # boolean flag. Remove this after those sessions are gone.
+      if session.delete("github_actions_setup")
+        session["github_actions_setup_path"] ||= "/?setup=github_actions"
+      end
+
       r.root do
-        if !current_account && (source = typecast_params.nonempty_str("source")) && /\A[-a-z0-9]{1,32}\z/.match?(source)
-          if (detail = typecast_params.nonempty_str("source_detail"))
-            detail.gsub!(/[^-a-z0-9A-Z]/, "")
-            detail = detail[0...36]
-            detail = nil if detail.empty?
-          end
-          session["account_source"] = [[source, detail]]
-        end
+        set_account_source unless current_account
 
         if typecast_params.str("setup") == "github_actions" && Config.omniauth_github_id && Config.github_app_name && Config.stripe_secret_key
           @step = if current_account
@@ -1180,7 +1206,7 @@ class Clover < Roda
             1
           end
 
-          session["github_actions_setup"] = true unless @step == 4
+          session["github_actions_setup_path"] = "/?setup=github_actions" unless @step == 4
           next view "github/actions-setup"
         end
 

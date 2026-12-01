@@ -10,40 +10,17 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: Setup PostgreSQL
+    - name: Start PostgreSQL setup in the background
       shell: bash
       run: |
-        # Stop the default PostgreSQL cluster on the runner if it exists
-        sudo -u postgres pg_dropcluster 16 main --stop || true
-        # Install PostgreSQL
-        sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
-        curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo apt-key add -
-        sudo apt-get update
-        sudo apt-get install -y postgresql-17 postgresql-client-17
-        # Allow runner user to access PostgreSQL
-        echo 'runner_map runner postgres
-        runner_map runner clover
-        runner_map runner clover_password' | sudo tee -a /etc/postgresql/17/main/pg_ident.conf > /dev/null
-        sudo sed -i '1i local   all   all   peer map=runner_map' /etc/postgresql/17/main/pg_hba.conf
-        sudo systemctl restart postgresql
-        until pg_isready -q; do sleep 1; done
+        # Write the status atomically, so the wait step never reads an empty file
+        (PS4='+ $(date +%T.%3N) ' "$GITHUB_ACTION_PATH/setup-postgres.sh" > "$RUNNER_TEMP/setup-postgres.log" 2>&1; echo $? > "$RUNNER_TEMP/setup-postgres.status.tmp"; mv "$RUNNER_TEMP/setup-postgres.status.tmp" "$RUNNER_TEMP/setup-postgres.status") &
 
     - name: Set up Ruby
-      uses: ruby/setup-ruby@bec3f19a76460dbe12f60def7d1a77585f07516c # v1.322.0
+      uses: ruby/setup-ruby@f9c4492e86def3e644ab32a0ef185eda5b0c20d0 # v1.342.0
       with:
         ruby-version: mise.toml
         bundler-cache: true
-
-    - name: Create .env.rb file
-      shell: bash
-      run: "bundle exec rake overwrite_envrb && echo '$stdout.sync = true' >> .env.rb"
-
-    - name: Setup clover database
-      shell: bash
-      run: |
-        createuser -U postgres clover
-        createuser -U postgres clover_password
-        bundle exec rake setup_database\[test,true\]
 
     - name: Set up Node.js
       if: ${{ inputs.setup-node == 'true' }}
@@ -56,3 +33,36 @@ runs:
       if: ${{ inputs.setup-node == 'true' }}
       shell: bash
       run: npm ci
+
+    - name: Create .env.rb file
+      shell: bash
+      run: "bundle exec rake overwrite_envrb && echo '$stdout.sync = true' >> .env.rb"
+
+    - name: Wait for PostgreSQL setup
+      shell: bash
+      run: |
+        # The setup usually takes less than a minute. If it hangs, fail with
+        # enough state to see where, instead of waiting for the job timeout.
+        for _ in $(seq 300); do
+          [ -f "$RUNNER_TEMP/setup-postgres.status" ] && break
+          sleep 1
+        done
+        cat "$RUNNER_TEMP/setup-postgres.log"
+        if [ ! -f "$RUNNER_TEMP/setup-postgres.status" ]; then
+          echo "::error::PostgreSQL setup did not finish in 5 minutes"
+          set -x
+          ps -eo pid,ppid,etime,stat,args --forest
+          systemctl is-system-running || true
+          systemctl list-jobs --no-pager
+          systemctl status 'postgresql*' --no-pager || true
+          sudo journalctl -b --no-pager -u 'postgresql*' -u apt-daily.service -u apt-daily-upgrade.service -u unattended-upgrades.service | tail -n 200
+          exit 1
+        fi
+        exit "$(cat "$RUNNER_TEMP/setup-postgres.status")"
+
+    - name: Setup clover database
+      shell: bash
+      run: |
+        createuser -U postgres clover
+        createuser -U postgres clover_password
+        bundle exec rake setup_database\[test,true\]

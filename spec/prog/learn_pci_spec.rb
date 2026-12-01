@@ -30,7 +30,7 @@ SDevice:	16fa
 Rev:	a1
 IOMMUGroup:	13
 EOS
-      expect { lp.start }.to exit({"msg" => "created PciDevice records"}).and change {
+      expect { lp.start }.to hop("learn_gpu_partitions").and change {
         PciDevice.map { {vm_host_id: it.vm_host_id, slot: it.slot, device_class: it.device_class, vendor: it.vendor, device: it.device, numa_node: it.numa_node, iommu_group: it.iommu_group, vm_id: it.vm_id} }.sort_by { it[:slot] }
       }.from(
         [],
@@ -65,7 +65,7 @@ SDevice:	16fa
 Rev:	a1
 IOMMUGroup:	13
 EOS
-      expect { lp.start }.to exit({"msg" => "created PciDevice records"}).and change {
+      expect { lp.start }.to hop("learn_gpu_partitions").and change {
         PciDevice.map { {vm_host_id: it.vm_host_id, slot: it.slot, device_class: it.device_class, vendor: it.vendor, device: it.device, numa_node: it.numa_node, iommu_group: it.iommu_group, vm_id: it.vm_id} }.sort_by { it[:slot] }
       }.from(
         [{vm_host_id: vmh.id, slot: "01:00.0", device_class: "dc", vendor: "vd", device: "dv", numa_node: 0, iommu_group: 3, vm_id: nil}],
@@ -206,7 +206,7 @@ EOS
       PciDevice.create(vm_host_id: other.id, slot: "05:00.0", device_class: "0300", vendor: "10de", device: "27b0", iommu_group: 15)
       expect(lp.sshable).to receive(:_cmd).with(lspci).and_return(lspci_fixture("gpu-vfio"))
 
-      expect { lp.start }.to exit({"msg" => "created PciDevice records"})
+      expect { lp.start }.to hop("learn_gpu_partitions")
       expect(rows).to eq([["01:00.0", nil], ["01:00.1", nil], ["06:00.0", vm.id], ["41:00.0", nil], ["41:00.1", nil]])
       expect(PciDevice.where(vm_host_id: other.id).count).to eq(1)
     end
@@ -216,7 +216,7 @@ EOS
       allow(Clog).to receive(:emit).and_call_original
       expect(lp.sshable).to receive(:_cmd).with(lspci).and_return(lspci_fixture("gpu-nouveau"))
 
-      expect { lp.start }.to exit({"msg" => "created PciDevice records"})
+      expect { lp.start }.to hop("learn_gpu_partitions")
       expect(rows).to eq([])
     end
 
@@ -228,7 +228,7 @@ EOS
       expect(lp.sshable).to receive(:_cmd).with(lspci).and_return(lspci_fixture("no-gpu"))
       expect(Clog).to receive(:emit).with("GPU partition holds PCI devices LearnPci no longer offers on VmHost #{vm_host.ubid}; fix or disable the partition", {slots: ["05:00.0"]}).and_call_original
 
-      expect { lp.start }.to exit({"msg" => "created PciDevice records"})
+      expect { lp.start }.to hop("learn_gpu_partitions")
       expect(rows).to eq([["05:00.0", nil]])
       expect(DB[:gpu_partitions_pci_devices].where(gpu_partition_id: partition.id).select_map(:pci_device_id)).to eq([kept.id])
     end
@@ -238,8 +238,21 @@ EOS
       PciDevice.create(vm_host_id: vm_host.id, slot: "05:00.0", device_class: "0300", vendor: "10de", device: "27b0", iommu_group: 15)
       expect(lp.sshable).to receive(:_cmd).with("/usr/bin/lspci -vnmm -d 10de::").and_return("Slot:\t01:00.0\nClass:\t0300\nVendor:\t10de\nDevice:\t27b0\nIOMMUGroup:\t13\n")
 
-      expect { lp.start }.to exit({"msg" => "created PciDevice records"})
+      expect { lp.start }.to hop("learn_gpu_partitions")
       expect(rows).to eq([["01:00.0", nil], ["05:00.0", nil]])
+    end
+  end
+
+  describe "#learn_gpu_partitions" do
+    let(:lp) { described_class.new(Strand.new(stack: [{"subject_id" => Prog::Vm::HostNexus.assemble("::1").id}])) }
+
+    it "pushes the GPU partitions program" do
+      expect { lp.learn_gpu_partitions }.to hop("start", "LearnGpuPartitions")
+    end
+
+    it "exits once LearnGpuPartitions has returned" do
+      lp.strand.retval = {"msg" => "learned GPU partitions"}
+      expect { lp.learn_gpu_partitions }.to exit({"msg" => "created PciDevice records"})
     end
   end
 end

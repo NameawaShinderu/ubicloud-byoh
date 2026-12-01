@@ -16,6 +16,13 @@ class KubernetesBuildNodeImage
     net.ipv4.ip_forward=1
   CONF
 
+  NETWORKD_CONF = <<~CONF
+    [Network]
+    ManageForeignRoutingPolicyRules=no
+    ManageForeignRoutes=no
+    ManageForeignNextHops=no
+  CONF
+
   FIRST_BOOT = "--first-boot"
   KEYS_DIR = File.expand_path("../keys", __dir__)
   APT_ARCHIVES = "/var/cache/apt/archives"
@@ -84,6 +91,8 @@ class KubernetesBuildNodeImage
     ENV["DEBIAN_FRONTEND"] = "noninteractive"
 
     r "tee /etc/sysctl.d/72-clover-forward-packets.conf > /dev/null", stdin: SYSCTL_CONF
+    r "mkdir -p /etc/systemd/networkd.conf.d"
+    r "tee /etc/systemd/networkd.conf.d/90-clover-keep-foreign.conf > /dev/null", stdin: NETWORKD_CONF
 
     r "apt-get update"
     r "apt-get full-upgrade -y"
@@ -98,8 +107,6 @@ class KubernetesBuildNodeImage
     r "apt-get update"
     r "apt-get install -y containerd cri-tools kubelet kubeadm kubectl ruby-bundler"
 
-    r "apt-get install -y linux-modules-extra-$(linux-version list | linux-version sort | tail -1)"
-
     r "mkdir -p /etc/containerd"
     r "tee /etc/containerd/config.toml > /dev/null", stdin: r("containerd config default").gsub("SystemdCgroup = false", "SystemdCgroup = true")
 
@@ -107,7 +114,6 @@ class KubernetesBuildNodeImage
     r "kubernetes/bin/install-prometheus"
 
     r "apt-mark hold kubelet kubeadm kubectl"
-    r "systemctl disable unattended-upgrades"
   end
 
   # Upstream's recipe with every download pinned, on a running node: no
@@ -124,6 +130,10 @@ class KubernetesBuildNodeImage
 
     r "tee /etc/sysctl.d/72-clover-forward-packets.conf > /dev/null", stdin: SYSCTL_CONF
     r "sysctl --system"
+    # networkd reads this at its next start, which the reboot into the
+    # pinned kernel brings.
+    r "mkdir -p /etc/systemd/networkd.conf.d"
+    r "tee /etc/systemd/networkd.conf.d/90-clover-keep-foreign.conf > /dev/null", stdin: NETWORKD_CONF
 
     hold_installed_kernel
     r "apt-get update"

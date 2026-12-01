@@ -79,6 +79,14 @@ RSpec.describe Clover, "cli vm show" do
     expect(cli(%W[vm #{ref} show -f virt-tier])).to eq "virt-tier: pvm (experimental) #{description}\n  guest-kernel: 6.12.33-pvm-guest sha256 #{"b" * 64} config checked\n"
   end
 
+  it "shows empty subnet for VM without a private subnet" do
+    @vm.nics.each(&:destroy)
+    expect(cli(%W[vm #{@ref} show -f id,subnet])).to eq <<~END
+      id: #{@vm.ubid}
+      subnet: 
+    END
+  end
+
   it "-f option controls which fields are shown for VM" do
     expect(cli(%W[vm #{@ref} show -f id,name])).to eq <<~END
       id: #{@vm.ubid}

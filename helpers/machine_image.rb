@@ -8,10 +8,10 @@ class Clover
   end
 
   # Resolves the "vm" body param into an authorized Vm in @location, raising
-  # 400 if the user can't see it or it's in a different location.
+  # 400 if the user can't capture it or it's in a different location.
   def source_vm_from_params
     source_vm_id = typecast_params.ubid_uuid!("vm")
-    source_vm = dataset_authorize(@project.vms_dataset, "Vm:view").first(id: source_vm_id, location_id: @location.id)
+    source_vm = dataset_authorize(@project.vms_dataset, "Vm:capture").first(id: source_vm_id, location_id: @location.id)
     raise CloverError.new(400, "InvalidRequest", "Source VM not found") unless source_vm
     source_vm
   end
@@ -34,7 +34,7 @@ class Clover
   end
 
   def stopped_vms_for_machine_image(location_id: nil, arch: nil)
-    dataset = dataset_authorize(@project.vms_dataset, "Vm:view")
+    dataset = dataset_authorize(@project.vms_dataset, "Vm:capture")
       .association_join(:strand)
       .where(Sequel[:strand][:label] => "stopped")
       .exclude(Sequel[:vm][:vm_host_id] => nil)
@@ -57,7 +57,7 @@ class Clover
 
     options = OptionTreeGenerator.new
     options.add_option(name: "name")
-    options.add_option(name: "location", values: Option.locations(feature_flags: @project.feature_flags))
+    options.add_option(name: "location", values: Option.locations(visible_location_names: @project.visible_location_names))
     options.add_option(name: "vm", values: vm_values, parent: "location") { |location, vm|
       vm[:location_id] == location.id
     }
@@ -80,6 +80,7 @@ class Clover
 
   def machine_image_version_post(mi, version)
     authorize("MachineImage:edit", mi)
+    check_cutoff
     if version && mi.versions_dataset.first(version:)
       raise CloverError.new(400, "InvalidRequest", "Version #{version} already exists for this machine image")
     end
@@ -125,6 +126,7 @@ class Clover
   def machine_image_post(name)
     check_visible_location
     authorize("MachineImage:create", @project)
+    check_cutoff
     Validation.validate_name(name)
 
     if @project.machine_images_dataset.first(location_id: @location.id, name:)

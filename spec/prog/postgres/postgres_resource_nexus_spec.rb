@@ -255,6 +255,21 @@ RSpec.describe Prog::Postgres::PostgresResourceNexus do
       ]
     end
 
+    it "gives a new dual-NIC GCP resource a management NIC and no SSH rule in the internal firewall" do
+      allow(Config).to receive(:control_plane_outbound_cidrs).and_return(["1.2.3.4/32"])
+      gcp_location = Location[name: "gcp-us-central1"]
+      mgmt_subnet = PrivateSubnet.create(name: PrivateSubnet::GCP_MANAGEMENT_SUBNET_NAME, project_id: postgres_project.id,
+        location_id: gcp_location.id, net4: "100.64.0.0/20", net6: "fd1b:9793:dcef:cd0e::/64")
+      Strand.create_with_id(mgmt_subnet, prog: "Vnet::Gcp::SubnetNexus", label: "wait")
+      customer_project.set_ff_postgres_gcp_dual_nic(true)
+
+      pg = described_class.assemble(project_id: customer_project.id, location_id: gcp_location.id, name: "pg-name",
+        target_vm_size: "c4a-standard-lssd-4", target_storage_size_gib: 375).subject
+
+      expect(pg.representative_server.vm.management_nic.private_subnet_id).to eq(mgmt_subnet.id)
+      expect(pg.internal_firewall.firewall_rules.map { it.port_range.to_range }).not_to include(22...23)
+    end
+
     it "applies Config.postgres_internal_firewall_cidrs to the internal firewall" do
       expect(Config).to receive(:postgres_internal_firewall_cidrs).and_return(["3.143.188.173/32", "18.224.223.229/32"]).at_least(:once)
       pg = described_class.assemble(project_id: customer_project.id, location_id:, name: "pg-name", target_vm_size: "standard-2", target_storage_size_gib: 128).subject
@@ -313,6 +328,8 @@ RSpec.describe Prog::Postgres::PostgresResourceNexus do
       expect(cert.private_hostname).to eq "*.#{pg.ubid}.private.pg.ubicloud.app"
       expect(cert.strand.label).to eq "start"
       expect(cert.strand.stack[0]["waiting_strand_id"]).to eq pg.id
+      expect(cert.strand.stack[0]["remaining_auto_restarts"]).to eq 100
+      expect(cert.strand.stack[0]["wakeup_semaphore"]).to be_nil
     end
 
     it "does not use publicly signed certs for hostname version v3 if there is no DNS zone" do
@@ -637,6 +654,31 @@ RSpec.describe Prog::Postgres::PostgresResourceNexus do
         expect { nx.refresh_dns_record }.to hop("wait")
       end
 
+      it "publishes only the private A record for GCP and moves it to a new representative server" do
+        standby = create_postgres_server(resource: postgres_resource, is_representative: false)
+        primary_ip = postgres_server.vm.private_ipv4_string
+        standby_ip = standby.vm.private_ipv4_string
+        expect(standby_ip).not_to eq primary_ip
+        postgres_resource.update(location_id: Location[name: "gcp-us-central1"].id)
+        dns_zone = DnsZone.create(project_id: postgres_project.id, name: "pg.example.com")
+        dns_zone.insert_record(record_name: private_hostname, type: "AAAA", ttl: 10, data: "fd00::2")
+
+        expect { nx.refresh_dns_record }.to hop("wait")
+        records = DnsRecord.where(dns_zone_id: dns_zone.id, name: private_hostname)
+        expect(records.select_order_map([:type, :data, :tombstoned])).to eq [
+          ["A", primary_ip, false],
+          ["AAAA", "fd00::2", false],
+          ["AAAA", "fd00::2", true],
+        ]
+
+        postgres_server.update(is_representative: false)
+        standby.update(is_representative: true)
+        expect { described_class.new(st).refresh_dns_record }.to hop("wait")
+        expect(records.where(type: "A").select_map([:data, :tombstoned])).to contain_exactly(
+          [primary_ip, false], [primary_ip, true], [standby_ip, false],
+        )
+      end
+
       it "hops to wait if initial_provisioning is not set even with dns zone" do
         postgres_server
         DnsZone.create(project_id: postgres_project.id, name: "pg.example.com")
@@ -838,7 +880,7 @@ RSpec.describe Prog::Postgres::PostgresResourceNexus do
       postgres_resource.update(server_cert: short_server_cert_pem, server_cert_key: short_server_key_pem, client_cert: short_client_cert_pem, client_cert_key: short_client_key_pem, hostname_version: "v3")
 
       refresh_frame(nx, new_values: {"use_publicly_signed_certificates" => true})
-      expect { nx.refresh_certificates }.to hop("wait_refresh_public_cert")
+      expect { nx.refresh_certificates }.to hop("wait")
       expect(postgres_resource.server_cert).to eq short_server_cert_pem
       expect(postgres_resource.server_cert_key).to eq short_server_key_pem
       expect(Semaphore.where(strand_id: postgres_server.strand.id, name: "refresh_certificates").first).to exist
@@ -848,36 +890,8 @@ RSpec.describe Prog::Postgres::PostgresResourceNexus do
       expect(cert.private_hostname).to eq "*.#{postgres_resource.ubid}.private.pg.ubicloud.app"
       expect(cert.strand.label).to eq "start"
       expect(cert.strand.stack[0]["waiting_strand_id"]).to eq postgres_resource.id
-    end
-  end
-
-  describe "#wait_refresh_public_cert" do
-    let(:cert) do
-      Prog::Vnet::CertNexus.assemble(postgres_resource.cert_hostname, postgres_resource.dns_zone.id, private_hostname: postgres_resource.cert_private_hostname).subject
-    end
-
-    before do
-      DnsZone.create(project_id: postgres_project.id, name: "postgres.ubicloud.com")
-      allow(Config).to receive(:postgres_service_hostname_v3).and_return("postgres.ubicloud.com")
-      postgres_server
-      refresh_frame(nx, new_values: {"use_publicly_signed_certificates" => true, "refresh_cert_id" => cert.id})
-    end
-
-    it "naps if cert not ready" do
-      expect { nx.wait_refresh_public_cert }.to nap(600)
-    end
-
-    it "updates cert and hops if cert is ready" do
-      server_cert, server_cert_key = Util.create_certificate(
-        subject: "/CN=Test Server",
-        extensions: ["keyUsage=digitalSignature"],
-        duration: 60 * 60 * 24 * 29,
-      )
-      cert.update(cert: server_cert.to_pem, csr_key: server_cert_key.to_der)
-      expect { nx.wait_refresh_public_cert }.to hop("wait")
-      expect(postgres_resource.reload.server_cert).to eq server_cert.to_pem
-      expect(postgres_resource.server_cert_key).to eq server_cert_key.to_pem
-      expect(Semaphore.where(strand_id: postgres_server.strand.id, name: "refresh_certificates").first).to exist
+      expect(cert.strand.stack[0]["wakeup_semaphore"]).to eq "cert_renewed"
+      expect(cert.strand.stack[0]["remaining_auto_restarts"]).to eq 100
     end
   end
 
@@ -919,6 +933,28 @@ RSpec.describe Prog::Postgres::PostgresResourceNexus do
       expect(BillingRecord.where(resource_id: postgres_resource.id).count).to eq(4)
       expect(BillingRecord.where(resource_id: postgres_resource.id).map { it.billing_rate["resource_type"] }).to include("PostgresStandbyVCpu", "PostgresStandbyStorage")
       expect(BillingRecord.where(resource_id: postgres_resource.id).map { it.resource_tags["slot"] }).to contain_exactly("primary-vcpu", "primary-storage", "standby-vcpu-0", "standby-storage-0")
+    end
+
+    it "bills vcpu and storage on the family rows for n2d resources" do
+      postgres_server.vm.update(family: "n2d-highmem", vcpus: 8, cpu_percent_limit: nil)
+      postgres_resource.update(location_id: Location[name: "gcp-us-central1"].id)
+      project.update(billable: true)
+
+      expect { nx.update_billing_records }.to hop("wait")
+      rates = BillingRecord.where(resource_id: postgres_resource.id).to_h { [it.resource_tags["slot"], it.billing_rate] }
+      expect(rates["primary-vcpu"]["resource_family"]).to eq("standard-n2d-highmem")
+      expect(rates["primary-storage"]["resource_family"]).to eq("standard-n2d-highmem")
+      expect(rates["primary-storage"]["unit_price"]).to be > 0
+    end
+
+    it "bills storage on the flavor row for families with storage included" do
+      postgres_server.vm.update(family: "c4a-standard-lssd", vcpus: 8, arch: "arm64", cpu_percent_limit: nil)
+      postgres_resource.update(location_id: Location[name: "gcp-us-central1"].id)
+      project.update(billable: true)
+
+      expect { nx.update_billing_records }.to hop("wait")
+      storage = BillingRecord.where(resource_id: postgres_resource.id).find { it.resource_tags["slot"] == "primary-storage" }
+      expect(storage.billing_rate["resource_family"]).to eq("standard")
     end
 
     it "does not recreate billing records when they match existing records" do
@@ -1017,11 +1053,100 @@ RSpec.describe Prog::Postgres::PostgresResourceNexus do
       expect { nx.wait }.to hop("refresh_certificates")
     end
 
+    context "when cert_renewed is set" do
+      let(:cert) do
+        Prog::Vnet::CertNexus.assemble(postgres_resource.cert_hostname, postgres_resource.dns_zone.id, private_hostname: postgres_resource.cert_private_hostname).subject
+      end
+
+      before do
+        DnsZone.create(project_id: postgres_project.id, name: "postgres.ubicloud.com")
+        allow(Config).to receive(:postgres_service_hostname_v3).and_return("postgres.ubicloud.com")
+        refresh_frame(nx, new_values: {"use_publicly_signed_certificates" => true, "refresh_cert_id" => cert.id})
+        nx.incr_cert_renewed
+      end
+
+      it "updates the server cert, refreshes server certificates, and decrements the semaphore" do
+        server_cert, server_cert_key = Util.create_certificate(
+          subject: "/CN=Test Server",
+          extensions: ["keyUsage=digitalSignature"],
+          duration: 60 * 60 * 24 * 29,
+        )
+        cert.update(cert: server_cert.to_pem, csr_key: server_cert_key.to_der)
+        expect { nx.wait }.to nap(0)
+        expect(postgres_resource.reload.server_cert).to eq server_cert.to_pem
+        expect(postgres_resource.server_cert_key).to eq server_cert_key.to_pem
+        expect(Semaphore.where(strand_id: postgres_server.strand.id, name: "refresh_certificates")).not_to be_empty
+        expect(Semaphore.where(strand_id: st.id, name: "cert_renewed")).to be_empty
+        expect(st.stack[0]).not_to have_key("refresh_cert_id")
+      end
+
+      it "pages and decrements the semaphore if the cert is not available" do
+        expect { nx.wait }.to nap(0)
+        expect(Page.first.summary).to eq "Cert not available after cert_renewed semaphore set for #{postgres_resource.ubid}"
+        expect(Semaphore.where(strand_id: st.id, name: "cert_renewed")).to be_empty
+        expect(Semaphore.where(strand_id: postgres_server.strand.id, name: "refresh_certificates")).to be_empty
+      end
+    end
+
     it "calls handle_storage_auto_scale when check_disk_usage is set and decrements the semaphore" do
       nx.incr_check_disk_usage
       expect(nx.postgres_resource).to receive(:handle_storage_auto_scale)
       expect { nx.wait }.to nap(30)
       expect(Semaphore.where(strand_id: st.id, name: "check_disk_usage")).to be_empty
+    end
+
+    context "with dns zone and representative server" do
+      let(:checker) { DnsChecker::Checker.new(nil) }
+      let(:vm) { postgres_resource.representative_server.vm }
+
+      before do
+        allow(Config).to receive_messages(postgres_service_project_id: project.id, postgres_service_hostname_v3: "pg.example.com")
+        dns_zone = DnsZone.create(project_id: project.id, name: "pg.example.com")
+        dns_zone.insert_record(record_name: postgres_resource.hostname, type: "AAAA", ttl: 10, data: vm.ip6_string)
+        allow(DnsChecker::Checker).to receive(:new).and_return(checker)
+      end
+
+      def expect_dns_checks(times: 1)
+        expect(checker).to receive(:check).with(:A, postgres_resource.hostname, vm.ip4_string).exactly(times).times
+        expect(checker).to receive(:check).with(:AAAA, postgres_resource.hostname, vm.ip6_string).exactly(times).times
+        expect(checker).to receive(:check).with(:A, postgres_resource.private_hostname, vm.private_ipv4_string).exactly(times).times
+        expect(checker).to receive(:check).with(:AAAA, postgres_resource.private_hostname, vm.private_ipv6_string).exactly(times).times
+      end
+
+      it "does not check dns records if they were recently checked" do
+        refresh_frame(nx, new_values: {"dns_checked_at" => (Time.now - 270).to_i})
+        expect(checker).not_to receive(:check)
+        expect { nx.wait }.to nap(30)
+      end
+
+      it "checks dns records and does nothing if they match" do
+        expect_dns_checks
+        expect { nx.wait }.to nap(30)
+        expect(Page.all).to eq []
+      end
+
+      it "checks dns records and pages if they don't match, resolving page when they match again" do
+        expect_dns_checks(times: 2)
+        checker.failures << {type: :A, record_name: postgres_resource.hostname, expected_value: vm.ip4_string, actual_value: "1.2.3.4"}
+        expect { nx.wait }.to nap(30)
+        expect(Page.count).to eq 1
+        page = Page.first
+        expect(page.summary).to eq "PostgreSQL DNS record lookup failure"
+        expect(page.details).to eq({
+          "dns_failures" => [{
+            "type" => "A",
+            "record_name" => postgres_resource.hostname,
+            "actual_value" => "1.2.3.4",
+            "expected_value" => vm.ip4_string,
+          }],
+          "related_resources" => [postgres_resource.ubid],
+        })
+
+        checker.failures.clear
+        refresh_frame(nx, new_values: {"dns_checked_at" => (Time.now - 301).to_i})
+        expect { nx.wait }.to nap(30)
+          .and change { Semaphore.where(strand_id: page.id, name: "resolve").count }.from(0).to(1)
+      end
     end
   end
 
@@ -1045,6 +1170,19 @@ RSpec.describe Prog::Postgres::PostgresResourceNexus do
       nx.incr_destroy
       expect { nx.destroy }.to hop("wait_children_destroyed")
       expect(Semaphore.where(name: "destroy").select_order_map(:strand_id)).to eq [child_st.id]
+    end
+
+    it "destroys the private link service exposing the resource and allows for its teardown" do
+      postgres_server
+      postgres_resource.update(private_subnet_id: private_subnet.id)
+      pls = PrivateLinkService.create(name: "pl", project_id: postgres_resource.project_id, location_id: private_subnet.location_id, private_subnet_id: private_subnet.id, postgres_resource_id: postgres_resource.id)
+      Strand.create_with_id(pls, prog: "Vnet::Aws::PrivateLinkServiceNexus", label: "wait")
+      st.update(label: "destroy")
+      nx.incr_destroy
+      expect(nx).to receive(:register_deadline).with(nil, 20 * 60, message: "finish destroying")
+      expect { nx.destroy }.to hop("wait_children_destroyed")
+      expect(pls.destroy_set?).to be true
+      expect(pls.reload.postgres_resource_id).to eq postgres_resource.id
     end
   end
 
@@ -1082,6 +1220,13 @@ RSpec.describe Prog::Postgres::PostgresResourceNexus do
           expect(Semaphore.where(name: "destroy").select_order_map(:strand_id)).to eq expected_destroy_strands
           expect(postgres_resource).not_to exist
         end
+      end
+
+      it "naps while a private link service is still being torn down" do
+        postgres_server
+        PrivateLinkService.create(name: "pl", project_id: postgres_resource.project_id, location_id: private_subnet.location_id, private_subnet_id: private_subnet.id, postgres_resource_id: postgres_resource.id)
+        expect { nx.wait_children_destroyed }.to nap(5)
+        expect(postgres_resource).to exist
       end
 
       it "completes destroy even if dns zone is not configured" do

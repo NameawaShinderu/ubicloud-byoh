@@ -466,7 +466,7 @@ RSpec.describe Clover, "vm" do
 
         click_button "Create"
         expect(page).to have_content "GPU"
-        expect(page).to have_content "Finland"
+        expect(page).to have_content "Virginia, US"
         expect(page).to have_content "Burstable"
 
         expect(page.title).to eq("Ubicloud - Create Virtual Machine")
@@ -478,7 +478,7 @@ RSpec.describe Clover, "vm" do
         choose option: "standard-2"
         choose option: "1:20b5"
         expect(page).to have_content "GPU"
-        expect(page).to have_content "Finland"
+        expect(page).to have_content "Virginia, US"
         expect(page).to have_content "Burstable"
 
         click_button "Create"
@@ -499,7 +499,7 @@ RSpec.describe Clover, "vm" do
         click_link "Create GPU Virtual Machine"
 
         expect(page.title).to eq("Ubicloud - Create GPU Virtual Machine")
-        expect(page).to have_content "GPU virtual machines are not enabled for this project. Email support@ubicloud.com to enable GPU VMs."
+        expect(page).to have_content "To request B300 GPUs, please email support@ubicloud.com. The minimum allocation is one machine (8 GPUs). Our current deployments are full, but new machines come online every two months, and we prioritize requests from Y Combinator (YC) companies."
       end
 
       it "handles case where no gpus are available on create gpu virtual machine page by redirecting" do
@@ -534,7 +534,7 @@ RSpec.describe Clover, "vm" do
 
         expect(page.title).to eq("Ubicloud - Create GPU Virtual Machine")
         expect(page).to have_content "GPU"
-        expect(page).to have_no_content "Finland"
+        expect(page).to have_no_content "Virginia, US"
         expect(page).to have_no_content "Burstable"
         click_button "Create"
         expect(page).to have_flash_error("empty string provided for parameter public_key")
@@ -547,7 +547,7 @@ RSpec.describe Clover, "vm" do
         choose option: "standard-2"
         choose option: "1:20b5"
         expect(page).to have_content "GPU"
-        expect(page).to have_no_content "Finland"
+        expect(page).to have_no_content "Virginia, US"
         expect(page).to have_no_content "Burstable"
 
         click_button "Create"
@@ -587,7 +587,7 @@ RSpec.describe Clover, "vm" do
 
         expect(page.title).to eq("Ubicloud - Create Virtual Machine")
         expect(page).to have_no_content "GPU"
-        expect(page).to have_content "Finland"
+        expect(page).to have_content "Virginia, US"
         expect(page).to have_content "Burstable"
 
         click_button "Create"
@@ -601,7 +601,7 @@ RSpec.describe Clover, "vm" do
         choose option: "standard-2"
 
         expect(page).to have_no_content "GPU"
-        expect(page).to have_content "Finland"
+        expect(page).to have_content "Virginia, US"
         expect(page).to have_content "Burstable"
       end
 
@@ -628,6 +628,72 @@ RSpec.describe Clover, "vm" do
         expect(page.title).to eq("Ubicloud - Create GPU Virtual Machine")
         expect(page).to have_content "GPU"
         expect(page).to have_content "latitude-ai"
+      end
+
+      it "shows locations with gpus on hosts owned by the project, but not those owned by other projects" do
+        project
+        project.set_ff_gpu_vm(true)
+        project.set_ff_visible_locations(["us-west-u1-ps"])
+        other_project_id = Project.create(name: "other").id
+        [["::1", "us-west-u1-dedicated", project.id], ["::2", "us-west-u1-ps", other_project_id]].each do |ip, location_name, project_id|
+          vmh = Prog::Vm::HostNexus.assemble(ip, location_id: Location[name: location_name].id).subject
+          vmh.update(project_id:)
+          PciDevice.create(vm_host_id: vmh.id, slot: "01:00.0", device_class: "0300", vendor: "10de", device: "3182", numa_node: nil, iommu_group: 0)
+        end
+
+        visit "#{project.path}/vm"
+        click_link "Create GPU Virtual Machine"
+
+        expect(page.title).to eq("Ubicloud - Create GPU Virtual Machine")
+        expect(page).to have_content "SF Bay Area, US (Dedicated)"
+        expect(page).to have_content "$0.00/mo"
+        expect(page).to have_no_content "PS: SF Bay Area, US"
+      end
+
+      it "does not offer gpus of hosts without an owner in dedicated locations" do
+        project.set_ff_gpu_vm(true)
+        project.set_ff_visible_locations(["us-west-u1-dedicated"])
+        vmh = Prog::Vm::HostNexus.assemble("::1", location_id: Location[name: "us-west-u1-dedicated"].id).subject
+        PciDevice.create(vm_host_id: vmh.id, slot: "01:00.0", device_class: "0302", vendor: "10de", device: "3182", numa_node: 0, iommu_group: 0)
+
+        visit "#{project.path}/vm/create?show_gpu=true"
+
+        expect(page).to have_flash_error("Unfortunately, no virtual machines with GPUs are currently available.")
+      end
+
+      it "offers sizes with gpus with their gpus, with one volume per gpu" do
+        project.set_ff_gpu_vm(true)
+        vmh = Prog::Vm::HostNexus.assemble("::1", location_id: Location[name: "us-west-u1-dedicated"].id).subject
+        vmh.update(project_id: project.id)
+        8.times do
+          PciDevice.create(vm_host_id: vmh.id, slot: "0#{it}:00.0", device_class: "0302", vendor: "10de", device: "3182", numa_node: it / 4, iommu_group: it)
+        end
+
+        visit "#{project.path}/vm/create?show_gpu=true"
+
+        expect(page.title).to eq("Ubicloud - Create GPU Virtual Machine")
+        expect(page).to have_content "96 vCPUs / 864 GB RAM"
+        expect(page).to have_content "4 × 1600GB"
+        expect(page).to have_content "4 × 3200GB"
+        expect(page.find("input[name=size][value=b300-4]").find(:xpath, "..")[:class].split).to include("form_gpu_4:3182")
+        expect(page.all("input[name=size][value=standard-2]", visible: :all).flat_map { it.find(:xpath, "..")[:class].split }).not_to include(start_with("form_gpu_"))
+      end
+
+      it "offers sizes with gpus only in dedicated locations" do
+        project.set_ff_gpu_vm(true)
+        project.set_ff_visible_locations(["us-west-u1-ps"])
+        dedicated, ps = [["::1", "us-west-u1-dedicated", project.id], ["::2", "us-west-u1-ps", nil]].map do |ip, location_name, project_id|
+          vmh = Prog::Vm::HostNexus.assemble(ip, location_id: Location[name: location_name].id).subject
+          vmh.update(project_id:)
+          4.times { PciDevice.create(vm_host_id: vmh.id, slot: "0#{it}:00.0", device_class: "0302", vendor: "10de", device: "3182", numa_node: 0, iommu_group: it) }
+          vmh.location
+        end
+
+        visit "#{project.path}/vm/create?show_gpu=true"
+
+        size_classes = ->(size) { page.all("input[name=size][value=#{size}]", visible: :all).map { it.find(:xpath, "..", visible: :all)[:class].split } }
+        expect(size_classes["b300-4"]).to all(include("form_location_#{dedicated.ubid}"))
+        expect(size_classes["standard-30"]).to include(include("form_location_#{ps.ubid}", "form_gpu_4:3182"))
       end
 
       it "cannot create a virtual machine with gpu if feature switch is disabled" do
@@ -740,7 +806,7 @@ RSpec.describe Clover, "vm" do
 
         expect(page.title).to eq("Ubicloud - Create Virtual Machine")
         expect(page).to have_content "Name must only contain"
-        expect((find "input[name=name]")["value"]).to eq("invalid name")
+        expect((find_field name: "name")["value"]).to eq("invalid name")
       end
 
       it "can not create virtual machine with same name" do
@@ -759,6 +825,22 @@ RSpec.describe Clover, "vm" do
 
         expect(page.title).to eq("Ubicloud - Create Virtual Machine")
         expect(page).to have_flash_error("project_id and location_id and name is already taken")
+      end
+
+      it "cannot create virtual machine if project has hit spending cutoff" do
+        cutoff_project(project)
+        visit "#{project.path}/vm/create"
+
+        fill_in "Name", with: "dummy-vm"
+        fill_in "SSH Public Key", with: "a a"
+        choose option: Location::HETZNER_FSN1_UBID
+        choose option: "ubuntu-jammy"
+        choose option: "standard-2"
+
+        click_button "Create"
+
+        expect_cutoff_redirect(project)
+        expect(Vm.count).to eq 0
       end
 
       it "can not create virtual machine if project has no valid payment method" do

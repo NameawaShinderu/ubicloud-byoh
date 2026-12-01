@@ -23,6 +23,8 @@ end
 #  assigned_vm_address_pkey             | PRIMARY KEY btree (id)
 #  assigned_vm_address_external_ip_uidx | UNIQUE btree (external_ip) WHERE external_ip IS NOT NULL
 #  assigned_vm_address_ip_key           | UNIQUE btree (ip)
+#  assigned_vm_address_address_id_index | btree (address_id)
+#  assigned_vm_address_dst_vm_id_index  | btree (dst_vm_id)
 # Check constraints:
 #  assigned_vm_address_external_ip_v4_check | (family(external_ip) = 4)
 # Foreign key constraints:

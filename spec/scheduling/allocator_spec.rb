@@ -15,7 +15,7 @@ RSpec.describe Scheduling::Allocator do
 
   # Creates a Request object with the given parameters
   #
-  def create_req(vm, storage_volumes, target_host_utilization: 0.55, distinct_storage_devices: false, gpu_count: 0, gpu_device: nil, allocation_state_filter: ["accepting"], host_filter: [], host_exclusion_filter: [], data_center_exclusion_filter: [], location_filter: [], location_preference: [], use_slices: true, require_shared_slice: false, diagnostics: false, family_filter: [], minimum_vhost_block_backend_version: nil, os_filter: nil)
+  def create_req(vm, storage_volumes, target_host_utilization: 0.55, distinct_storage_devices: false, gpu_count: 0, gpu_device: nil, allocation_state_filter: ["accepting"], host_filter: [], host_exclusion_filter: [], data_center_exclusion_filter: [], location_filter: [], location_preference: [], use_slices: true, require_shared_slice: false, diagnostics: false, family_filter: [], minimum_vhost_block_backend_version: nil, os_filter: nil, project_id: nil)
     Al::Request.new(
       vm.id,
       vm.vcpus,
@@ -43,6 +43,7 @@ RSpec.describe Scheduling::Allocator do
       family_filter,
       minimum_vhost_block_backend_version,
       os_filter,
+      project_id,
     )
   end
 
@@ -77,8 +78,24 @@ RSpec.describe Scheduling::Allocator do
     }
 
     it "fails if no valid allocation is found" do
-      expect(Al::Allocation).to receive(:best_allocation).and_return(nil)
+      expect(Al::Allocation).to receive(:ranked_allocations).and_return([])
       expect { described_class.allocate(vm, storage_volumes) }.to raise_error Scheduling::Allocator::NoSpaceLeft, "Vm[\"#{vm.ubid}\"] no space left on any eligible host"
+    end
+
+    it "allocates on the next candidate if the better ones are busy" do
+      busy = instance_double(Al::Allocation, allocate: nil)
+      free = instance_double(Al::Allocation, to_s: "free allocation")
+      expect(free).to receive(:allocate).with(vm).and_return(free)
+      expect(Al::Allocation).to receive(:ranked_allocations).and_return([busy, busy, free])
+      expect(Clog).to receive(:emit).with("vm allocated", hash_including(allocation: "free allocation", skipped_hosts: 2))
+      described_class.allocate(vm, storage_volumes)
+    end
+
+    it "fails if the best candidates are busy" do
+      busy = instance_double(Al::Allocation)
+      expect(busy).to receive(:allocate).with(vm).and_return(nil).twice
+      expect(Al::Allocation).to receive(:ranked_allocations).and_return([busy, busy])
+      expect { described_class.allocate(vm, storage_volumes) }.to raise_error Scheduling::Allocator::HostsBusy, "Vm[\"#{vm.ubid}\"] the best eligible hosts are busy"
     end
 
     it "persists valid allocation" do
@@ -158,16 +175,17 @@ RSpec.describe Scheduling::Allocator do
         expect(b[:allocator_query].keys).to eq([:vm_id, :sql, :counts])
         expect(b[:allocator_query][:counts]).to eq [[:base, 0]]
       end
-      Al::Allocation.best_allocation(req)
+      Al::Allocation.ranked_allocations(req).first
     end
 
-    it "selects the best allocation candidate" do
+    it "selects the best allocation candidates, up to the maximum host attempts" do
       candidates = [[0.1, false], [5, true], [0.9, true], [99, true]]
       candidates.each { expect(Al::Allocation).to receive(:new).once.ordered.with(it, req).and_return TestAllocation.new(it[0], it[1]) }
       expect(Al::Allocation).to receive(:candidate_hosts).with(req).and_return(candidates)
       expect(Al::Allocation).to receive(:random_score).and_return(0).at_least(:once)
+      expect(Config).to receive(:allocator_max_host_attempts).and_return(2)
 
-      expect(Al::Allocation.best_allocation(req)).to eq(TestAllocation.new(0.9, true))
+      expect(Al::Allocation.ranked_allocations(req)).to eq([TestAllocation.new(0.9, true), TestAllocation.new(5, true)])
     end
 
     it "disqualifies invalid candidates" do
@@ -193,7 +211,7 @@ RSpec.describe Scheduling::Allocator do
       expect(Clog).to receive(:emit).twice.with("Allocator query for vm", instance_of(Hash)) do |_, b|
         expect(b[:allocator_query][:counts]).to eq [[:base, 3], [:space, 1], [:boot_image, 0]]
       end
-      Al::Allocation.best_allocation(req)
+      Al::Allocation.ranked_allocations(req).first
       expect(Al::Allocation.candidate_hosts(req)).to eq([])
 
       req.boot_image = "github-ubuntu-2404"
@@ -232,6 +250,29 @@ RSpec.describe Scheduling::Allocator do
                  score_offset: 0.0}])
     end
 
+    it "retrieves owned hosts only for their project, and unowned hosts only outside dedicated locations, unless the host is forced" do
+      project_id = Project.create(name: "owner").id
+      shared, owned = Array.new(2) do |i|
+        vmh = create_vm_host(total_cpus: 14, total_cores: 7, used_cores: 4, total_hugepages_1g: 10, used_hugepages_1g: 2, project_id: (project_id if i == 1))
+        StorageDevice.create(vm_host_id: vmh.id, name: "stor1", available_storage_gib: 100, total_storage_gib: 100)
+        Address.create(cidr: "#{i + 1}.1.1.0/30", routed_to_host_id: vmh.id).populate_ipv4_addresses
+        BootImage.create(name: "ubuntu-jammy", version: "20220202", vm_host_id: vmh.id, activated_at: Time.now, size_gib: 3)
+        vmh
+      end
+
+      expect(Al::Allocation.candidate_hosts(req).map { it[:vm_host_id] }).to eq([shared.id])
+      req.project_id = Project.create(name: "other").id
+      expect(Al::Allocation.candidate_hosts(req).map { it[:vm_host_id] }).to eq([shared.id])
+      req.host_filter = [owned.id]
+      expect(Al::Allocation.candidate_hosts(req).map { it[:vm_host_id] }).to eq([owned.id])
+      req.host_filter = []
+      req.project_id = project_id
+      expect(Al::Allocation.candidate_hosts(req).map { it[:vm_host_id] }).to contain_exactly(shared.id, owned.id)
+
+      Location.where(id: shared.location_id).update(dedicated: true)
+      expect(Al::Allocation.candidate_hosts(req).map { it[:vm_host_id] }).to eq([owned.id])
+    end
+
     it "does not filter out storage devices with >= threshold available for a small request" do
       large = Config.allocator_large_storage_device_gib
       vmh = create_vm_host(total_cpus: 14, total_cores: 7, used_cores: 3, total_hugepages_1g: 10, used_hugepages_1g: 2)
@@ -253,7 +294,7 @@ RSpec.describe Scheduling::Allocator do
 
       expect(req).to receive(:diagnostics).and_return(true).at_least(:once)
       expect(Clog).to receive(:emit).with("Allocator query for vm", instance_of(Hash)) do |_, b|
-        expect(b[:allocator_query][:counts]).to eq [[:base, 1], [:space, 1], [:boot_image, 1], [:ipv4, 1], [:allocation_state, 1], [:non_gpu, 1]]
+        expect(b[:allocator_query][:counts]).to eq [[:base, 1], [:space, 1], [:boot_image, 1], [:ipv4, 1], [:owner, 1], [:allocation_state, 1], [:non_gpu, 1]]
       end
       expect(Al::Allocation.candidate_hosts(req))
         .to eq([{location_id: vmh.location_id,
@@ -377,6 +418,16 @@ RSpec.describe Scheduling::Allocator do
       cand = Al::Allocation.candidate_hosts(req)
 
       expect(cand.map { it[:vm_host_id] }).to eq([vmh1.id])
+
+      vmh3 = create_vm_host(os_version: "ubuntu-26.04", total_cpus: 14, total_cores: 7, used_cores: 4, total_hugepages_1g: 10, used_hugepages_1g: 2)
+      StorageDevice.create(vm_host_id: vmh3.id, name: "stor1", available_storage_gib: 100, total_storage_gib: 100)
+      Address.create(cidr: "3.1.1.0/30", routed_to_host_id: vmh3.id).populate_ipv4_addresses
+      BootImage.create(name: "ubuntu-jammy", version: "20220202", vm_host_id: vmh3.id, activated_at: Time.now, size_gib: 3)
+
+      req.os_filter = ["ubuntu-24.04", "ubuntu-26.04"]
+      cand = Al::Allocation.candidate_hosts(req)
+
+      expect(cand.map { it[:vm_host_id] }).to contain_exactly(vmh1.id, vmh3.id)
     end
 
     it "filters hosts by minimum vhost block backend version" do
@@ -1092,6 +1143,23 @@ RSpec.describe Scheduling::Allocator do
       }.to raise_error(Scheduling::Allocator::NoSpaceLeft, /no space left on any eligible host/)
     end
 
+    it "allocates VMs on a host owned by a project only for that project, unless the host is forced" do
+      vmh = VmHost.first
+      vm = create_vm
+      vmh.update(project_id: vm.project_id)
+
+      described_class.allocate(vm, vol)
+      expect(vm.reload.vm_host_id).to eq(vmh.id)
+
+      other_vm = create_vm
+      expect {
+        described_class.allocate(other_vm, vol)
+      }.to raise_error(RuntimeError, /no space left on any eligible host/)
+
+      described_class.allocate(other_vm, vol, host_filter: [vmh.id])
+      expect(other_vm.reload.vm_host_id).to eq(vmh.id)
+    end
+
     it "allows concurrent allocations" do
       vmh = VmHost.first
       used_cores = vmh.used_cores
@@ -1099,8 +1167,8 @@ RSpec.describe Scheduling::Allocator do
       available_storage = vmh.storage_devices.sum { it.available_storage_gib }
       vm1 = create_vm
       vm2 = create_vm
-      al1 = Al::Allocation.best_allocation(create_req(vm, vol))
-      al2 = Al::Allocation.best_allocation(create_req(vm, vol))
+      al1 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
+      al2 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
       al1.update(vm1)
       al2.update(vm2)
       vmh.reload
@@ -1114,8 +1182,8 @@ RSpec.describe Scheduling::Allocator do
       vmh.update(used_cores: vmh.used_cores + 6)
       vm1 = create_vm
       vm2 = create_vm
-      al1 = Al::Allocation.best_allocation(create_req(vm, vol))
-      al2 = Al::Allocation.best_allocation(create_req(vm, vol))
+      al1 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
+      al2 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
       al1.update(vm1)
       expect { al2.update(vm2) }.to raise_error(Scheduling::Allocator::NoSpaceLeft, /core_allocation_limit/)
     end
@@ -1125,8 +1193,8 @@ RSpec.describe Scheduling::Allocator do
       vmh.update(used_hugepages_1g: vmh.used_hugepages_1g + 37)
       vm1 = create_vm
       vm2 = create_vm
-      al1 = Al::Allocation.best_allocation(create_req(vm, vol))
-      al2 = Al::Allocation.best_allocation(create_req(vm, vol))
+      al1 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
+      al2 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
       al1.update(vm1)
       expect { al2.update(vm2) }.to raise_error(Scheduling::Allocator::NoSpaceLeft, /hugepages_allocation_limit/)
     end
@@ -1135,8 +1203,8 @@ RSpec.describe Scheduling::Allocator do
       vm1 = create_vm
       vm2 = create_vm
       vol = [{"size_gib" => 95, "use_bdev_ubi" => false, "encrypted" => true, "boot" => false}]
-      al1 = Al::Allocation.best_allocation(create_req(vm, vol))
-      al2 = Al::Allocation.best_allocation(create_req(vm, vol))
+      al1 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
+      al2 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
       al1.update(vm1)
       expect { al2.update(vm2) }.to raise_error(Scheduling::Allocator::NoSpaceLeft, /available_storage_gib_non_negative/)
     end
@@ -1146,8 +1214,8 @@ RSpec.describe Scheduling::Allocator do
       PciDevice.create(vm_host_id: VmHost.first.id, slot: "01:00.1", device_class: "0420", vendor: "vd", device: "27b0", numa_node: 0, iommu_group: 3)
       vm1 = create_vm
       vm2 = create_vm
-      al1 = Al::Allocation.best_allocation(create_req(vm, vol, gpu_count: 1))
-      al2 = Al::Allocation.best_allocation(create_req(vm, vol, gpu_count: 1))
+      al1 = Al::Allocation.ranked_allocations(create_req(vm, vol, gpu_count: 1)).first
+      al2 = Al::Allocation.ranked_allocations(create_req(vm, vol, gpu_count: 1)).first
       al1.update(vm1)
       expect { al2.update(vm2) }.to raise_error(RuntimeError, "concurrent GPU allocation")
     end
@@ -1158,9 +1226,57 @@ RSpec.describe Scheduling::Allocator do
       DB[:gpu_partitions_pci_devices].insert(gpu_partition_id: gp.id, pci_device_id: pci.id)
       vm1 = create_vm
       vm2 = create_vm
-      al = Al::Allocation.best_allocation(create_req(vm1, vol, gpu_count: 1))
+      al = Al::Allocation.ranked_allocations(create_req(vm1, vol, gpu_count: 1)).first
       GpuPartition.where(id: gp.id).update(vm_id: vm2.id)
       expect { al.update(vm1) }.to raise_error(RuntimeError, "concurrent GPU partition allocation")
+    end
+
+    it "allocates with fresh values on a host a concurrent allocation used, if it still fits" do
+      vmh = VmHost.first
+      used_cores = vmh.used_cores
+      used_hugepages_1g = vmh.used_hugepages_1g
+      vm1 = create_vm
+      vm2 = create_vm
+      vol = [{"size_gib" => 60, "use_bdev_ubi" => false, "encrypted" => true, "boot" => false}]
+      al1 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
+      al2 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
+      expect(VmHost).not_to receive(:[])
+      expect(al1.allocate(vm1)).not_to be_nil
+      expect(al2.allocate(vm2)).not_to be_nil
+      vmh.reload
+      expect(used_cores + vm1.cores + vm2.cores).to eq(vmh.used_cores)
+      expect(used_hugepages_1g + vm1.memory_gib + vm2.memory_gib).to eq(vmh.used_hugepages_1g)
+      expect(vmh.storage_devices.to_h { [it.name, it.available_storage_gib] }).to eq("stor1" => 40, "stor2" => 30)
+    end
+
+    it "skips a host locked by a concurrent allocation" do
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
+      expect(VmHost).to receive(:dataset).and_return(VmHost.where(false))
+      expect(al.allocate(create_vm)).to be_nil
+    end
+
+    it "skips a host a concurrent allocation filled up" do
+      vmh = VmHost.first
+      vmh.update(used_hugepages_1g: vmh.used_hugepages_1g + 37)
+      vm1 = create_vm
+      vm2 = create_vm
+      al1 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
+      al2 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
+      expect(al1.allocate(vm1)).not_to be_nil
+      expect(al2.allocate(vm2)).to be_nil
+      expect(vm2.reload.vm_host_id).to be_nil
+      expect(vmh.reload.used_hugepages_1g).to eq(2 + 37 + vm1.memory_gib)
+    end
+
+    it "skips a host whose storage a concurrent allocation took" do
+      vm1 = create_vm
+      vm2 = create_vm
+      vol = [{"size_gib" => 95, "use_bdev_ubi" => false, "encrypted" => true, "boot" => false}]
+      al1 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
+      al2 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
+      expect(al1.allocate(vm1)).not_to be_nil
+      expect(al2.allocate(vm2)).to be_nil
+      expect(vm2.reload.vm_host_id).to be_nil
     end
 
     it "succeeds allocation when track_written is set and host has vhost block backend v0.4.1+" do
@@ -1228,14 +1344,14 @@ RSpec.describe Scheduling::Allocator do
     it "can have empty allocation state filter" do
       vmh = VmHost.first
       vmh.update(allocation_state: "draining")
-      al = Al::Allocation.best_allocation(create_req(vm, vol, allocation_state_filter: []))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, allocation_state_filter: [])).first
       expect(al).to be_truthy
     end
 
     it "can have empty family filter" do
       vmh = VmHost.first
       vmh.update(family: "premium")
-      al = Al::Allocation.best_allocation(create_req(vm, vol, family_filter: []))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, family_filter: [])).first
       expect(al).to be_truthy
     end
 
@@ -1490,7 +1606,7 @@ RSpec.describe Scheduling::Allocator do
       expect(vmh.accepts_slices).to be(false)
 
       vm = create_vm
-      al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true)).first
       expect(al).not_to be_nil
       al.update(vm)
 
@@ -1504,7 +1620,7 @@ RSpec.describe Scheduling::Allocator do
       expect(vmh.accepts_slices).to be(true)
 
       vm = create_vm
-      al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true)).first
       expect(al).not_to be_nil
       al.update(vm)
 
@@ -1517,7 +1633,7 @@ RSpec.describe Scheduling::Allocator do
       expect(vmh.accepts_slices).to be(false)
 
       vm = create_vm
-      al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: false))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: false)).first
       expect(al).not_to be_nil
       al.update(vm)
 
@@ -1531,7 +1647,7 @@ RSpec.describe Scheduling::Allocator do
       expect(vmh.accepts_slices).to be(true)
 
       vm = create_vm
-      al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: false))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: false)).first
       expect(al).to be_nil
     end
   end
@@ -1560,7 +1676,7 @@ RSpec.describe Scheduling::Allocator do
 
       vh.update(used_cores: 8, used_hugepages_1g: 24)
 
-      al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true)).first
       expect(al).to be_nil
     end
 
@@ -1571,7 +1687,7 @@ RSpec.describe Scheduling::Allocator do
       used_cores = vmh.used_cores
       used_hugepages_1g = vmh.used_hugepages_1g
 
-      al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true)).first
       al.update(vm)
       vmh.reload
 
@@ -1611,8 +1727,8 @@ RSpec.describe Scheduling::Allocator do
 
       vm1 = create_vm
       vm2 = create_vm
-      al1 = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true))
-      al2 = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true))
+      al1 = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true)).first
+      al2 = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true)).first
       al1.update(vm1)
       al2.update(vm2)
       vmh.reload
@@ -1627,7 +1743,7 @@ RSpec.describe Scheduling::Allocator do
       Prog::Vm::VmHostSliceNexus.assemble_with_host("sl2", vh, family: "standard", allowed_cpus: (8..11), memory_gib: 16)
 
       vm = create_vm(vcpus: 4, memory_gib: 16, cpu_percent_limit: 400)
-      al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true)).first
       al.update(vm)
       vh.reload
 
@@ -1646,7 +1762,7 @@ RSpec.describe Scheduling::Allocator do
       used_hugepages_1g = vh.used_hugepages_1g
 
       vm = create_vm(family: "burstable", vcpus: 1, memory_gib: 2, cpu_percent_limit: 50, cpu_burst_percent_limit: 50)
-      al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true, require_shared_slice: true))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true, require_shared_slice: true)).first
       expect(al).not_to be_nil
 
       al.update(vm)
@@ -1725,7 +1841,7 @@ RSpec.describe Scheduling::Allocator do
 
       # Expect the first host to be picked, to fill in the available slice
       vm = create_vm(family: "burstable", vcpus: 1, memory_gib: 2, cpu_percent_limit: 50, cpu_burst_percent_limit: 50)
-      al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true, require_shared_slice: true))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true, require_shared_slice: true)).first
       expect(al).not_to be_nil
 
       al.update(vm)
@@ -1796,7 +1912,7 @@ RSpec.describe Scheduling::Allocator do
       end
 
       vm = create_vm
-      al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true)).first
       expect(al).not_to be_nil
       al.update(vm)
 
@@ -1824,7 +1940,7 @@ RSpec.describe Scheduling::Allocator do
       end
 
       vm = create_vm(family: "burstable", vcpus: 1, memory_gib: 2, cpu_percent_limit: 50, cpu_burst_percent_limit: 50)
-      al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true, require_shared_slice: true))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true, require_shared_slice: true)).first
       expect(al).to be_nil
     end
 
@@ -2085,7 +2201,7 @@ RSpec.describe Scheduling::Allocator do
 
       vh = VmHost.first
       expect(Clog).to receive(:emit).with("allocator counter drift", {allocator_counter_drift: {vm_host_id: vh.ubid, free_cpus: 15, requested_cpus: 24}})
-      expect { al.select_cpuset(vh.id, 24) }.to raise_error(Scheduling::Allocator::CounterDrift, /failed to allocate cpus on #{vh.ubid}/) { expect(it.vm_host_id).to eq(vh.id) }
+      expect { al.select_cpuset(vh.id, 24, threads_per_core: 2) }.to raise_error(Scheduling::Allocator::CounterDrift, /failed to allocate cpus on #{vh.ubid}/) { expect(it.vm_host_id).to eq(vh.id) }
     end
 
     it "raises CounterDrift and rolls back when the host counters admit a slice but no CPUs are free" do
@@ -2095,29 +2211,14 @@ RSpec.describe Scheduling::Allocator do
       Prog::Vm::VmHostSliceNexus.assemble_with_host("sl1", vh, family: "standard", allowed_cpus: (2..15), memory_gib: 8)
 
       vm = create_vm(ip4_enabled: true)
-      al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true)).first
       expect(al).not_to be_nil
 
       expect(Clog).to receive(:emit).with("allocator counter drift", anything).and_call_original
-      expect { al.update(vm) }.to raise_error(Scheduling::Allocator::CounterDrift, /failed to allocate cpus on #{vh.ubid}: counters admit the slice but only 1 of 2 CPUs are free/)
+      expect { al.allocate(vm) }.to raise_error(Scheduling::Allocator::CounterDrift, /failed to allocate cpus on #{vh.ubid}: counters admit the slice but only 1 of 2 CPUs are free/)
       expect(vm.reload.vm_host_id).to be_nil
       expect(AssignedVmAddress.where(dst_vm_id: vm.id).count).to eq(0)
       expect(vh.reload.used_hugepages_1g).to eq(2)
-      expect(VmHostSlice.count).to eq(1)
-    end
-
-    it "raises NoSpaceLeft when a concurrent new slice takes the host's last cores" do
-      vh = VmHost.first
-      vh.update(used_cores: 7)
-      vm1 = create_vm
-      vm2 = create_vm
-      al1 = Al::Allocation.best_allocation(create_req(vm1, vol, use_slices: true))
-      al2 = Al::Allocation.best_allocation(create_req(vm2, vol, use_slices: true))
-      al1.update(vm1)
-
-      expect { al2.update(vm2) }.to raise_error(Scheduling::Allocator::NoSpaceLeft, "no cores left on #{vh.ubid}")
-      expect(vm2.reload.vm_host_id).to be_nil
-      expect(vh.reload.used_cores).to eq(8)
       expect(VmHostSlice.count).to eq(1)
     end
 
@@ -2125,29 +2226,15 @@ RSpec.describe Scheduling::Allocator do
       vh = VmHost.first
       Prog::Vm::VmHostSliceNexus.assemble_with_host("sl1", vh, family: "standard", allowed_cpus: (2..3), memory_gib: 8)
       vm = create_vm
-      al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true)).first
       # The CPUs were free when picked, but another slice took them first
+      expect(al).to receive(:refresh).and_return(al)
       expect(al.instance_variable_get(:@vm_host_allocations).first).to receive(:select_cpuset).and_return([2, 3])
 
-      expect { al.update(vm) }.to raise_error(Scheduling::Allocator::NoSpaceLeft, "Not enough CPUs available.")
+      expect { al.allocate(vm) }.to raise_error(Scheduling::Allocator::NoSpaceLeft, "Not enough CPUs available.")
       expect(vm.reload.vm_host_id).to be_nil
       expect(VmHostSlice.count).to eq(1)
       expect(VmHostCpu.where(cpu_number: [2, 3]).select_map(:vm_host_slice_id).uniq.size).to eq(1)
-    end
-
-    it "converts a capacity CHECK constraint violation into NoSpaceLeft" do
-      vh = VmHost.first
-      vm = create_vm
-      al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true))
-      expect(al).not_to be_nil
-
-      # A concurrent allocation takes the hugepages after scoring
-      vh.update(used_hugepages_1g: 50)
-
-      expect { al.update(vm) }.to raise_error(Scheduling::Allocator::NoSpaceLeft, /no space left on #{vh.ubid}: .*hugepages_allocation_limit/)
-      expect(vm.reload.vm_host_id).to be_nil
-      expect(vh.reload.used_hugepages_1g).to eq(50)
-      expect(VmHostSlice.count).to eq(0)
     end
 
     it "select_cpuset picks the lowest free cpu numbers when the host has no numa data" do
@@ -2156,7 +2243,7 @@ RSpec.describe Scheduling::Allocator do
       al = Scheduling::Allocator::VmHostSliceAllocation.new(nil, req, nil)
 
       vh = VmHost.first
-      expect(al.select_cpuset(vh.id, 4)).to eq([2, 3, 4, 5])
+      expect(al.select_cpuset(vh.id, 4, threads_per_core: 2)).to eq([2, 3, 4, 5])
     end
 
     it "select_cpuset chooses the best fitting numa node" do
@@ -2169,7 +2256,7 @@ RSpec.describe Scheduling::Allocator do
       VmHostCpu.where(vm_host_id: vh.id, cpu_number: 7..10).update(numa_node: 1) # 4 free cpus
       VmHostCpu.where(vm_host_id: vh.id, cpu_number: 11..16).update(numa_node: 2) # 6 free cpus
 
-      expect(al.select_cpuset(vh.id, 4)).to eq([7, 8, 9, 10])
+      expect(al.select_cpuset(vh.id, 4, threads_per_core: 2)).to eq([7, 8, 9, 10])
     end
 
     it "select_cpuset spans numa nodes when no single node has enough free cpus" do
@@ -2184,7 +2271,81 @@ RSpec.describe Scheduling::Allocator do
       VmHostCpu.where(vm_host_id: vh.id, cpu_number: 11..13).update(numa_node: 3)
       VmHostCpu.where(vm_host_id: vh.id, cpu_number: 14..16).update(numa_node: 4)
 
-      expect(al.select_cpuset(vh.id, 6)).to eq([2, 3, 4, 5, 6, 7])
+      expect(al.select_cpuset(vh.id, 6, threads_per_core: 2)).to eq([2, 3, 4, 5, 6, 7])
+    end
+
+    it "select_cpuset prefers the given numa node if it has enough free cpus" do
+      vm = create_vm
+      req = create_req(vm, vol)
+      al = Scheduling::Allocator::VmHostSliceAllocation.new(nil, req, nil)
+
+      vh = VmHost.first
+      VmHostCpu.where(vm_host_id: vh.id, cpu_number: 2..6).update(numa_node: 0) # 5 free cpus
+      VmHostCpu.where(vm_host_id: vh.id, cpu_number: 7..10).update(numa_node: 1) # 4 free cpus
+      VmHostCpu.where(vm_host_id: vh.id, cpu_number: 11..16).update(numa_node: 2) # 6 free cpus
+
+      expect(al.select_cpuset(vh.id, 4, threads_per_core: 2, numa_node: 2)).to eq([11, 12, 13, 14])
+      expect(al.select_cpuset(vh.id, 6, threads_per_core: 2, numa_node: 0)).to eq([11, 12, 13, 14, 15, 16])
+    end
+
+    describe "on a host numbering the hyperthreads of core N as cpus N and N + 8" do
+      let(:vh) { VmHost.first }
+      let(:al) { Scheduling::Allocator::VmHostSliceAllocation.new(nil, create_req(create_vm, vol), nil) }
+
+      before do
+        VmHostCpu.where(vm_host_id: vh.id).update(core_number: Sequel.function(:mod, :cpu_number, 8))
+        # The host's 17th cpu is a core of its own.
+        VmHostCpu.where(vm_host_id: vh.id, cpu_number: 16).update(core_number: 8)
+      end
+
+      it "select_cpuset picks whole cores, skipping the cores of the io cpus" do
+        expect(al.select_cpuset(vh.id, 4, threads_per_core: 2)).to eq([2, 10, 3, 11])
+      end
+
+      it "select_cpuset skips cores that a slice already uses" do
+        Prog::Vm::VmHostSliceNexus.assemble_with_host("sl1", vh, family: "standard", allowed_cpus: [2], memory_gib: 4)
+        expect(al.select_cpuset(vh.id, 2, threads_per_core: 2)).to eq([3, 11])
+      end
+
+      it "select_cpuset falls back to free cpus of partly used cores when no whole core is free" do
+        Prog::Vm::VmHostSliceNexus.assemble_with_host("sl1", vh, family: "standard", allowed_cpus: [2, 3, 4, 5, 6, 7, 16], memory_gib: 4)
+        expect(al.select_cpuset(vh.id, 2, threads_per_core: 2)).to eq([8, 9])
+      end
+
+      it "allocates a slice on a whole core" do
+        vm = create_vm(vcpus: 2, memory_gib: 8)
+        create_storage_volumes(vm, vol)
+        Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true)).first.update(vm)
+        expect(vm.vm_host_slice.allowed_cpus_cgroup).to eq("2,10")
+      end
+    end
+
+    it "allocates a slice with the memory of the vm and cpus on the numa node of its gpus" do
+      vh = VmHost.first
+      VmHostCpu.where(vm_host_id: vh.id, cpu_number: 2..8).update(numa_node: 0) # 7 free cpus
+      VmHostCpu.where(vm_host_id: vh.id, cpu_number: 9..16).update(numa_node: 1) # 8 free cpus
+      PciDevice.create(vm_host_id: vh.id, slot: "01:00.0", device_class: "0302", vendor: "10de", device: "3182", numa_node: 1, iommu_group: 3)
+
+      vm = create_vm(vcpus: 2, memory_gib: 16)
+      create_storage_volumes(vm, vol)
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true, gpu_count: 1)).first
+      expect { al.update(vm) }.to change { vh.reload.used_hugepages_1g }.by(16)
+
+      slice = vm.vm_host_slice
+      expect(slice.total_memory_gib).to eq(16)
+      expect(slice.allowed_cpus_cgroup).to eq("9-10")
+      expect(vm.pci_devices.map(&:numa_node)).to eq([1])
+    end
+
+    it "GpuAllocation#numa_node is nil if the gpus span numa nodes" do
+      vh = VmHost.first
+      PciDevice.create(vm_host_id: vh.id, slot: "01:00.0", device_class: "0302", vendor: "10de", device: "3182", numa_node: 0, iommu_group: 3)
+      PciDevice.create(vm_host_id: vh.id, slot: "02:00.0", device_class: "0302", vendor: "10de", device: "3182", numa_node: 1, iommu_group: 4)
+      candidate_host = {vm_host_id: vh.id, num_gpus: 2, available_gpus: 2, use_gpu_partition: false,
+                        available_iommu_groups: [{"iommu_group" => 3, "numa_node" => 0}, {"iommu_group" => 4, "numa_node" => 1}]}
+
+      expect(Al::GpuAllocation.new(candidate_host, create_req(vm, vol, gpu_count: 2)).numa_node).to be_nil
+      expect(Al::GpuAllocation.new(candidate_host, create_req(vm, vol, gpu_count: 1)).numa_node).to eq(0)
     end
 
     it "keeps a slice's cpuset within a single numa node when allocating" do
@@ -2193,7 +2354,7 @@ RSpec.describe Scheduling::Allocator do
       VmHostCpu.where(vm_host_id: vh.id, cpu_number: 10..16).update(numa_node: 1) # 7 free cpus
 
       vm = create_vm(vcpus: 4, memory_gib: 16, cpu_percent_limit: 400)
-      al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true)).first
       al.update(vm)
       vh.reload
 

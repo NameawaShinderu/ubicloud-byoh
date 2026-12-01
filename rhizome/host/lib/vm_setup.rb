@@ -21,6 +21,7 @@ require_relative "container_disk"
 require_relative "container_idmap"
 require_relative "boot_image"
 require_relative "pvm_guest_kernel"
+require_relative "csum_guard_setup"
 
 class VmSetup
   Nic = Struct.new(:net6, :net4, :tap, :mac, :private_ipv4_gateway)
@@ -344,6 +345,13 @@ class VmSetup
     enable_bursting(slice_name, cpu_burst_percent_limit) unless cpu_burst_percent_limit == 0
   end
 
+  def apply_storage_io_limits(storage_params)
+    storage_params.each do |params|
+      next unless params["boost_io_until_caught_up"]
+      StorageVolume.new(@vm_name, params).apply_io_limits
+    end
+  end
+
   def reassign_ip6(unix_user, public_keys, nics, gua, ip4, local_ip4, max_vcpus, cpu_topology,
     mem_gib, ndp_needed, storage_params, storage_secrets, swap_size_bytes, pci_devices, boot_image,
     dns_ipv4, slice_name, cpu_percent_limit, cpu_burst_percent_limit, ipv6_disabled, init_script)
@@ -462,7 +470,18 @@ add element inet drop_unused_ip_packets allowed_ipv4_addresses { #{ip_net} }
     r "systemctl daemon-reload"
 
     purge_storage
+    purge_prep_stdin
     unmount_hugepages
+  end
+
+  # The prep unit's stdin holds the storage KEKs. The unit deletes it once
+  # read, but remove any copy left by a prep that never ran, by a write cut
+  # short before its rename, or by the old daemonizer, which kept it on disk.
+  def purge_prep_stdin
+    [
+      "/dev/shm/prep_#{@vm_name}.stdin",
+      "/home/rhizome/var/proc/prep_#{@vm_name}.stdin",
+    ].each { |path| [path, "#{path}.tmp"].each { |p| rm_if_exists(p) } }
   end
 
   def purge_user
@@ -603,6 +622,11 @@ add element inet drop_unused_ip_packets allowed_ipv4_addresses { #{ip_net} }
       r(*cmd)
       r "ip", "-n", @vm_name, "addr", "replace", nic.private_ipv4_gateway, "dev", nic.tap
     end
+
+    # A no-op unless setup-csum-guard install has run on this host. Once it
+    # has, every tap gets the guard, not only the multiqueue ones created
+    # with vnet_hdr: the VMM enables vnet_hdr itself when it opens a tap.
+    CsumGuardSetup.maybe_attach_vm(@vm_name, nics.map(&:tap))
   end
 
   def subdivide_network(net)
@@ -927,9 +951,19 @@ DHCP
     else
       ""
     end
+    # The 1400 MTU leaves room for the IPsec encapsulation of private
+    # subnet traffic.  Runner NICs have no IPsec tunnels, so runners use
+    # the full uplink MTU for IPv4, as they already do for IPv6 via RA.
+    mtu = boot_image.include?("github") ? 1500 : 1400
     ip_config = if ipv6_disabled
       <<~IP6_CONFIG
-dhcp-option=6,8.8.8.8
+all-servers
+server=8.8.8.8
+server=1.1.1.1
+server=/github.com/8.8.8.8
+dhcp-option=6,#{dns_ipv4}
+listen-address=#{dns_ipv4}
+dhcp-option=54,#{dns_ipv4}
       IP6_CONFIG
     else
       # all-servers: forward each query to every listed upstream and use
@@ -938,15 +972,16 @@ dhcp-option=6,8.8.8.8
       # through the port-53 SNAT to the VM's public IPv4 (see
       # generate_nat4_rules) or through the host NAT, so other IPv4-less
       # VMs list two IPv6 upstreams.
-      dns_servers = if (ip4.nil? || ip4.empty?) && !host_nat?
-        ["2001:4860:4860::8888", "2606:4700:4700::1111"]
+      dns_servers, github_dns_servers = if (ip4.nil? || ip4.empty?) && !host_nat?
+        [["2001:4860:4860::8888", "2606:4700:4700::1111"], ["2001:4860:4860::8888"]]
       else
-        ["8.8.8.8", "2606:4700:4700::1111"]
+        [["8.8.8.8", "2606:4700:4700::1111"], ["8.8.8.8", "2001:4860:4860::8888"]]
       end
       <<~IP4_CONFIG
 dhcp-range=#{guest_network.nth(2)},#{guest_network.nth(2)},#{guest_network.netmask.prefix_len}
 all-servers
 #{dns_servers.map { "server=#{_1}" }.join("\n")}
+#{github_dns_servers.map { "server=/github.com/#{_1}" }.join("\n")}
 dhcp-option=6,#{dns_ipv4}
 listen-address=#{dns_ipv4}
 dhcp-option=54,#{dns_ipv4}
@@ -964,7 +999,7 @@ bogus-priv
 no-resolv
 #{runner_config}
 #{container? ? "bind-dynamic" : "bind-interfaces"}
-dhcp-option=26,1400
+dhcp-option=26,#{mtu}
 dns-forward-max=10000
 #{raparams}
 #{interfaces}
@@ -1391,12 +1426,14 @@ DNSMASQ_SERVICE
       ]
     end
 
+    # QEMU's queues counts queue pairs, and tap devices allow at most 256 queues
+    net_queue_pairs = [max_vcpus, 256].min
     # In-kernel vhost-net is untested under TCG, and the translator, not
     # the network path, is the bottleneck there.
     vhost = emulated? ? "off" : "on"
     net_parts = nics.each_with_index.flat_map { |nic, i|
       [
-        "-netdev tap,id=net#{i},ifname=#{nic.tap},script=no,downscript=no,queues=#{max_vcpus * 2 + 1},vhost=#{vhost}",
+        "-netdev tap,id=net#{i},ifname=#{nic.tap},script=no,downscript=no,queues=#{net_queue_pairs},vhost=#{vhost}",
         "-device virtio-net-pci,mac=#{nic.mac},netdev=net#{i},mq=on,romfile=",
       ]
     }
@@ -1414,6 +1451,10 @@ DNSMASQ_SERVICE
       "-vga none",
     ]
 
+    monitor_parts = [
+      "-qmp unix:#{vp.qmp_sock},server=on,wait=off",
+    ]
+
     if emulated?
       parts = [
         "-name #{@vm_name}",
@@ -1421,7 +1462,7 @@ DNSMASQ_SERVICE
         "-no-user-config",
         "-bios #{QemuTcg::FIRMWARE}",
       ] + mem_parts + cpu_parts + disk_parts + net_parts + ["-device virtio-rng-pci"] + serial_parts + [
-        "-qmp unix:#{vp.qmp_sock},server=on,wait=off",
+      ] + monitor_parts + [
         "-sandbox #{QemuTcg::SANDBOX}",
       ]
 
@@ -1454,7 +1495,7 @@ DNSMASQ_SERVICE
   NetworkNamespacePath=/var/run/netns/#{@vm_name}
 
   ExecStart=qemu-system-#{Arch.render(x64: "x86_64", arm64: "aarch64")} \\
-  #{(kernel_parts + mem_parts + cpu_parts + disk_parts + net_parts + pci_parts + serial_parts).join(" \\\n")}
+  #{(kernel_parts + mem_parts + cpu_parts + disk_parts + net_parts + pci_parts + serial_parts + monitor_parts).join(" \\\n")}
 
   KillSignal=SIGTERM
   TimeoutStopSec=30s

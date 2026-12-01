@@ -6,7 +6,7 @@ class Prog::RolloutRhizome < Prog::Base
   frame_accessor :next_runner_time, :remaining_host_ids, :completed, :monitor_github_runners_until,
     :initial_vm_ids, :initial_vms_keypair
 
-  def self.assemble(vm_project_id: Config.rollouts_project_id, auto_exit: false, started_by: nil)
+  def self.assemble(vm_project_id: Config.rollouts_project_id, gap: 30, auto_exit: false, started_by: nil)
     vm_host_ds = VmHost
       .order(Sequel.function(:random))
       .where(allocation_state: "accepting")
@@ -24,6 +24,7 @@ class Prog::RolloutRhizome < Prog::Base
           .where(Sequel[:address][:routed_to_host_id] => Sequel[:vm_host][:id])
           .exists,
       )
+      .where(id: BootImage.where(name: Config.default_boot_image_name).exclude(activated_at: nil).select(:vm_host_id))
 
     initial_host_ids = [
       initial_vm_host_ds.where(location_id: Location::HETZNER_FSN1_ID).get(:id),
@@ -65,6 +66,7 @@ class Prog::RolloutRhizome < Prog::Base
         "initial_github_runner_host_ids" => initial_github_runner_host_ids,
         "remaining_host_ids" => remaining_host_ids,
         "completed" => [],
+        "gap" => gap,
         "auto_exit" => auto_exit,
         "started_by" => started_by,
       }],
@@ -159,7 +161,7 @@ class Prog::RolloutRhizome < Prog::Base
 
   label def wait
     reaper = lambda do |child|
-      self.next_runner_time = Time.now.to_i + 30
+      self.next_runner_time = Time.now.to_i + frame.fetch("gap", 30)
       # Mutation works here, as previous line sets strand.modified!(:stack)
       completed << child.stack.first["subject_id"]
     end

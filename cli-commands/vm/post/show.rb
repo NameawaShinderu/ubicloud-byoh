@@ -57,7 +57,7 @@ class UbiCli
             end
           end
         when :subnet
-          body << display_key << ": " << data[key].name << "\n"
+          body << display_key << ": " << (data[key]&.name || "") << "\n"
         when :virt_tier
           if (tier = data[key])
             body << display_key << ": " << tier[:tier] << " (experimental) " << tier[:description] << "\n"

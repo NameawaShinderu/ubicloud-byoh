@@ -67,6 +67,14 @@ PGDATA=/dat/#{version}/data
       )
     end
 
+    def aws_get_object(key)
+      # The location credential is not always allowed to read objects, so use
+      # the timeline's own user when it has one.
+      credentials = access_key ? ::Aws::Credentials.new(access_key, secret_key) : location.location_credential_aws.credentials
+      client = ::Aws::S3::Client.new(region: location.name, credentials:, endpoint: blob_storage_endpoint, force_path_style: true)
+      client.get_object(bucket: ubid, key:).body.read
+    end
+
     def aws_list_objects(prefix, delimiter: "")
       response = blob_storage_client.list_objects_v2(bucket: ubid, prefix:, delimiter:)
       objects = response.contents
@@ -80,8 +88,21 @@ PGDATA=/dat/#{version}/data
     def aws_create_bucket
       create_bucket_configuration = {tags: Util.aws_tags(ubid)}
       create_bucket_configuration[:location_constraint] = location.name unless location.name == "us-east-1"
-      blob_storage_client.create_bucket(bucket: ubid, create_bucket_configuration:)
-    rescue ::Aws::S3::Errors::BucketAlreadyOwnedByYou
+      begin
+        blob_storage_client.create_bucket(bucket: ubid, create_bucket_configuration:)
+      rescue ::Aws::S3::Errors::BucketAlreadyOwnedByYou
+        nil
+      end
+
+      policy = {Version: "2012-10-17", Statement: [{
+        Sid: "DenyInsecureTransport",
+        Effect: "Deny",
+        Principal: "*",
+        Action: "s3:*",
+        Resource: ["arn:aws:s3:::#{ubid}", "arn:aws:s3:::#{ubid}/*"],
+        Condition: {Bool: {"aws:SecureTransport": "false"}},
+      }]}
+      blob_storage_client.put_bucket_policy(bucket: ubid, policy: policy.to_json)
     end
 
     def aws_set_lifecycle_policy(expiration_days: BACKUP_BUCKET_EXPIRATION_DAYS)

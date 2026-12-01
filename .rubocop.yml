@@ -14,7 +14,7 @@ inherit_gem:
   standard: config/base.yml
 
 AllCops:
-  TargetRubyVersion: 3.4
+  TargetRubyVersion: 4.0
   NewCops: enable
   Exclude:
     - public/**/*
@@ -48,6 +48,9 @@ Style/TrailingCommaInArrayLiteral:
 
 Style/TrailingCommaInHashLiteral:
   EnforcedStyleForMultiline: diff_comma
+
+Style/TrailingCommaInBlockArgs:
+  Enabled: false
 
 # Seems to be buggy and flags non-redundant line continuations as redundant
 Style/RedundantLineContinuation:
@@ -113,6 +116,11 @@ RSpec/SpecFilePathFormat:
   Exclude:
     - 'spec/routes/**/*.rb'
     - 'kubernetes/csi/spec/**/*.rb'
+
+# Run directly via rake javascript_test, not as part of the main spec suite
+RSpec/SpecFilePathSuffix:
+  Exclude:
+    - 'spec/javascript_test.rb'
 
 RSpec/MultipleMemoizedHelpers:
   Enabled: false

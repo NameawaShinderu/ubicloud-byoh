@@ -199,6 +199,17 @@ class Clover < Roda
     nil
   end
 
+  def set_account_source
+    if (source = typecast_params.nonempty_str("source")) && /\A[-a-z0-9]{1,32}\z/.match?(source)
+      if (detail = typecast_params.nonempty_str("source_detail"))
+        detail.gsub!(/[^-a-z0-9A-Z]/, "")
+        detail = detail[0...36]
+        detail = nil if detail.empty?
+      end
+      session["account_source"] = [[source, detail]]
+    end
+  end
+
   def before_rodauth_create_account(account, name)
     account[:id] = Account.generate_uuid
     account[:name] = name
@@ -207,7 +218,9 @@ class Clover < Roda
 
   def after_rodauth_create_account(account_id)
     account = Account[account_id]
-    account.default_project = account.create_project_with_default_policy("Default")
+    project = account.default_project = account.create_project_with_default_policy("Default")
+    UsageAlert.create(project_id: project.id, user_id: account_id, name: "New Account Default", cutoff: false, limit: 250)
+    UsageAlert.create(project_id: project.id, user_id: account_id, name: "-", cutoff: true, limit: 1000)
     if (sources = session["account_source"])
       DB[:account_source].import([:account_id, :source, :detail], sources.map { [account.id, *it] })
     end
@@ -220,6 +233,19 @@ class Clover < Roda
 
   def current_personal_access_token_id
     rodauth.session["pat_id"]
+  end
+
+  def check_cutoff(project: @project, web: web?, status: 400)
+    if project.cutoff?
+      if web
+        flash["error"] = "This project has been cut off from additional spending."
+        request.redirect billing_path
+      else
+        response.status = status
+        response.write({error: {code: 400, type: "InvalidRequest", message: "This project has been cut off from additional spending."}}.to_json)
+        request.halt
+      end
+    end
   end
 
   def check_found_object(obj)
@@ -402,16 +428,17 @@ class Clover < Roda
     #
     # If location not previously retrieved, require it be visible or tied to the current project
     # when retrieving it.  This is called when creating resources in the web routes.
+    visible_location_names = @project.visible_location_names
     @location ||= if (id = typecast_params.ubid_uuid("location"))
-      Location.visible_or_for_project(@project.id, @project.get_ff_visible_locations).first(id:)
+      Location.visible_or_for_project(@project.id, visible_location_names).first(id:)
     end
-    handle_invalid_location unless @location&.visible_or_for_project?(@project.id, @project.get_ff_visible_locations)
+    handle_invalid_location(visible_location_names) unless @location&.visible_or_for_project?(@project.id, visible_location_names)
   end
 
-  def handle_invalid_location
+  def handle_invalid_location(visible_location_names = @project.visible_location_names)
     if api?
       # Only show locations globally visible or tied to the current project.
-      valid_locations = Location.visible_or_for_project(@project.id, @project.get_ff_visible_locations).select_order_map(:display_name)
+      valid_locations = Location.visible_or_for_project(@project.id, visible_location_names).select_order_map(:display_name)
       response.write({error: {
         code: 404,
         type: "InvalidLocation",

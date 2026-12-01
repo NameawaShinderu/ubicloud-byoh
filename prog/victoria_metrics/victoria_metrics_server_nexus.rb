@@ -33,8 +33,8 @@ class Prog::VictoriaMetrics::VictoriaMetricsServerNexus < Prog::Base
       )
 
       id = ubid.to_uuid
-      VictoriaMetricsServer.create_with_id(id, victoria_metrics_resource_id:, vm_id: vm_st.id, is_representative:)
-      Strand.create_with_id(id, prog: "VictoriaMetrics::VictoriaMetricsServerNexus", label: "start")
+      victoria_metrics_server = VictoriaMetricsServer.create_with_id(id, victoria_metrics_resource_id:, vm_id: vm_st.id, is_representative:)
+      Strand.create_with_id(victoria_metrics_server, prog: "VictoriaMetrics::VictoriaMetricsServerNexus", label: "start")
     end
   end
 
@@ -57,7 +57,7 @@ class Prog::VictoriaMetrics::VictoriaMetricsServerNexus < Prog::Base
     nap 5 unless vm.strand.label == "wait"
     victoria_metrics_server.incr_initial_provisioning
 
-    register_deadline("wait", 10 * 60)
+    register_deadline("wait", 10 * 60, message: "finish setup")
 
     cert, cert_key = create_certificate
     victoria_metrics_server.update(cert:, cert_key:)
@@ -181,13 +181,13 @@ class Prog::VictoriaMetrics::VictoriaMetricsServerNexus < Prog::Base
       vm.sshable.d_clean("restart_victoria_metrics")
       pop "victoria_metrics server is restarted"
     when "Failed", "NotStarted"
-      vm.sshable.d_run("restart_victoria_metrics", "/home/ubi/victoria_metrics/bin/restart")
+      vm.sshable.d_run("restart_victoria_metrics", "systemctl", "restart", "victoria_metrics", "vmauth")
     end
     nap 1
   end
 
   label def unavailable
-    register_deadline("wait", 10 * 60)
+    register_deadline("wait", 10 * 60, message: "become available")
 
     reap(fallthrough: true)
     nap 5 unless strand.children.select { it.prog == "VictoriaMetrics::VictoriaMetricsServerNexus" && it.label == "restart" }.empty?
@@ -202,7 +202,7 @@ class Prog::VictoriaMetrics::VictoriaMetricsServerNexus < Prog::Base
   end
 
   label def destroy
-    register_deadline(nil, 10 * 60)
+    register_deadline(nil, 10 * 60, message: "finish destroying")
     decr_destroy
 
     Semaphore.incr(strand.children_dataset.select(:id), "destroy")

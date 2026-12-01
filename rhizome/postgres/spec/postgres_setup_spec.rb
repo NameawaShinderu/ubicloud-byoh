@@ -26,6 +26,24 @@ RSpec.describe PostgresSetup do
       pg_setup.configure_memory_overcommit(strict: true, hugepage_percent: 50)
     end
 
+    it "reserves 4 GiB + 2% of memory on large VMs" do
+      # 256 GB = 268435456 KB -> non_hugepage = 201326592 KB
+      # 201326592 - (4 * 1048576 + 268435456 * 0.02) = 191763579 (vs 0.8 factor: 163158426)
+      allow(File).to receive(:read).with("/proc/meminfo").and_return("MemTotal:        268435456 kB\n")
+      expect(pg_setup).to receive(:safe_write_to_file).with("/etc/sysctl.d/99-overcommit.conf", "vm.overcommit_memory=2\nvm.overcommit_kbytes=191763579\n")
+      expect(pg_setup).to receive(:_run_command).with("sudo sysctl --system")
+      pg_setup.configure_memory_overcommit(strict: true)
+    end
+
+    it "keeps the 0.8 factor on large VMs when it is looser" do
+      # 64 GB = 67108864 KB at 75% hugepages -> non_hugepage = 16777216 KB
+      # 16777216 * 0.8 + 2 * 1048576 = 15518925 (vs 4 GiB + 2% margin: 11240735)
+      allow(File).to receive(:read).with("/proc/meminfo").and_return("MemTotal:        67108864 kB\n")
+      expect(pg_setup).to receive(:safe_write_to_file).with("/etc/sysctl.d/99-overcommit.conf", "vm.overcommit_memory=2\nvm.overcommit_kbytes=15518925\n")
+      expect(pg_setup).to receive(:_run_command).with("sudo sysctl --system")
+      pg_setup.configure_memory_overcommit(strict: true, hugepage_percent: 75)
+    end
+
     it "removes overcommit config when strict is false" do
       expect(pg_setup).to receive(:_run_command).with("sudo rm -f /etc/sysctl.d/99-overcommit.conf")
       expect(pg_setup).to receive(:_run_command).with("sudo sysctl --system")
@@ -204,6 +222,43 @@ RSpec.describe PostgresSetup do
     end
   end
 
+  describe "#configure_needrestart" do
+    let(:path) { "/etc/needrestart/conf.d/82-clover-postgres.conf" }
+
+    it "excludes the database services from automatic restarts" do
+      expect(PostgresSetup::NEEDRESTART_CONF).to eq(<<~'CONF')
+        $nrconf{override_rc}{qr(^postgresql@.+\.service$)} = 0;
+        $nrconf{override_rc}{qr(^pgbouncer@.+\.service$)} = 0;
+      CONF
+    end
+
+    it "writes the override" do
+      expect(File).to receive(:exist?).with(path).and_return(false)
+      expect(pg_setup).to receive(:_run_command).with("mkdir", "-p", "/etc/needrestart/conf.d")
+      expect(pg_setup).to receive(:safe_write_to_file).with(path, PostgresSetup::NEEDRESTART_CONF)
+
+      pg_setup.configure_needrestart
+    end
+
+    it "skips the write when the override already matches" do
+      expect(File).to receive(:exist?).with(path).and_return(true)
+      expect(File).to receive(:read).with(path).and_return(PostgresSetup::NEEDRESTART_CONF)
+      expect(pg_setup).not_to receive(:safe_write_to_file)
+      expect(pg_setup).not_to receive(:_run_command)
+
+      pg_setup.configure_needrestart
+    end
+
+    it "rewrites an override whose content differs" do
+      expect(File).to receive(:exist?).with(path).and_return(true)
+      expect(File).to receive(:read).with(path).and_return("$nrconf{restart} = 'l';\n")
+      expect(pg_setup).to receive(:_run_command).with("mkdir", "-p", "/etc/needrestart/conf.d")
+      expect(pg_setup).to receive(:safe_write_to_file).with(path, PostgresSetup::NEEDRESTART_CONF)
+
+      pg_setup.configure_needrestart
+    end
+  end
+
   describe "#quiet_periodic_units" do
     let(:dropin) { PostgresSetup::PERIODIC_UNIT_DROPIN }
     let(:units) { PostgresSetup::PERIODIC_UNITS }
@@ -253,8 +308,13 @@ RSpec.describe PostgresSetup do
   describe "#configure_service_slice" do
     def override_for(svc, lim)
       content = <<~OVERRIDE
+        [Unit]
+        StartLimitIntervalSec=0
+
         [Service]
         Slice=system-go_services.slice
+        Restart=always
+        RestartSec=5
         Environment=GOMEMLIMIT=#{lim}
       OVERRIDE
       content += PostgresSetup::POSTGRES_EXPORTER_ENVIRONMENT if svc == "postgres_exporter"

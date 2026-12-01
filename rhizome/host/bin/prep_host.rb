@@ -130,6 +130,15 @@ net.ipv4.conf.all.forwarding=1
 net.ipv4.conf.all.proxy_arp=1
 net.ipv4.ip_forward=1
 CONF
+
+    # Node.js and newer Go releases listen on Multipath TCP when the kernel
+    # supports it, but nothing here depends on it. MPTCP listeners are a
+    # remote path to CVE-2026-98432, so that exposure costs more than it
+    # gives. Turn MPTCP off and let them fall back to plain TCP. This only
+    # narrows the exposure: a patched kernel is the fix.
+    File.write("/etc/sysctl.d/73-clover-disable-mptcp.conf", <<CONF)
+net.mptcp.enabled=0
+CONF
     r "sysctl --system"
   },
 
@@ -147,7 +156,7 @@ CONF
   # reservation from MemAvailable before that reboot, and it would then hold the
   # driver's memory back from hugepages for the host's whole life. Unload the
   # driver now so the measurement matches the host the reservation lands on.
-  unload_irdma: -> { r "modprobe -r irdma" if File.directory?("/sys/module/irdma") },
+  unload_irdma: -> { r "rmmod irdma" if File.directory?("/sys/module/irdma") },
 
   # OS images.
 

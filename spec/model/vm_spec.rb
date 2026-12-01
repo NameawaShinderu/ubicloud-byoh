@@ -95,6 +95,34 @@ RSpec.describe Vm do
     end
   end
 
+  describe "#observe_provisioned" do
+    def provision_sum(stage, provider:, arch:, runner:, family: "")
+      control_plane_metric(:vm_provision_duration_seconds, provider:, stage:, arch:, family:, runner:).fetch("sum")
+    end
+
+    it "records allocation and provisioning durations by host family and returns them for logging" do
+      now = Time.now
+      host = create_vm_host(arch: "arm64", family: "premium")
+      vm = described_class.new(arch: "arm64", project_id: Project.generate_uuid, vm_host_id: host.id, created_at: now - 50, allocated_at: now - 40, provisioned_at: now)
+      durations = nil
+      expect { durations = vm.observe_provisioned("metal") }
+        .to change { provision_sum("allocation", provider: "metal", arch: "arm64", family: "premium", runner: "false") }.by(a_value_within(0.001).of(10))
+        .and change { provision_sum("provisioning", provider: "metal", arch: "arm64", family: "premium", runner: "false") }.by(a_value_within(0.001).of(40))
+      expect(durations).to eq(duration: 40, allocation_duration: 10)
+    end
+
+    it "counts VMs in the runner service and VM pool projects as runners" do
+      now = Time.now
+      runner_project_id = Project.generate_uuid
+      pool_project_id = Project.generate_uuid
+      allow(Config).to receive_messages(github_runner_service_project_id: runner_project_id, vm_pool_project_id: pool_project_id)
+      [runner_project_id, pool_project_id].each do |project_id|
+        vm = described_class.new(arch: "x64", project_id:, boot_image: "ami-029bfa2717bc076d5", created_at: now - 3, allocated_at: now - 2, provisioned_at: now)
+        expect { vm.observe_provisioned("aws") }.to change { provision_sum("provisioning", provider: "aws", arch: "x64", runner: "true") }.by(a_value_within(0.001).of(2))
+      end
+    end
+  end
+
   describe "#load_balancer_state" do
     it "returns nil if there is no related object" do
       expect(vm.load_balancer_state).to be_nil
@@ -124,6 +152,20 @@ RSpec.describe Vm do
       vmh = create_vm_host(total_cpus: 24, total_cores: 12, total_dies: 2, total_sockets: 2)
       vm = create_vm(vm_host_id: vmh.id, family: "standard", vcpus: 4)
       expect(vm.cloud_hypervisor_cpu_topology.to_s).to eq("2:2:1:1")
+    end
+
+    it "scales the b300 sizes on B300 hosts with a die per package or per CCD" do
+      {
+        [192, 96, 2] => {"b300-1" => "2:12:1:1", "b300-2" => "2:24:1:1", "b300-4" => "2:48:1:1", "b300-8" => "2:48:1:2"},
+        [256, 128, 16] => {"b300-1" => "2:12:1:1", "b300-2" => "2:12:2:1", "b300-4" => "2:16:3:1", "b300-8" => "2:8:6:2"},
+      }.each do |(total_cpus, total_cores, total_dies), topologies|
+        vmh = create_vm_host(total_cpus:, total_cores:, total_dies:, total_sockets: 2)
+        topologies.each do |size, topology|
+          vm_size = Option::VmSizes.find { it.name == size }
+          vm = create_vm(vm_host_id: vmh.id, family: "standard", vcpus: vm_size.vcpus, memory_gib: vm_size.memory_gib)
+          expect(vm.cloud_hypervisor_cpu_topology.to_s).to eq(topology)
+        end
+      end
     end
 
     it "crashes if total_cpus is not multiply of total_cores" do
@@ -577,6 +619,14 @@ RSpec.describe Vm do
     expect(vm.errors[:name]).to be_nil
   end
 
+  it "can't share its in-host name with another VM on the same host" do
+    host = create_vm_host
+    create_vm(id: UBID.parse("vmp8bwtzgt5e1gj6hb7h6nwvvs").to_uuid, vm_host_id: host.id)
+    create_vm(id: UBID.parse("vm1w0bmm0j6j2gh248h248h248").to_uuid, name: "other-name", vm_host_id: host.id)
+    expect { create_vm(id: UBID.parse("vmp8bwtzgt5e2gfxq5tk1v58cg").to_uuid, name: "same-name", vm_host_id: host.id) }
+      .to raise_error(Sequel::UniqueConstraintViolation, /vm_vm_host_id_inhost_name_uidx/)
+  end
+
   describe "#check_pulse" do
     let(:vmh) { create_vm_host }
     let(:pulse_vm) {
@@ -720,11 +770,69 @@ RSpec.describe Vm do
       ])
     end
 
+    it "tunes ubiblk volumes of github runners for single use" do
+      vm.update(location_id: Location::GITHUB_RUNNERS_ID)
+      vbb.update(version: "v0.7.0")
+      volumes = vm.storage_volumes
+      expect(volumes[1]).to include(
+        "allow_disposable_volume_optimizations" => true, "stripe_sector_count_shift" => 6,
+        "seg_count_max" => 64, "seg_size_max" => 4096,
+      )
+      expect(volumes[0]).not_to have_key("allow_disposable_volume_optimizations")
+    end
+
+    it "does not tune github runner volumes booting the two-layer image" do
+      vm.update(location_id: Location::GITHUB_RUNNERS_ID)
+      vbb.update(version: "v0.7.0")
+      boot_image.update(name: "github-ubuntu-2604-x64", version: VmStorageVolume::TWO_LAYER_IMAGE_VERSION)
+      VmStorageVolume.where(vm_id: vm.id, disk_index: 0).update(vhost_block_backend_id: vbb.id, vring_workers: 1, spdk_installation_id: nil)
+      volumes = vm.storage_volumes
+      expect(volumes.size).to eq(3)
+      expect(volumes[0..1].map { it.keys & Vm::Metal::RUNNER_STORAGE_TUNING.keys }).to eq([[], []])
+      expect(volumes[2]).to include("allow_disposable_volume_optimizations" => true)
+    end
+
+    it "does not tune github runner volumes on a ubiblk without the optimizations" do
+      vm.update(location_id: Location::GITHUB_RUNNERS_ID)
+      expect(vm.storage_volumes[1]).not_to have_key("allow_disposable_volume_optimizations")
+    end
+
+    it "does not tune volumes outside github runners" do
+      vbb.update(version: "v0.7.0")
+      volumes = vm.storage_volumes
+      expect(volumes[1]).not_to have_key("allow_disposable_volume_optimizations")
+      expect(volumes[1]).not_to have_key("stripe_sector_count_shift")
+      expect(volumes[1]).not_to have_key("seg_count_max")
+    end
+
     it "includes track_written true when set on a volume" do
       VmStorageVolume.where(vm_id: vm.id, disk_index: 1).update(track_written: true)
       volumes = vm.storage_volumes
       expect(volumes[0]["track_written"]).to be(false)
       expect(volumes[1]["track_written"]).to be(true)
+    end
+
+    it "splits a two-layer github boot volume into a read-only image disk and a blank writable disk" do
+      boot_image.update(name: "github-ubuntu-2604-x64", version: VmStorageVolume::TWO_LAYER_IMAGE_VERSION)
+
+      volumes = vm.storage_volumes
+      expect(volumes.size).to eq(3)
+
+      image_disk = volumes[0]
+      expect(image_disk["image"]).to eq("github-ubuntu-2604-x64")
+      expect(image_disk["size_gib"]).to eq(0)
+      expect(image_disk["read_only"]).to be(true)
+      expect(image_disk["encrypted"]).to be(false)
+
+      writable_disk = volumes[1]
+      expect(writable_disk["image"]).to be_nil
+      expect(writable_disk["image_version"]).to be_nil
+      expect(writable_disk["size_gib"]).to eq(1)
+      expect(writable_disk["read_only"]).to be(false)
+      expect(writable_disk["encrypted"]).to be(true)
+
+      # the non-boot data disk is emitted unchanged
+      expect(volumes[2]["disk_index"]).to eq(1)
     end
 
     it "adds archive_source when volume has machine_image_version_id" do
@@ -751,6 +859,23 @@ RSpec.describe Vm do
       expect(src["autofetch"]).to be(true)
 
       expect(volumes[1]).not_to have_key("archive_source")
+    end
+
+    it "boosts IO warm-up for a capped volume from a base machine image" do
+      project_id = Project.create(name: "base-images").id
+      allow(Config).to receive(:machine_images_service_project_id).and_return(project_id)
+      miv = create_machine_image_version_metal(project_id:)
+      VmStorageVolume.where(vm_id: vm.id, disk_index: 0).update(machine_image_version_id: miv.id, boot_image_id: nil, max_write_mbytes_per_sec: 200)
+
+      expect(vm.storage_volumes[0]["boost_io_until_caught_up"]).to be(true)
+    end
+
+    it "does not boost a capped volume from a customer (non-base) machine image" do
+      allow(Config).to receive(:machine_images_service_project_id).and_return(Project.create(name: "service").id)
+      miv = create_machine_image_version_metal(project_id: Project.create(name: "customer").id)
+      VmStorageVolume.where(vm_id: vm.id, disk_index: 0).update(machine_image_version_id: miv.id, boot_image_id: nil, max_write_mbytes_per_sec: 200)
+
+      expect(vm.storage_volumes[0]).not_to have_key("boost_io_until_caught_up")
     end
 
     it "adds remote_source when volume has remote_storage_server_id" do
@@ -917,6 +1042,11 @@ RSpec.describe Vm do
     it "appends the serial console for github runner vms" do
       vm.update(location_id: Location::GITHUB_RUNNERS_ID)
       expect(JSON.parse(vm.params_json)["append_serial_console"]).to be true
+    end
+
+    it "disables ipv6 for vms on a host with ipv6 disabled" do
+      vmh.update(ipv6_disabled: true)
+      expect(JSON.parse(vm.params_json)["ipv6_disabled"]).to be true
     end
   end
 

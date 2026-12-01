@@ -43,6 +43,33 @@ RSpec.describe Strand do
       expect { described_class.create_with_id(nil, prog: "Prog::Base", label: "start") }.to raise_error(RuntimeError)
     end
 
+    it "create_with_id caches the given model object as the subject" do
+      project = Project.create(name: "test")
+      strand = described_class.create_with_id(project, prog: "Test", label: "start")
+      expect(strand.id).to eq project.id
+      expect(strand.subject).to equal project
+      expect(project.associations[:strand]).to equal strand
+      project.destroy
+      expect(strand.subject).to equal project
+    end
+
+    it "create_with_id does not cache a subject when given an id" do
+      project = Project.create(name: "test")
+      strand = described_class.create_with_id(project.id, prog: "Test", label: "start")
+      expect(strand.id).to eq project.id
+      expect(strand.subject).to eq project
+      expect(strand.subject).not_to equal project
+      expect(project.associations).not_to include(:strand)
+    end
+
+    it "create_with_id does not cache the given model object as the subject if its ubid is for a different class" do
+      project = Project.create_with_id(Vm.generate_uuid, name: "test")
+      strand = described_class.create_with_id(project, prog: "Test", label: "start")
+      expect(strand.id).to eq project.id
+      expect(strand.subject).to be_nil
+      expect(project.associations).not_to include(:strand)
+    end
+
     it "clears cached instance state" do
       st.save_changes
       st.set(label: "smoke_test_0")
@@ -82,19 +109,15 @@ RSpec.describe Strand do
   end
 
   it "can hop" do
-    st.save_changes
-    st.label = "hop_entry"
-    expect(st).to receive(:load).and_return Prog::Test.new(st)
+    st.update(label: "hop_entry")
     expect {
-      st.unsynchronized_run
+      st.run
     }.to change(st, :label).from("hop_entry").to("hop_exit")
   end
 
   it "records the label transition time with subsecond precision on hop" do
-    st.save_changes
-    st.label = "hop_entry"
-    expect(st).to receive(:load).and_return Prog::Test.new(st)
-    st.unsynchronized_run
+    st.update(label: "hop_entry")
+    st.run
     expect(st.stack[0]["last_label_changed_at"]).to match(/\.\d{6} /)
   end
 
@@ -134,6 +157,26 @@ RSpec.describe Strand do
       # signal's value (~NOW), NOT set to 123 seconds in the future.
       expect(st.schedule).to be < Time.now + 60
     end
+  end
+
+  it "raises if the strand is not valid when napping" do
+    st.update(label: "napper")
+    st.lease = nil
+    expect { st.unsynchronized_run }.to raise_error(Strand::RunError) { expect(it.cause).to be_a(Sequel::ValidationFailed) }
+  end
+
+  it "raises if the strand is not valid when hopping" do
+    st.update(label: "hop_entry")
+    st.lease = nil
+    expect { st.unsynchronized_run }.to raise_error(Strand::RunError) { expect(it.cause).to be_a(Sequel::ValidationFailed) }
+    expect(st.reload.label).to eq "hop_entry"
+  end
+
+  it "raises if the strand is not valid when exiting" do
+    st.update(label: "hop_exit", parent_id: st.id)
+    st.lease = nil
+    expect { st.unsynchronized_run }.to raise_error(Strand::RunError) { expect(it.cause).to be_a(Sequel::ValidationFailed) }
+    expect(st.reload.exitval).to be_nil
   end
 
   it "keeps the nap when the prog increments its own semaphore through the snap" do
@@ -181,6 +224,16 @@ RSpec.describe Strand do
     expect(st.reload.schedule).to be_within(1).of(schedule)
   end
 
+  it "increments the given semaphore on the waiting strand, waking it up" do
+    st.update(schedule: Time.now + 10000, stack: [{"waiting_strand_id" => st.id}])
+
+    st.wakeup_waiting_strand(semaphore: "cert_renewed")
+
+    expect(st.stack[0]).to eq({})
+    expect(Semaphore.where(strand_id: st.id).select_map(:name)).to eq ["cert_renewed"]
+    expect(st.reload.schedule).to be_within(10).of(Time.now)
+  end
+
   it "does nothing when there is no strand waiting" do
     st.update(schedule: Time.now + 10000)
 
@@ -196,6 +249,42 @@ RSpec.describe Strand do
     expect(st.reload.schedule).to be_within(10).of(Time.now)
   end
 
+  describe "strand run context" do
+    it "exposes the running prog and label to the thread and restores the outer value" do
+      Thread.current[:strand_run] = ["Outer", "label"]
+      st = described_class.create(prog: "Test", label: "deferred_transaction_hopper")
+      seen = nil
+      allow(Clog).to receive(:emit).and_call_original
+      expect(Clog).to receive(:emit).with("deferred_transaction_hopper outside transaction") { seen = Thread.current[:strand_run] }
+      st.unsynchronized_run
+      expect(seen).to eq ["Test", "deferred_transaction_hopper"]
+      expect(Thread.current[:strand_run]).to eq ["Outer", "label"]
+    ensure
+      Thread.current[:strand_run] = nil
+    end
+  end
+
+  describe "label duration metric" do
+    def label_count(**labels)
+      control_plane_metric(:strand_label_duration_seconds, **labels).fetch("+Inf")
+    end
+
+    it "records the target label of a hop within the same prog" do
+      st = described_class.create(prog: "Test", label: "hop_entry")
+      expect { st.unsynchronized_run }.to change { label_count(prog: "Test", label: "hop_entry", outcome: "hop", to: "hop_exit") }.by(1)
+    end
+
+    it "records the target prog and label of a push into another prog" do
+      st = described_class.create(prog: "Test2", label: "pusher1")
+      expect { st.unsynchronized_run }.to change { label_count(prog: "Test2", label: "pusher1", outcome: "hop", to: "Test.pusher2") }.by(1)
+    end
+
+    it "records an empty target on exit" do
+      st = described_class.create(prog: "Test", label: "hop_exit")
+      expect { st.unsynchronized_run }.to change { label_count(prog: "Test", label: "hop_exit", outcome: "exit", to: "") }.by(1)
+    end
+  end
+
   it "logs end of strand if it took long" do
     now = Time.now
     st.label = "napper"
@@ -203,6 +292,6 @@ RSpec.describe Strand do
     expect(Time).to receive(:now).and_return(now - 10)
     expect(Time).to receive(:now).and_return(now).at_least(:once)
     expect(Clog).to receive(:emit).with("finished strand", instance_of(Hash)).and_call_original
-    st.unsynchronized_run
+    expect { st.unsynchronized_run }.to change { control_plane_metric(:strand_run_duration_seconds, prog: "Test", label: "napper").fetch("sum") }.by(a_value_within(0.001).of(10))
   end
 end

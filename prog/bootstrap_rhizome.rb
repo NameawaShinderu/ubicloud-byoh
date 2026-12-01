@@ -60,10 +60,13 @@ LOGIND
     no_bundler_install = (self.no_bundler_install == true).to_s
     Util.rootish_ssh(sshable.host, user, key_data, <<SH, **pinned_known_hosts, LOGIND_CONFIG:, SSHD_CONFIG:, public_keys: sshable.keys.map(&:public_key).join("\n"), no_bundler_install:)
 set -ueo pipefail
-if [ :no_bundler_install = false ]; then
+if [ :no_bundler_install = false ] || ! command -v git >/dev/null; then
   sudo apt-get update
+fi
+if [ :no_bundler_install = false ]; then
   sudo apt-get -y install ruby-bundler
 fi
+command -v git >/dev/null || sudo apt-get -y install git netcat-openbsd
 sudo which bundle
 if id rhizome &>/dev/null; then
   procs=$(ps -u rhizome -o pid,comm,args --no-headers) || [ $? -eq 1 ]
@@ -82,6 +85,9 @@ sudo install -o rhizome -g rhizome -m 0600 /dev/null /home/rhizome/.ssh/authoriz
 sudo mkdir -p /etc/systemd/logind.conf.d
 echo :LOGIND_CONFIG | sudo tee /etc/systemd/logind.conf.d/rhizome.conf > /dev/null
 echo :SSHD_CONFIG | sudo tee /etc/ssh/sshd_config.d/10-clover.conf > /dev/null
+if [ -f /etc/pam.d/sshd ] && ! grep -q 'pam_succeed_if.so quiet user = rhizome' /etc/pam.d/sshd; then
+  sudo sed -i -E '/^session[[:blank:]]+optional[[:blank:]]+pam_motd[.]so/i session [success=1 default=ignore] pam_succeed_if.so quiet user = rhizome' /etc/pam.d/sshd
+fi
 echo :public_keys | sudo tee /home/rhizome/.ssh/authorized_keys > /dev/null
 sync
 SH

@@ -14,6 +14,7 @@ class PostgresTimeline < Sequel::Model
   plugin SemaphoreMethods, :destroy, :take_backup_for_converge, :refresh_blob_storage_policy
 
   BACKUP_BUCKET_EXPIRATION_DAYS = 8
+  SENTINEL_MAX_BYTES = 64 * 1024
   DOWNLOAD_CREDENTIALS_DURATION_SECONDS = 60 * 60 * 36
 
   def bucket_name
@@ -75,8 +76,23 @@ class PostgresTimeline < Sequel::Model
     @backups = []
   end
 
+  # The sentinel sits in a bucket the customer can write to, so treat its size
+  # and contents as untrusted. A failed read must not hold up the backup.
+  def latest_completed_backup_lsn
+    @backups = nil
+    newest = backups.max_by(&:last_modified)
+    return unless newest&.size&.between?(1, SENTINEL_MAX_BYTES)
+    return unless (body = get_object(newest.key))
+    return unless (start_lsn = JSON.parse(body)&.dig("LSN")).is_a?(Integer) && start_lsn.between?(0, 2**64 - 1)
+
+    PostgresServer.int2lsn(start_lsn)
+  rescue => ex
+    Clog.emit("Could not read the wal-g backup sentinel", Util.exception_to_hash(ex, into: {ubid:}))
+    nil
+  end
+
   def latest_backup_label_before_target(target:)
-    backup = backups.sort_by(&:last_modified).reverse.find { it.last_modified < target }
+    backup = backups.sort_by(&:last_modified).rfind { it.last_modified < target }
     fail "BUG: no backup found" unless backup
 
     backup.key.delete_prefix("basebackups_005/").delete_suffix("_backup_stop_sentinel.json")
@@ -151,6 +167,7 @@ end
 #  cached_earliest_backup_at | timestamp with time zone |
 #  backup_period_hours       | smallint                 | NOT NULL DEFAULT 24
 #  latest_backup_size_in_gib | bigint                   |
+#  latest_backup_lsn         | pg_lsn                   |
 # Indexes:
 #  postgres_timeline_pkey | PRIMARY KEY btree (id)
 # Foreign key constraints:

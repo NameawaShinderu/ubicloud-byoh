@@ -120,6 +120,8 @@ when "start"
 when "net-up"
   # LXC's network hook for a container VM (ContainerSetup#net_up_script).
   vm_setup.container_net_up(gua, ip4, nics, dns_ipv4)
+when "apply-storage-io-limits"
+  vm_setup.apply_storage_io_limits(storage_volumes)
 else
   puts "Invalid action #{action}"
   exit 1

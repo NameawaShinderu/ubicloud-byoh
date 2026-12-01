@@ -23,27 +23,31 @@ class Address < Sequel::Model
     super
   end
 
-  # The caller decides which addresses open a VM pool; host-claimed ones,
-  # recorded in assigned_host_address instead, never do. reserved_ips are
+  # The caller decides which addresses open a VM pool. Host-claimed ones,
+  # recorded in assigned_host_address, never join it. reserved_ips are
   # imported but never allocated, and external_ips maps a pool address to
   # the public address it is 1:1 NATed to.
   def populate_ipv4_addresses(reserved_ips: [], external_ips: {})
     # ipv6 has no pool table; VM addresses are chosen randomly from the /64.
     return unless cidr.is_a?(NetAddr::IPv4Net)
 
-    addresses = Array.new(cidr.len) { [cidr.nth(it), cidr.to_s] }
+    host_ips = vm_host.assigned_host_addresses_dataset
+      .where(Sequel.pg_inet_op(:ip).contained_by_or_equals(cidr.to_s))
+      .select_map { host(:ip) }
+    addresses = Array.new(cidr.len) { cidr.nth(it).to_s }
 
     # Leaseweb routes whole blocks to the host, network and broadcast address
-    # included; neither is usable by a VM. A block of one or two addresses is
-    # not a block but a standalone address Leaseweb routes here, so it has no
-    # network or broadcast address to drop.
-    if vm_host.leaseweb? && addresses.length > 2
+    # included; neither is usable by a VM. Some providers put the host IP in
+    # the block, which makes it the host's link, so the same holds. A block of
+    # one or two addresses is not a block but a standalone address routed
+    # here, so it has no network or broadcast address to drop.
+    if (vm_host.leaseweb? || !host_ips.empty?) && addresses.length > 2
       addresses.shift
       addresses.pop
     end
 
-    rows = addresses.map do |ip, block|
-      [ip, block, reserved_ips.include?(ip.to_s), external_ips[ip.to_s]]
+    rows = (addresses - host_ips).map do |ip|
+      [ip, cidr.to_s, reserved_ips.include?(ip), external_ips[ip]]
     end
     DB[:ipv4_address].import([:ip, :cidr, :reserved, :external_ip], rows)
   end
@@ -58,8 +62,9 @@ end
 #  delivery          | text    | NOT NULL DEFAULT 'routed'::text
 #  exposure          | text    | NOT NULL DEFAULT 'public'::text
 # Indexes:
-#  address_pkey     | PRIMARY KEY btree (id)
-#  address_cidr_key | UNIQUE btree (cidr)
+#  address_pkey                    | PRIMARY KEY btree (id)
+#  address_cidr_key                | UNIQUE btree (cidr)
+#  address_routed_to_host_id_index | btree (routed_to_host_id)
 # Check constraints:
 #  address_delivery_check | (delivery = ANY (ARRAY['routed'::text, 'onlink'::text, 'fabric'::text]))
 #  address_exposure_check | (exposure = ANY (ARRAY['public'::text, 'nat'::text, 'internal'::text]))

@@ -346,7 +346,11 @@ class PostgresServer < Sequel::Model
       resource.representative_server
     end
 
-    (parent_lsn = parent_server.last_known_lsn) && (lsn = last_known_lsn) && lsn_diff(parent_lsn, lsn) < 80 * 1024 * 1024
+    (parent_lsn = parent_server.last_known_lsn) && (lsn = last_known_lsn) && lsn_diff(parent_lsn, lsn) < catch_up_lag_threshold(parent_server)
+  end
+
+  def catch_up_lag_threshold(parent_server)
+    (parent_server.vm.vcpus * 64).clamp(128, 1024) * 1024 * 1024
   end
 
   def current_lsn
@@ -365,7 +369,7 @@ class PostgresServer < Sequel::Model
   end
 
   def lsn_monitor_ds
-    POSTGRES_MONITOR_DB[:postgres_lsn_monitor].where(postgres_server_id: id)
+    DB[:postgres_lsn_monitor].where(postgres_server_id: id)
   end
 
   def last_known_lsn
@@ -375,7 +379,7 @@ class PostgresServer < Sequel::Model
   DISK_USAGE_MAX_AGE_SECONDS = 15 * 60
 
   def disk_usage_monitor_ds
-    POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].where(postgres_server_id: id)
+    DB[:postgres_disk_usage_monitor].where(postgres_server_id: id)
   end
 
   def observed_disk_usage_percent(max_age: DISK_USAGE_MAX_AGE_SECONDS)
@@ -486,15 +490,21 @@ class PostgresServer < Sequel::Model
     end
     pulse = aggregate_readings(previous_pulse:, reading:, data: {last_known_lsn:})
 
-    DB.transaction do
-      if pulse[:reading] == "up" && pulse[:reading_rpt] % 12 == 1
+    # Kept outside the transaction below so that a failed update does not
+    # abort it.
+    if pulse[:reading] == "up"
+      minute_tick = pulse[:reading_rpt] % 12 == 1
+      session[:lsn_catch_up_in_progress] = lsn_catch_up_in_progress? if minute_tick
+      if minute_tick || session[:lsn_catch_up_in_progress]
         begin
           update_last_known_lsn(last_known_lsn)
         rescue Sequel::Error => ex
           Clog.emit("Failed to update last known lsn", {lsn_update_error: Util.exception_to_hash(ex, into: {ubid:, last_known_lsn:})})
         end
       end
+    end
 
+    DB.transaction do
       # A lost privilege freezes last_known_lsn, which blocks the async-HA
       # failover guard. configure re-applies the grant on the writable
       # primary, so ask for one heal at the detection threshold and page
@@ -520,8 +530,12 @@ class PostgresServer < Sequel::Model
     pulse
   end
 
+  def lsn_catch_up_in_progress?
+    !resource.servers_dataset.join(:strand, id: :id).where(label: "wait_catch_up").empty?
+  end
+
   def update_last_known_lsn(last_known_lsn)
-    POSTGRES_MONITOR_DB[:postgres_lsn_monitor]
+    DB[:postgres_lsn_monitor]
       .insert_conflict(target: :postgres_server_id, update: {last_known_lsn:})
       .insert(postgres_server_id: id, last_known_lsn:)
   end
@@ -540,6 +554,17 @@ class PostgresServer < Sequel::Model
 
   def lsn_diff(lsn1, lsn2)
     lsn2int(lsn1) - lsn2int(lsn2)
+  end
+
+  def self.int2lsn(int)
+    format("%X/%08X", int >> 32, int & 0xFFFFFFFF)
+  end
+
+  # psql reads a -d value that contains "=" or starts with a URI prefix as a
+  # connection string. Database names are customer-controlled, so a caller
+  # that connects to one passes it in as a quoted conninfo value.
+  def self.conninfo(dbname)
+    "dbname='#{dbname.gsub(/[\\']/) { "\\#{it}" }}'"
   end
 
   def run_query(query, user: "postgres", dbname: "postgres", statement_timeout: nil, session: nil)
@@ -572,7 +597,12 @@ class PostgresServer < Sequel::Model
     # Scrape before observing. Observations can be slow (e.g. the replica lag
     # query), and running them first can leave the session idle long enough to
     # go stale before the scrape.
-    count = super
+    begin
+      count = super
+    rescue VictoriaMetrics::ClientError => export_error
+      # Observe before re-raising; storage scaling needs fresh disk usage.
+      nil
+    end
 
     # Check archival, metrics backlog and disk usage every 12 exports. We do
     # this in metrics export rather than pulse check because the metrics export
@@ -586,6 +616,8 @@ class PostgresServer < Sequel::Model
       observe_metrics_backlog(session)
       observe_replica_lag(session)
     end
+
+    raise export_error if export_error
 
     count
   end
@@ -716,7 +748,7 @@ class PostgresServer < Sequel::Model
 
   def observe_archival_backlog(session)
     oldest_pending = session[:ssh_session].exec!(
-      "sudo -u postgres find /dat/:version/data/pg_wal/archive_status -name '*.ready' -printf '%f\\n' | sort | head -1",
+      "sudo -iu postgres find /dat/:version/data/pg_wal/archive_status -name '*.ready' -printf '%f\\n' | sort | head -1",
       version:,
     ).strip
     oldest_pending = nil if oldest_pending.empty?
@@ -807,7 +839,7 @@ class PostgresServer < Sequel::Model
   def observe_data_disk_usage(session)
     disk_usage_percent = session[:ssh_session].exec!("df --output=pcent /dat | tail -n 1").strip.delete("%").to_i
     session[:disk_usage_percent] = disk_usage_percent
-    POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor]
+    DB[:postgres_disk_usage_monitor]
       .insert_conflict(target: :postgres_server_id, update: {data_disk_usage_percent: disk_usage_percent, observed_at: Sequel::CURRENT_TIMESTAMP})
       .insert(postgres_server_id: id, data_disk_usage_percent: disk_usage_percent, observed_at: Sequel::CURRENT_TIMESTAMP)
     if reload.primary?
@@ -918,7 +950,7 @@ end
 #  postgres_server_resource_id_index                 | btree (resource_id)
 # Check constraints:
 #  image_family_check | (image_family = ANY (ARRAY['ubuntu-2204'::text, 'ubuntu-2604'::text]))
-#  version_check      | (version = ANY (ARRAY['16'::text, '17'::text, '18'::text]))
+#  version_check      | (version = ANY (ARRAY['16'::text, '17'::text, '18'::text, '19'::text]))
 # Foreign key constraints:
 #  postgres_server_timeline_id_fkey | (timeline_id) REFERENCES postgres_timeline(id)
 #  postgres_server_vm_id_fkey       | (vm_id) REFERENCES vm(id)

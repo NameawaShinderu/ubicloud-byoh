@@ -4,6 +4,9 @@ module Scheduling::Allocator
   class NoSpaceLeft < RuntimeError
   end
 
+  class HostsBusy < RuntimeError
+  end
+
   # A host whose counters admit an allocation that its CPU rows cannot
   # satisfy. That is a bookkeeping bug, not a lack of capacity, so the
   # caller should retry on another host rather than wait for this one.
@@ -15,17 +18,6 @@ module Scheduling::Allocator
       @vm_host_id = vm_host_id
     end
   end
-
-  # CHECK constraints that catch a concurrent allocation using the
-  # capacity an allocation was scored on. Any other CHECK violation is a
-  # bug and must not be reported as a lack of capacity.
-  CAPACITY_CONSTRAINTS = %w[
-    core_allocation_limit
-    hugepages_allocation_limit
-    cpu_allocation_limit
-    memory_allocation_limit
-    available_storage_gib_non_negative
-  ].freeze
 
   def self.allocate(vm, storage_volumes, distinct_storage_devices: false, gpu_count: 0, gpu_device: nil, allocation_state_filter: ["accepting"], host_filter: [], host_exclusion_filter: [], location_filter: [], location_preference: [], family_filter: [], data_center_exclusion_filter: [], os_filter: nil)
     requires_track_written = storage_volumes.any? { it["track_written"] }
@@ -65,13 +57,17 @@ module Scheduling::Allocator
       family_filter,
       minimum_vhost_block_backend_version,
       os_filter,
+      vm.project_id,
       vm.ip4_exposure,
     )
-    allocation = Allocation.best_allocation(request)
-    fail NoSpaceLeft, "#{vm} no space left on any eligible host" unless allocation
+    allocations = Allocation.ranked_allocations(request)
+    fail NoSpaceLeft, "#{vm} no space left on any eligible host" if allocations.empty?
 
-    allocation.update(vm)
-    Clog.emit("vm allocated", {allocation: allocation.to_s, duration: Time.now - vm.created_at})
+    allocation = nil
+    skipped_hosts = allocations.index { allocation = it.allocate(vm) }
+    fail HostsBusy, "#{vm} the best eligible hosts are busy" unless allocation
+
+    Clog.emit("vm allocated", {allocation: allocation.to_s, duration: Time.now - vm.created_at, skipped_hosts:})
   end
 
   # Locations whose GPU hosts also take non-GPU VMs: Ubicloud's own,
@@ -105,6 +101,7 @@ module Scheduling::Allocator
     :family_filter,
     :minimum_vhost_block_backend_version,
     :os_filter,
+    :project_id,
     :ip4_exposure,
   ) do
     def initialize(*args)
@@ -168,10 +165,10 @@ module Scheduling::Allocator
       rand(0..@max_random_score)
     end
 
-    def self.best_allocation(request)
+    def self.ranked_allocations(request)
       candidate_hosts(request).map { Allocation.new(it, request) }
         .select { it.is_valid }
-        .min_by { it.score + random_score }
+        .min_by(Config.allocator_max_host_attempts) { it.score + random_score }
     end
 
     def self.candidate_hosts(request)
@@ -323,7 +320,9 @@ module Scheduling::Allocator
         if request.gpu_count > 0
           apply_filter(:gpu_count) { ds = ds.where { available_gpus >= request.gpu_count } }
         end
-        unless request.host_filter.empty?
+        if request.host_filter.empty?
+          apply_filter(:owner) { ds = ds.where(VmHost.available_to_project(request.project_id)) }
+        else
           apply_filter(:host) { ds = ds.where(Sequel[:vm_host][:id] => request.host_filter) }
         end
         unless request.host_exclusion_filter.empty?
@@ -428,11 +427,12 @@ module Scheduling::Allocator
       @vm_host_allocations = [VmHostCpuAllocation.new(:used_cores, candidate_host[:total_cores], candidate_host[:used_cores], request_cores),
         VmHostAllocation.new(:used_hugepages_1g, candidate_host[:total_hugepages_1g], candidate_host[:used_hugepages_1g], request.memory_gib)]
       @device_allocations = [StorageAllocation.new(candidate_host, request)]
-      @device_allocations << GpuAllocation.new(candidate_host, request) if request.gpu_count > 0
+      gpu_allocation = GpuAllocation.new(candidate_host, request) if request.gpu_count > 0
+      @device_allocations << gpu_allocation if gpu_allocation
 
       if request.use_slices && candidate_host[:accepts_slices]
         # Wrap around and replace the host allocations. That way we can control that logic from the slice POV
-        @vm_host_allocations = [VmHostSliceAllocation.new(candidate_host, request, @vm_host_allocations)]
+        @vm_host_allocations = [VmHostSliceAllocation.new(candidate_host, request, @vm_host_allocations, gpu_allocation)]
       end
 
       @allocations = @vm_host_allocations + @device_allocations
@@ -443,23 +443,45 @@ module Scheduling::Allocator
       @allocations.all? { it.is_valid }
     end
 
-    def update(vm)
-      vm_host = VmHost[@candidate_host[:vm_host_id]]
-      # Use a savepoint so that a NoSpaceLeft raised half way through
-      # (e.g. a concurrent allocation took the CPUs or hugepages) rolls
-      # back the partial allocation, while the caller's transaction stays
-      # usable to record that the VM is waiting for capacity.
+    def allocate(vm)
       DB.transaction(savepoint: true) do
+        allocation = refresh
+        raise Sequel::Rollback unless allocation
+        allocation.update(vm)
+        allocation
+      end
+    end
+
+    def refresh
+      vm_host_id = @candidate_host[:vm_host_id]
+      vm_host = VmHost.dataset.for_no_key_update.skip_locked.first(id: vm_host_id)
+      return unless vm_host
+
+      storage_devices = DB[:storage_device]
+        .where(vm_host_id:, enabled: true)
+        .order(:available_storage_gib)
+        .select(:id, :total_storage_gib, :available_storage_gib)
+        .all
+      candidate_host = @candidate_host.merge(
+        vm_host:,
+        used_cores: vm_host[:used_cores],
+        used_hugepages_1g: vm_host[:used_hugepages_1g],
+        available_storage_gib: storage_devices.sum { it[:available_storage_gib] },
+        total_storage_gib: storage_devices.sum { it[:total_storage_gib] },
+        storage_devices: storage_devices.map { it.transform_keys(&:to_s) },
+      )
+
+      allocation = Allocation.new(candidate_host, @request)
+      allocation if allocation.is_valid
+    end
+
+    def update(vm)
+      vm_host = @candidate_host[:vm_host] || VmHost[@candidate_host[:vm_host_id]]
+      DB.transaction do
         Allocation.update_vm(vm_host, vm)
         @vm_host_allocations.each { it.update(vm, vm_host) }
         @device_allocations.each { it.update(vm, vm_host) }
       end
-    rescue Sequel::CheckConstraintViolation => ex
-      raise unless CAPACITY_CONSTRAINTS.any? { ex.message.include?(it) }
-
-      # A concurrent allocation used up the capacity this allocation was
-      # scored on, and a capacity CHECK constraint caught it.
-      raise NoSpaceLeft, "#{vm} no space left on #{UBID.to_ubid(@candidate_host[:vm_host_id])}: #{ex.message}"
     end
 
     def to_s
@@ -568,10 +590,11 @@ module Scheduling::Allocator
   # one checks if the candidate_host can host a slice or has one already.
   # The second one creates a slice if needed, once the host candidate is selected.
   class VmHostSliceAllocation
-    def initialize(candidate_host, request, vm_host_allocations)
+    def initialize(candidate_host, request, vm_host_allocations, gpu_allocation = nil)
       @candidate_host = candidate_host
       @request = request
       @vm_host_allocations = vm_host_allocations
+      @gpu_allocation = gpu_allocation
 
       @existing_slice = select_existing_slice if @request.require_shared_slice
     end
@@ -639,16 +662,7 @@ module Scheduling::Allocator
           threads_per_core = vm_host.total_cpus / vm_host.total_cores
           request_cores = @request.cores_for_vcpus(threads_per_core)
           slice_cpus = request_cores * threads_per_core
-
-          # Lock the host so that new slices on it pick their CPUs one
-          # after another, and re-check its cores now that no concurrent
-          # allocation can change them. Past this point, too few free CPU
-          # rows means the counters drifted, not that a race was lost.
-          locked_host = VmHost.where(id: vm_host.id).for_update.first
-          if locked_host.used_cores + request_cores > locked_host.total_cores
-            fail NoSpaceLeft, "no cores left on #{vm_host.ubid}"
-          end
-          cpus = select_cpuset(vm_host.id, slice_cpus)
+          cpus = select_cpuset(vm_host.id, slice_cpus, numa_node: @gpu_allocation&.numa_node, threads_per_core:)
 
           st = Prog::Vm::VmHostSliceNexus.assemble_with_host(
             "#{vm.family}_#{vm.inhost_name}",
@@ -657,7 +671,7 @@ module Scheduling::Allocator
             allowed_cpus: cpus,
             # A shared slice books only the memory of the VM placed in
             # it and grows when more VMs join (see the reuse branch).
-            memory_gib: @request.require_shared_slice ? @request.memory_gib : @request.memory_gib_for_vcpus(cpus.count),
+            memory_gib: @request.require_shared_slice ? @request.memory_gib : [@request.memory_gib_for_vcpus(cpus.count), @request.memory_gib].max,
             is_shared: @request.require_shared_slice,
           )
 
@@ -684,27 +698,55 @@ module Scheduling::Allocator
       end
     end
 
-    def select_cpuset(vm_host_id, n)
-      # select the cpuset for the new slice
-      cpus = VmHostCpu
-        .where(vm_host_id:, io: false, vm_host_slice_id: nil)
-        .order_by(:cpu_number)
-        .to_hash_groups(:numa_node)
-        .values
+    def select_cpuset(vm_host_id, n, threads_per_core:, numa_node: nil)
+      free_cpus = VmHostCpu.where(vm_host_id:, io: false, vm_host_slice_id: nil)
+      cpus = free_cpus.order_by(:cpu_number).select_map([:numa_node, :cpu_number, :core_number])
 
-      chosen = cpus.select { |arr| arr.size >= n }.min_by(&:size) || cpus.flatten
+      # Prefer cpus of cores with all their cpus free, so the slice shares no
+      # core with another slice or the io cpus.
+      free_threads = cpus.map { |_, _, core_number| core_number }.tally
+      whole_core_cpus = cpus.select { |_, _, core_number| core_number && free_threads[core_number] == threads_per_core }
 
-      if chosen.size < n
+      selected = pick_cpuset(free_cpus, whole_core_cpus, n, numa_node) || pick_cpuset(free_cpus, cpus, n, numa_node)
+      # Allocation#allocate locked and re-checked the host, so too few free
+      # CPU rows means its counters drifted, not that a race was lost.
+      unless selected
         vm_host_ubid = UBID.to_ubid(vm_host_id)
-        Clog.emit("allocator counter drift", {allocator_counter_drift: {vm_host_id: vm_host_ubid, free_cpus: chosen.size, requested_cpus: n}})
-        raise CounterDrift.new("failed to allocate cpus on #{vm_host_ubid}: counters admit the slice but only #{chosen.size} of #{n} CPUs are free", vm_host_id)
+        Clog.emit("allocator counter drift", {allocator_counter_drift: {vm_host_id: vm_host_ubid, free_cpus: cpus.size, requested_cpus: n}})
+        raise CounterDrift.new("failed to allocate cpus on #{vm_host_ubid}: counters admit the slice but only #{cpus.size} of #{n} CPUs are free", vm_host_id)
       end
 
-      chosen.first(n).map!(&:cpu_number)
+      selected
+    end
+
+    def pick_cpuset(free_cpus, cpus, n, numa_node)
+      # Concurrent allocations on the same host see the same free cpus. Lock
+      # the chosen cpus and skip the ones locked by other transactions, so
+      # concurrent allocations get disjoint cpusets instead of queueing on
+      # the same rows. Prefer the numa node of the VM's GPUs, then the
+      # smallest numa node with enough free cpus.
+      cpus.group_by { |node, _, _| node }
+        .transform_values { |numa_cpus| numa_cpus.map { |_, cpu_number, _| cpu_number } }
+        .select { |_, numa_cpus| numa_cpus.size >= n }
+        .sort_by { |node, numa_cpus| [(node == numa_node) ? 0 : 1, numa_cpus.size, numa_cpus.first] }
+        .each do |_, numa_cpus|
+          locked = lock_cpuset(free_cpus.where(cpu_number: numa_cpus), n)
+          return locked if locked.size == n
+        end
+
+      return if cpus.size < n
+
+      locked = lock_cpuset(free_cpus.where(cpu_number: cpus.map { |_, cpu_number, _| cpu_number }), n)
+      locked if locked.size == n
+    end
+
+    def lock_cpuset(ds, n)
+      # Ordering by core takes the cpus of a core together.
+      ds.order_by(:numa_node, :core_number, :cpu_number).limit(n).for_update.skip_locked.select_map(:cpu_number)
     end
 
     def select_existing_slice
-      vm_host = VmHost[@candidate_host[:vm_host_id]]
+      vm_host = @candidate_host[:vm_host] || VmHost[@candidate_host[:vm_host_id]]
 
       # Try to find an existing slice with some CPU room. A slice that
       # is short on memory can grow (checked against the host in
@@ -728,6 +770,7 @@ module Scheduling::Allocator
   class GpuAllocation
     attr_reader
     def initialize(candidate_host, request)
+      @vm_host_id = candidate_host[:vm_host_id]
       @used = candidate_host[:num_gpus] - candidate_host[:available_gpus]
       @total = candidate_host[:num_gpus]
       @requested = request.gpu_count
@@ -743,6 +786,11 @@ module Scheduling::Allocator
 
     def is_valid
       @used < @total && (!@use_partition || @partition)
+    end
+
+    def numa_node
+      numa_nodes = PciDevice.where(vm_host_id: @vm_host_id, iommu_group: @iommu_groups).distinct.select_map(:numa_node)
+      numa_nodes.first if numa_nodes.one?
     end
 
     def utilization

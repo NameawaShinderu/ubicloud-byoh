@@ -50,6 +50,7 @@ class Clover
 
       r.patch true do
         authorize("Postgres:edit", pg)
+        check_cutoff
         handle_validation_failure("postgres/show") { @page = "resize" }
 
         if pg.read_replica?
@@ -63,7 +64,6 @@ class Clover
         init_script = typecast_params.nonempty_str("init_script") || pg.init_script&.init_script
 
         postgres_params = {
-          "flavor" => pg.flavor,
           "location" => pg.location,
           "family" => Option::POSTGRES_SIZE_OPTIONS[size]&.family,
           "size" => size,
@@ -183,7 +183,9 @@ class Clover
         DB.transaction do
           pg.dns_zone.insert_record(record_name: pg.hostname, type: "AAAA", ttl: 10, data: pg.representative_server.vm.ip6_string)
           pg.dns_zone.delete_record(record_name: pg.private_hostname, type: "AAAA")
-          pg.dns_zone.insert_record(record_name: pg.private_hostname, type: "AAAA", ttl: 10, data: pg.representative_server.vm.private_ipv6_string)
+          if (private_ipv6 = pg.private_dns_records[:AAAA])
+            pg.dns_zone.insert_record(record_name: pg.private_hostname, type: "AAAA", ttl: 10, data: private_ipv6)
+          end
           pg.incr_refresh_dns_record
           audit_log(pg, "add_aaaa_record")
         end
@@ -260,6 +262,24 @@ class Clover
         end
       end
 
+      r.on api?, "private-link-service" do
+        authorize("Postgres:view", pg)
+        fail CloverError.new(404, "NotFound", "private link services are not enabled for this project") unless private_link_service_provider_enabled?(@location.provider)
+
+        r.get true do
+          pls = pg.private_link_service
+          check_found_object(pls)
+          authorize("PrivateLinkService:view", pls)
+          Serializers::PrivateLinkService.serialize(pls, {detailed: true})
+        end
+
+        r.post true do
+          authorize("Postgres:edit", pg)
+          authorize("PrivateLinkService:create", @project)
+          private_link_service_api_create(typecast_params.nonempty_str!("name"), pg.private_subnet, pg)
+        end
+      end
+
       r.on "metric-destination" do
         r.post true do
           authorize("Postgres:edit", pg)
@@ -319,7 +339,11 @@ class Clover
           handle_validation_failure("postgres/show") { @page = "logs" }
 
           name, type = typecast_params.nonempty_str!(["name", "type"])
-          url = typecast_params.nonempty_str!("url")
+          url = if web?
+            PostgresLogDestination.url_prefix(type) + typecast_params.nonempty_str!("url_suffix")
+          else
+            typecast_params.nonempty_str!("url")
+          end
           (type == "otlp") ? Validation.validate_url(url) : Validation.validate_syslog_url(url)
 
           options = if web?
@@ -388,6 +412,7 @@ class Clover
 
       r.post "read-replica" do
         authorize("Postgres:edit", pg)
+        check_cutoff
         handle_validation_failure("postgres/show") { @page = "read-replica" }
 
         name = typecast_params.nonempty_str!("name")
@@ -396,6 +421,7 @@ class Clover
         tags = typecast_params.array(:Hash, "tags", [])
 
         Validation.validate_name(name)
+        private_subnet_ipv4_range = postgres_private_subnet_ipv4_range(pg.location)
 
         Validation.validate_vcpu_quota(@project, "PostgresVCpu", Option::POSTGRES_SIZE_OPTIONS[pg.target_vm_size].vcpu_count)
         unless pg.ready_for_read_replica?
@@ -418,12 +444,12 @@ class Clover
             target_storage_size_gib: pg.target_storage_size_gib,
             ha_type: PostgresResource.ha_type_none,
             target_version: pg.version,
-            flavor: pg.flavor,
             parent_id: pg.id,
             user_config:,
             pgbouncer_user_config:,
             tags:,
             restore_target: nil,
+            private_subnet_ipv4_range:,
             init_script: pg.init_script&.init_script,
           ).subject
           audit_log(pg, "create_replica", replica)
@@ -464,6 +490,7 @@ class Clover
       r.post "restore" do
         authorize("Postgres:create", @project)
         authorize("Postgres:view", pg)
+        check_cutoff
         handle_validation_failure("postgres/show") { @page = "backup_restore" }
 
         name, restore_target = typecast_params.nonempty_str!(["name", "restore_target"])
@@ -472,6 +499,7 @@ class Clover
         tags = typecast_params.array(:Hash, "tags", pg.tags)
 
         Validation.validate_name(name)
+        private_subnet_ipv4_range = postgres_private_subnet_ipv4_range(pg.location)
 
         Validation.validate_vcpu_quota(@project, "PostgresVCpu", Option::POSTGRES_SIZE_OPTIONS[pg.target_vm_size].vcpu_count)
 
@@ -486,12 +514,12 @@ class Clover
             target_vm_size: pg.target_vm_size,
             target_storage_size_gib: pg.target_storage_size_gib,
             target_version: pg.version,
-            flavor: pg.flavor,
             parent_id: pg.id,
             user_config:,
             pgbouncer_user_config:,
             tags:,
             restore_target:,
+            private_subnet_ipv4_range:,
             init_script: pg.init_script&.init_script,
           ).subject
           audit_log(pg, "restore", restored)

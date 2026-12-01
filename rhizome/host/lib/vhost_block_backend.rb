@@ -6,6 +6,10 @@ require_relative "../../common/lib/util"
 
 class VhostBlockBackend
   SHA256_BY_VERSION_AND_ARCH = {
+    ["v0.7.0", :x64] => "45026c7a64ff6891ad41f28111b6185bb8234515de327f99a11312e62c328c6d",
+    ["v0.7.0", :arm64] => "c87425c4e7cb9003eebb3a49a6f44927ff51c02da28fcbb27e0f6de3f18292b0",
+    ["v0.6.0", :x64] => "3004276a17c36d64d73436afd8b547d5fe4f7dc4f461383a503eef9ec0f0c7f9",
+    ["v0.6.0", :arm64] => "477e636719d77507135c6fdfa8ea89e8450a8da09f732d6893c6127650c88554",
     ["v0.5.1", :x64] => "7b82f4769a7ee52b1fa71d17f12dbe02a4795e4bdb5e8fe4cea98bb3a7913972",
     ["v0.5.1", :arm64] => "f538c4ee0618274a738d5cb3695c720004a46d3edef89bce6c17a0a0df12b719",
     ["v0.4.2", :x64] => "e7e430f2e722a2d5d7c18a4f609360e003798d481e26da6db380e698ccb079eb",
@@ -23,6 +27,7 @@ class VhostBlockBackend
     parsed = Gem::Version.new(version.delete_prefix("v"))
     @v0_4_or_later = parsed >= Gem::Version.new("0.4.0")
     @v0_5_or_later = parsed >= Gem::Version.new("0.5.0")
+    @v0_7_or_later = parsed >= Gem::Version.new("0.7.0")
   end
 
   def config_v2?
@@ -37,6 +42,13 @@ class VhostBlockBackend
   # ships from v0.5.0 onwards.
   def supports_remote_stripe_server?
     @v0_5_or_later
+  end
+
+  # Under the danger_zone flag, v0.7.0 keeps the stripe map in RAM and
+  # serves reads of unfetched stripes from the image. v0.6.0 accepted the
+  # flag under another name.
+  def supports_disposable_volume_optimizations?
+    @v0_7_or_later
   end
 
   def supports_stats_rpc?

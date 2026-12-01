@@ -2,7 +2,7 @@
 
 class Prog::Vm::Aws::Nexus < Prog::Base
   subject_is :vm, :aws_instance
-  frame_reader :alternative_families, :private_subnet_id, :required_availability_zone, :use_eip, :create_network_interface
+  frame_reader :alternative_families, :nested_virtualization, :private_subnet_id, :required_availability_zone, :use_eip, :create_network_interface, :swap_size_bytes
   frame_accessor :unsupported_azs, :exclude_availability_zones, :use_separate_management_nic, :ssh_port_open
 
   NETWORKD_DROPINS = <<~SCRIPT
@@ -14,13 +14,13 @@ class Prog::Vm::Aws::Nexus < Prog::Base
   SCRIPT
 
   def before_destroy
-    register_deadline(nil, 5 * 60)
+    register_deadline(nil, 5 * 60, message: "finish destroying")
     vm.active_billing_records.each(&:finalize)
   end
 
   label def start
-    register_deadline("wait", 10 * 60)
     nap 1 unless vm.nics.all? { it.strand.label == "wait" }
+    register_deadline("wait", 10 * 60, message: "finish setup")
     # Cloudwatch is not needed for runner instances
     hop_create_instance if is_runner?
 
@@ -142,7 +142,7 @@ class Prog::Vm::Aws::Nexus < Prog::Base
       end
     end
 
-    user_data = "#cloud-config\n" + {
+    cloud_config = {
       "users" => [
         "default",
         {
@@ -154,7 +154,13 @@ class Prog::Vm::Aws::Nexus < Prog::Base
         },
       ],
       "runcmd" => runcmd,
-    }.to_yaml.delete_prefix("---\n")
+    }
+
+    if swap_size_bytes
+      cloud_config["swap"] = {"filename" => "/swapfile", "size" => swap_size_bytes}
+    end
+
+    user_data = "#cloud-config\n" + cloud_config.to_yaml.delete_prefix("---\n")
 
     network_interfaces_param = if !user_nic.nic_aws_resource.create_network_interface
       # NICs we don't create ourselves have AWS create the primary network interface at
@@ -207,10 +213,11 @@ class Prog::Vm::Aws::Nexus < Prog::Base
       max_count: 1,
       user_data: Base64.encode64(user_data.gsub(/^(\s*# .*)?\n/, "")),
       tag_specifications: Util.aws_tag_specifications("instance", vm.name) + Util.aws_tag_specifications("volume", vm.name),
-      client_token: "#{vm.id}-#{vm.family}",
+      client_token:,
       instance_market_options:,
     }
     params[:iam_instance_profile] = {name: instance_profile_name} unless is_runner?
+    params[:cpu_options] = {nested_virtualization: "enabled"} if nested_virtualization
     begin
       instance_response = client.run_instances(params)
     rescue Aws::EC2::Errors::InvalidParameterValue => e
@@ -309,24 +316,17 @@ class Prog::Vm::Aws::Nexus < Prog::Base
     vm.update(cores: vm.vcpus / 2, allocated_at: Time.now, ephemeral_net6: public_ipv6)
     wakeup_waiting_strand("allocated_waiting_strand_id")
 
-    hop_wait_sshable
+    Semaphore.incr(vm.id, :update_firewall_rules, wake: false)
+    nap_hop(6, :wait_sshable)
   end
 
   label def wait_sshable
-    unless vm.update_firewall_rules_set?
-      vm.incr_update_firewall_rules
-      # This is the first time we get into this state and we know that
-      # wait_sshable will take definitely more than 6 seconds. So, we nap here
-      # to reduce the amount of load on the control plane unnecessarily.
-      nap 6
-    end
-
     unless ssh_port_open
       addr = use_separate_management_nic ? vm.sshable.host : vm.ip4
       hop_create_billing_record unless addr
 
       begin
-        Socket.tcp(addr.to_s, 22, connect_timeout: 1) {}
+        Socket.tcp(addr.to_s, 22, connect_timeout: 0.5) {}
       rescue SystemCallError
         nap 1
       end
@@ -349,7 +349,7 @@ class Prog::Vm::Aws::Nexus < Prog::Base
   label def create_billing_record
     vm.update(display_state: "running", provisioned_at: Time.now)
 
-    Clog.emit("vm provisioned", [vm, {provision: {vm_ubid: vm.ubid, instance_id: vm.aws_instance.instance_id, duration: (Time.now - vm.allocated_at).round(3)}}])
+    Clog.emit("vm provisioned", [vm, {provision: {vm_ubid: vm.ubid, instance_id: vm.aws_instance.instance_id, **vm.observe_provisioned("aws")}}])
 
     project = vm.project
     hop_wait_and_wakeup_waiting_strand unless project.billable
@@ -367,7 +367,7 @@ class Prog::Vm::Aws::Nexus < Prog::Base
 
   label def wait
     when_update_firewall_rules_set? do
-      register_deadline("wait", 5 * 60)
+      register_deadline("wait", 5 * 60, message: "update firewall rules")
       hop_update_firewall_rules
     end
 
@@ -375,16 +375,12 @@ class Prog::Vm::Aws::Nexus < Prog::Base
   end
 
   label def update_firewall_rules
-    if retval&.dig("msg") == "firewall rules synced"
-      hop_wait
-    end
-
     decr_update_firewall_rules
-    push vm.update_firewall_rules_prog, {}, :update_firewall_rules
+    hop_push :wait, vm.update_firewall_rules_prog, label: :update_firewall_rules
   end
 
   label def prevent_destroy
-    register_deadline("destroy", 24 * 60 * 60)
+    register_deadline("destroy", 24 * 60 * 60, message: "finish destroying")
     nap 30
   end
 
@@ -405,6 +401,11 @@ class Prog::Vm::Aws::Nexus < Prog::Base
       end
 
       aws_instance.destroy
+    else
+      reservations = client.describe_instances(filters: [{name: "client-token", values: [client_token]}]).reservations
+      if (instance = reservations.flat_map(&:instances).first)
+        client.terminate_instances(instance_ids: [instance.instance_id])
+      end
     end
 
     if is_runner?
@@ -479,6 +480,10 @@ class Prog::Vm::Aws::Nexus < Prog::Base
 
   def client
     @client ||= vm.location.location_credential_aws.client
+  end
+
+  def client_token
+    "#{vm.id}-#{vm.family}"
   end
 
   def iam_client
@@ -582,7 +587,7 @@ class Prog::Vm::Aws::Nexus < Prog::Base
     candidates = Option.postgres_fallback_candidates(vm.family)
     return false if candidates.empty?
 
-    option_tree, parents = PostgresResource.generate_postgres_options(ps.resource.project, flavor: ps.resource.flavor, location: ps.resource.location)
+    option_tree, parents = PostgresResource.generate_postgres_options(ps.resource.project, location: ps.resource.location)
     allowed_families = OptionTreeGenerator.generate_allowed_options("family", option_tree, parents).map { it["family"] }.uniq
 
     next_family = candidates.find { |f| allowed_families.include?(f) }

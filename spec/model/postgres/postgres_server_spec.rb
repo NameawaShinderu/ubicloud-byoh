@@ -44,7 +44,7 @@ RSpec.describe PostgresServer do
 
   describe "#configure" do
     before do
-      resource.update(flavor: PostgresResource::Flavor::STANDARD, cert_auth_users: [])
+      resource.update(cert_auth_users: [])
       MinioCluster.create(
         project_id: Config.postgres_service_project_id, location:, name: "pgminio", admin_user: "root", admin_password: "root",
       )
@@ -640,20 +640,14 @@ RSpec.describe PostgresServer do
 
     it "returns nil if lsn difference is too hign for async replication" do
       expect(resource).to receive(:ha_type).and_return(PostgresResource::HaType::ASYNC)
-      POSTGRES_MONITOR_DB[:postgres_lsn_monitor].insert(postgres_server_id: postgres_server.id, last_known_lsn: "2/0")
+      DB[:postgres_lsn_monitor].insert(postgres_server_id: postgres_server.id, last_known_lsn: "2/0")
       expect(postgres_server.failover_target).to be_nil
-    ensure
-      # POSTGRES_MONITOR_DB doesn't use transactional testing, so it must be manually cleaned up
-      POSTGRES_MONITOR_DB[:postgres_lsn_monitor].where(postgres_server_id: postgres_server.id).delete
     end
 
     it "returns the standby with highest lsn if lsn difference is not high in async replication" do
       expect(resource).to receive(:ha_type).and_return(PostgresResource::HaType::ASYNC)
-      POSTGRES_MONITOR_DB[:postgres_lsn_monitor].insert(postgres_server_id: postgres_server.id, last_known_lsn: "1/11")
+      DB[:postgres_lsn_monitor].insert(postgres_server_id: postgres_server.id, last_known_lsn: "1/11")
       expect(postgres_server.failover_target.ubid).to eq("pgubidstandby3")
-    ensure
-      # POSTGRES_MONITOR_DB doesn't use transactional testing, so it must be manually cleaned up
-      POSTGRES_MONITOR_DB[:postgres_lsn_monitor].where(postgres_server_id: postgres_server.id).delete
     end
 
     it "returns standby with physical_slot_ready_id nil as fallback for unplanned failover" do
@@ -887,7 +881,7 @@ RSpec.describe PostgresServer do
       expect(postgres_server.lsn_caught_up).to be(true)
     end
 
-    it "returns true if the diff is less than 80MB" do
+    it "returns true if the diff is under the catch up threshold" do
       expect(postgres_server).to receive(:last_known_lsn).and_return("F/F")
       expect(postgres_server.lsn_caught_up).to be_truthy
     end
@@ -906,12 +900,12 @@ RSpec.describe PostgresServer do
       expect(postgres_server.lsn_caught_up).to be(true)
     end
 
-    it "returns false if the diff is more than 80MB" do
+    it "returns false if the diff is over the catch up threshold" do
       expect(postgres_server).to receive(:last_known_lsn).and_return("1/00000000")
       expect(postgres_server.lsn_caught_up).to be_falsey
     end
 
-    it "returns true if the diff is less than 80MB for not read replica and uses the main representative server" do
+    it "returns true if the diff is under the catch up threshold for not read replica and uses the main representative server" do
       expect(postgres_server).to receive(:read_replica?).and_return(false).at_least(:once)
       resource.update(restore_target: Time.now)
       expect(postgres_server.resource.representative_server).to receive(:last_known_lsn).and_return("F/F")
@@ -927,6 +921,28 @@ RSpec.describe PostgresServer do
     it "returns false when self has no recorded lsn yet" do
       expect(postgres_server).to receive(:last_known_lsn).and_return(nil)
       expect(postgres_server.lsn_caught_up).to be_falsey
+    end
+
+    it "scales the threshold with the parent vm size" do
+      parent_server = resource.parent.representative_server
+      allow(parent_server).to receive(:last_known_lsn).and_return("1/40000000")
+      expect(postgres_server).to receive(:last_known_lsn).and_return("1/2D000000").twice
+      postgres_server.vm.update(vcpus: 16)
+      parent_server.vm.update(vcpus: 4)
+      expect(postgres_server.lsn_caught_up).to be(false)
+      postgres_server.vm.update(vcpus: 2)
+      parent_server.vm.update(vcpus: 8)
+      expect(postgres_server.lsn_caught_up).to be(true)
+    end
+  end
+
+  describe "#catch_up_lag_threshold" do
+    it "is 64 MiB per parent vcpu clamped to 128 MiB and 1 GiB" do
+      parent_server = instance_double(described_class, vm: instance_double(Vm))
+      expect([1, 2, 8, 16, 64].map { |vcpus|
+        allow(parent_server.vm).to receive(:vcpus).and_return(vcpus)
+        postgres_server.catch_up_lag_threshold(parent_server) / 1024 / 1024
+      }).to eq([128, 128, 512, 1024, 1024])
     end
   end
 
@@ -1153,6 +1169,42 @@ RSpec.describe PostgresServer do
     expect(DB.literal(postgres_server.last_lsn_expression)).to eq("(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END)")
   end
 
+  describe "lsn persistence during catch up" do
+    let(:standby) {
+      described_class.create(timeline:, resource:, is_representative: false, synchronization_status: "catching_up", timeline_access: "fetch", version: "16")
+    }
+    let(:session) { {db_connection: instance_double(Sequel::Postgres::Database)} }
+
+    after { postgres_server.lsn_monitor_ds.delete }
+
+    def pulse_twice
+      expect(session[:db_connection]).to receive(:get).and_return("1/5", "1/6")
+      pulse = postgres_server.check_pulse(session:, previous_pulse: {})
+      expect(pulse[:reading_rpt]).to eq(1)
+      expect(postgres_server.check_pulse(session:, previous_pulse: pulse)[:reading_rpt]).to eq(2)
+    end
+
+    it "persists every pulse while a standby of the resource is catching up" do
+      Strand.create_with_id(standby, prog: "Postgres::PostgresServerNexus", label: "wait_catch_up")
+      pulse_twice
+      expect(session[:lsn_catch_up_in_progress]).to be(true)
+      expect(postgres_server.last_known_lsn).to eq("1/6")
+    end
+
+    it "persists once a minute when no catch up is in progress" do
+      Strand.create_with_id(standby, prog: "Postgres::PostgresServerNexus", label: "wait")
+      pulse_twice
+      expect(session[:lsn_catch_up_in_progress]).to be(false)
+      expect(postgres_server.last_known_lsn).to eq("1/5")
+    end
+
+    it "does not count servers of unrelated resources" do
+      other = described_class.create(timeline:, resource: create_postgres_resource(project:, location_id: location.id), is_representative: false, synchronization_status: "catching_up", timeline_access: "fetch", version: "16")
+      Strand.create_with_id(other, prog: "Postgres::PostgresServerNexus", label: "wait_catch_up")
+      expect(postgres_server.lsn_catch_up_in_progress?).to be(false)
+    end
+  end
+
   it "catches Sequel::Error if updating last known lsn fails" do
     expect(Clog).to receive(:emit).with("Failed to update last known lsn", instance_of(Hash)).and_call_original
     expect(postgres_server).to receive(:update_last_known_lsn).and_raise(Sequel::Error)
@@ -1167,6 +1219,11 @@ RSpec.describe PostgresServer do
   it "runs query with a custom statement timeout" do
     expect(postgres_server.vm.sshable).to receive(:_cmd).with("PGOPTIONS=-c\\ statement_timeout\\=5s psql -U postgres -d postgres -t --csv -v 'ON_ERROR_STOP=1'", stdin: "SELECT 1").and_return("1\n")
     expect(postgres_server.run_query("SELECT 1", statement_timeout: 5)).to eq("1")
+  end
+
+  it "quotes a database name as a conninfo value, escaping backslashes and single quotes" do
+    expect(described_class.conninfo("appdb")).to eq("dbname='appdb'")
+    expect(described_class.conninfo("it's=a\\b")).to eq("dbname='it\\'s=a\\\\b'")
   end
 
   it "runs query over a provided ssh session" do
@@ -1330,6 +1387,21 @@ RSpec.describe PostgresServer do
       expect(postgres_server).to receive(:observe_replica_lag).with(session)
 
       postgres_server.export_metrics(session:, tsdb_client:)
+    end
+
+    it "observes before re-raising a failed export" do
+      scrape = VictoriaMetrics::Client::Scrape.new(time: Time.now, samples: "metric 1")
+      expect(postgres_server).to receive(:scrape_endpoints).with(session).and_return([scrape])
+      expect(tsdb_client).to receive(:import_prometheus).with(scrape, postgres_server.metrics_config[:additional_labels]).and_raise(VictoriaMetrics::ClientError, "Broken pipe")
+      expect(postgres_server).to receive(:observe_archival_backlog).with(session)
+      expect(postgres_server).to receive(:observe_metrics_backlog).with(session)
+      expect(postgres_server).to receive(:observe_data_disk_usage).with(session)
+      expect(postgres_server).to receive(:observe_root_disk_usage).with(session)
+      expect(postgres_server).to receive(:observe_io_throttle).with(session)
+      expect(postgres_server).to receive(:observe_replica_lag).with(session)
+
+      expect { postgres_server.export_metrics(session:, tsdb_client:) }.to raise_error(VictoriaMetrics::ClientError, "Broken pipe")
+      expect(session[:export_count]).to eq(1)
     end
 
     it "does not call observe methods when count % 12 != 1" do
@@ -1722,7 +1794,7 @@ RSpec.describe PostgresServer do
     replica_lag_query = "SELECT pg_is_in_recovery(), pg_last_wal_replay_lsn(), EXTRACT(EPOCH FROM (NOW() - pg_last_xact_replay_timestamp()))::int"
 
     def set_primary_lsn(lsn)
-      POSTGRES_MONITOR_DB[:postgres_lsn_monitor].insert(postgres_server_id: postgres_server.id, last_known_lsn: lsn)
+      DB[:postgres_lsn_monitor].insert(postgres_server_id: postgres_server.id, last_known_lsn: lsn)
     end
 
     it "does nothing for a primary" do
@@ -1899,7 +1971,7 @@ RSpec.describe PostgresServer do
       resource.update(parent: parent_resource)
       postgres_server.update(timeline_access: "fetch")
       Strand.create_with_id(postgres_server, prog: "Postgres::PostgresServerNexus", label: "wait")
-      POSTGRES_MONITOR_DB[:postgres_lsn_monitor].insert(postgres_server_id: parent_primary.id, last_known_lsn: "10/00000000")
+      DB[:postgres_lsn_monitor].insert(postgres_server_id: parent_primary.id, last_known_lsn: "10/00000000")
 
       expect(postgres_server.read_replica?).to be(true)
       session[:replica_lag_breach_count] = 4
@@ -2009,10 +2081,6 @@ RSpec.describe PostgresServer do
       {ssh_session: Net::SSH::Connection::Session.allocate}
     }
 
-    after do
-      POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].where(postgres_server_id: postgres_server.id).delete
-    end
-
     it "observe_data_disk_usage upserts the observed percent with a timestamp" do
       expect(session[:ssh_session]).to receive(:_exec!).with("df --output=pcent /dat | tail -n 1").and_return("  42%\n")
       postgres_server.observe_data_disk_usage(session)
@@ -2029,7 +2097,7 @@ RSpec.describe PostgresServer do
     it "observed_disk_usage_percent returns fresh observations and nil for stale or missing ones" do
       expect(postgres_server.observed_disk_usage_percent).to be_nil
 
-      POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].insert(postgres_server_id: postgres_server.id, data_disk_usage_percent: 42, observed_at: Time.now - PostgresServer::DISK_USAGE_MAX_AGE_SECONDS - 60)
+      DB[:postgres_disk_usage_monitor].insert(postgres_server_id: postgres_server.id, data_disk_usage_percent: 42, observed_at: Time.now - PostgresServer::DISK_USAGE_MAX_AGE_SECONDS - 60)
       expect(postgres_server.observed_disk_usage_percent).to be_nil
 
       postgres_server.disk_usage_monitor_ds.update(observed_at: Time.now)
@@ -2037,9 +2105,9 @@ RSpec.describe PostgresServer do
     end
 
     it "deletes the monitor row on destroy" do
-      POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].insert(postgres_server_id: postgres_server.id, data_disk_usage_percent: 42, observed_at: Time.now)
+      DB[:postgres_disk_usage_monitor].insert(postgres_server_id: postgres_server.id, data_disk_usage_percent: 42, observed_at: Time.now)
       postgres_server.destroy
-      expect(POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].where(postgres_server_id: postgres_server.id).count).to eq(0)
+      expect(DB[:postgres_disk_usage_monitor].where(postgres_server_id: postgres_server.id).count).to eq(0)
     end
   end
 

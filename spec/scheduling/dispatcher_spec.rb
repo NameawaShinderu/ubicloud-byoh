@@ -23,11 +23,26 @@ RSpec.describe Scheduling::Dispatcher do
     described_class.new(partition_number: 1, listen_timeout: 0.01, pool_size: 1, recheck_seconds: 10, stale_seconds: 20, telemetry_db:, **)
   end
 
+  describe "#initialize" do
+    it "reserves a database connection for the metrics reporter" do
+      expect(Config).to receive(:db_pool_respirate).and_return(4)
+      @di = described_class.new(pool_size: 8, telemetry_db:)
+      expect(@di.instance_variable_get(:@thread_data).size).to eq 1
+    end
+
+    it "does not reserve a database connection for the metrics reporter when reporting is disabled" do
+      expect(Config).to receive(:control_plane_metrics_report_enabled).and_return(false)
+      expect(Config).to receive(:db_pool_respirate).and_return(4)
+      @di = described_class.new(pool_size: 8, telemetry_db:)
+      expect(@di.instance_variable_get(:@thread_data).size).to eq 2
+    end
+  end
+
   describe "#handle_disconnects" do
     it "automatically retries block on disconnect error" do
       i = 0
       expect(di).to receive(:sleep).twice
-      v = di.handle_disconnects("") do
+      v = di.handle_disconnects("", db: DB) do
         i += 1
         case i
         when 1
@@ -43,7 +58,13 @@ RSpec.describe Scheduling::Dispatcher do
 
     it "raises and emits for other exceptions" do
       expect(Clog).to receive(:emit)
-      expect { di.handle_disconnects("foo") { raise "bar" } }.to raise_error(RuntimeError)
+      expect { di.handle_disconnects("foo", db: DB) { raise "bar" } }.to raise_error(RuntimeError)
+    end
+
+    it "synchronizes on the given database" do
+      db = Sequel.mock
+      expect(db).to receive(:synchronize).and_call_original
+      expect(di.handle_disconnects("", db:) { 1 }).to eq 1
     end
   end
 
@@ -221,9 +242,9 @@ RSpec.describe Scheduling::Dispatcher do
       expect(di.scan_old.map(&:id)).to eq([st.id])
       di.instance_variable_set(:@current_strand_delay, 10)
       expect(di.scan_old.map(&:id)).to eq([])
-      st.update(schedule: Time.now - 16)
+      st.update(schedule: Time.now - 24)
       expect(di.scan_old.map(&:id)).to eq([])
-      st.update(schedule: Time.now - 18)
+      st.update(schedule: Time.now - 26)
       expect(di.scan_old.map(&:id)).to eq([st.id])
     end
   end
@@ -331,14 +352,29 @@ RSpec.describe Scheduling::Dispatcher do
   end
 
   describe "#metrics_thread" do
-    it "emits metrics every 200 queue entries" do
+    def delay_sum(stage)
+      control_plane_metric(:respirate_strand_delay_seconds, stage:).fetch("sum")
+    end
+
+    it "records each complete strand dispatch and emits metrics every 200 entries" do
+      t = Time.now
+      metric = Strand::RespirateMetrics.new(t, t + 1, t + 2, t + 3, true, 4, 5)
+      incomplete = Strand::RespirateMetrics.new(t, t + 1)
       q = Queue.new
       n = described_class::METRICS_EVERY
-      n.times { q.push 1 }
+      n.times { q.push metric }
+      q.push incomplete
       q.push nil
-      expect(di).to receive(:metrics_hash).with([1] * n, instance_of(Float)).and_return({})
-      expect(Clog).to receive(:emit).and_call_original
-      di.metrics_thread(q)
+      expect(Clog).to receive(:emit).with("respirate metrics", instance_of(Hash)).and_call_original
+      expect { di.metrics_thread(q) }
+        .to change { delay_sum("scan") }.by(a_value_within(0.001).of(n))
+        .and change { delay_sum("queue") }.by(a_value_within(0.001).of(n))
+        .and change { delay_sum("lease") }.by(a_value_within(0.001).of(n))
+        .and change { delay_sum("total") }.by(a_value_within(0.001).of(3 * n))
+        .and change { control_plane_metric(:respirate_dispatches_total, lease_acquired: "true", old_strand: "false", lease_expired: "false") }.by(n)
+      expect(control_plane_metric(:respirate_queue_size)).to eq 4
+      expect(control_plane_metric(:respirate_available_workers)).to eq 5
+      expect(control_plane_metric(:respirate_current_strand_delay_seconds)).to eq 3
     end
   end
 
@@ -368,7 +404,7 @@ RSpec.describe Scheduling::Dispatcher do
         strands_per_second: 400,
       })
       expect(di.instance_variable_get(:@current_strand_delay)).to eq 12.0
-      expect(di.old_strand_delay).to eq 19.4
+      expect(di.old_strand_delay).to eq 29.0
     end
   end
 

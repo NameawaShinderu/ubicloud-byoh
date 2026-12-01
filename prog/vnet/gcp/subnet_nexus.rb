@@ -27,11 +27,34 @@ class Prog::Vnet::Gcp::SubnetNexus < Prog::Base
   # See doc/gcp_firewall_architecture.md for the full design.
   ALLOW_SUBNET_BASE_PRIORITY = 1000
 
+  def self.assemble_management(location_id)
+    unless (location = Location[location_id])&.gcp?
+      fail "No existing GCP location"
+    end
+
+    unless (project = Project[Config.postgres_service_project_id])
+      fail "No existing Postgres service project"
+    end
+
+    key = {project_id: project.id, location_id: location.id, name: PrivateSubnet::GCP_MANAGEMENT_SUBNET_NAME}
+    DB.transaction do
+      PrivateSubnet.dataset.insert_conflict(target: key.keys).insert(
+        id: PrivateSubnet.generate_uuid,
+        net4: Config.gcp_postgres_mgmt_net4,
+        net6: Prog::Vnet::SubnetNexus.random_private_ipv6(location, project).to_s,
+        state: "waiting",
+        **key,
+      )
+      ps = PrivateSubnet.first(key)
+      ps.strand || Strand.create_with_id(ps, prog: "Vnet::Gcp::SubnetNexus", label: "start")
+    end
+  end
+
   label def start
-    register_deadline("wait", 5 * 60)
+    register_deadline("wait", 5 * 60, message: "finish setup")
 
     gcp_vpc = private_subnet.gcp_vpc ||
-      (private_subnet.project.gcp_dedicated_subnet_vpcs ? ensure_dedicated_vpc : ensure_shared_vpc)
+      ((private_subnet.gcp_management? || private_subnet.project.gcp_dedicated_subnet_vpcs) ? ensure_dedicated_vpc : ensure_shared_vpc)
     unless private_subnet.gcp_vpc
       gcp_vpc.add_private_subnet(private_subnet)
       # Firewalls attached to this subnet (or to VMs whose NICs live in
@@ -65,7 +88,7 @@ class Prog::Vnet::Gcp::SubnetNexus < Prog::Base
         description: "Ubicloud subnet for #{private_subnet.ubid} [Ubicloud=#{Config.provider_resource_tag_value}]",
         ip_cidr_range: private_subnet.net4.to_s,
         network: "projects/#{gcp_project_id}/global/networks/#{private_subnet.gcp_vpc.name}",
-        private_ip_google_access: true,
+        private_ip_google_access: !private_subnet.gcp_management?,
         stack_type: "IPV4_IPV6",
         ipv6_access_type: "EXTERNAL",
       ),
@@ -93,6 +116,8 @@ class Prog::Vnet::Gcp::SubnetNexus < Prog::Base
   end
 
   label def create_tag_resources
+    hop_wait if private_subnet.gcp_management?
+
     self.tag_key_name ||= ensure_tag_key
     # Emit on every entry (including frame re-reads) so a strand that
     # crashed between creating the tag key and the next nap still surfaces
@@ -105,6 +130,10 @@ class Prog::Vnet::Gcp::SubnetNexus < Prog::Base
   end
 
   label def create_subnet_allow_rules
+    # Runners of different customers share the GitHub runner subnet and must
+    # not reach each other, so the VPC-wide deny rules stay in force there.
+    hop_wait if private_subnet.gcp_github_runner?
+
     allocate_subnet_firewall_priority unless private_subnet.firewall_priority
 
     # Allow same-subnet IPv4 egress (overrides the VPC-wide deny-egress)
@@ -149,9 +178,16 @@ class Prog::Vnet::Gcp::SubnetNexus < Prog::Base
   end
 
   label def destroy
+    peerings = private_subnet.vpc_peerings_dataset
+    unless peerings.empty?
+      VpcPeering.incr_destroy(peerings.not_deleting.select(:id))
+      Clog.emit("Cannot destroy subnet with VPC peerings, waiting for them to be destroyed", private_subnet)
+      nap 5
+    end
+
     # Dedicated VPC teardown happens inline in finish_destroy and can be slow.
     dedicated_vpc = private_subnet.gcp_vpc&.dedicated_for_subnet_id == private_subnet.id
-    register_deadline("destroy", dedicated_vpc ? 15 * 60 : 5 * 60)
+    register_deadline("destroy", dedicated_vpc ? 15 * 60 : 5 * 60, message: "finish destroying")
     decr_destroy
     private_subnet.remove_all_firewalls
 
@@ -253,6 +289,7 @@ class Prog::Vnet::Gcp::SubnetNexus < Prog::Base
         private_subnet.project_id,
         private_subnet.location_id,
         dedicated_for_subnet_id: private_subnet.id,
+        is_management: private_subnet.gcp_management?,
       ).subject
   end
 

@@ -10,14 +10,17 @@ class GithubInstallation < Sequel::Model
   many_to_many :cache_entries, join_table: :github_repository, right_key: :id, right_primary_key: :repository_id, left_key: :installation_id, class: :GithubCacheEntry, read_only: true
   many_to_many :private_subnets, join_table: :github_installation_private_subnet, remover: nil, clearer: nil,
     adder: proc { |private_subnet| DB[:github_installation_private_subnet].insert(github_installation_id: id, private_subnet_id: private_subnet.id, location_id: private_subnet.location_id) }
+  one_to_many :active_workflow_runs, key: :installation_id, class: :GithubActiveWorkflowRun, read_only: true
 
   plugin :association_dependencies, custom_labels: :destroy
 
   plugin ResourceMethods
   dataset_module Pagination
 
+  CREATED_AT_CUTOFF = Time.utc(2000)
+
   def self.with_github_installation_id(installation_id)
-    first(installation_id:)
+    first(installation_id:) { created_at > CREATED_AT_CUTOFF }
   end
 
   def total_active_runner_vcpus
@@ -54,7 +57,15 @@ class GithubInstallation < Sequel::Model
   end
 
   def cache_storage_gib
-    [project.effective_quota_value("GithubRunnerCacheStorage"), premium_runner_enabled? ? 100 : 0].max
+    @cache_storage_gib ||= [project.effective_quota_value("GithubRunnerCacheStorage"), premium_runner_enabled? ? 100 : 0].max
+  end
+
+  def us_only?
+    allocator_preferences["location_filter"] == [Location::LEASEWEB_WDC02_ID]
+  end
+
+  def preferred_cache_location
+    "enam" if us_only?
   end
 end
 
@@ -70,12 +81,15 @@ end
 #  allocator_preferences | jsonb                    | NOT NULL DEFAULT '{"family_filter": ["premium", "standard"]}'::jsonb
 #  created_at            | timestamp with time zone | NOT NULL DEFAULT CURRENT_TIMESTAMP
 #  cache_scope_protected | boolean                  | NOT NULL DEFAULT true
+#  github_created_at     | timestamp with time zone |
 # Indexes:
 #  github_installation_pkey                  | PRIMARY KEY btree (id)
 #  github_installation_installation_id_index | UNIQUE btree (installation_id)
+#  github_installation_project_id_index      | btree (project_id)
 # Foreign key constraints:
 #  github_installation_project_id_fkey | (project_id) REFERENCES project(id)
 # Referenced By:
+#  github_active_workflow_run         | github_active_workflow_run_installation_id_fkey                | (installation_id) REFERENCES github_installation(id)
 #  github_custom_label                | github_custom_label_installation_id_fkey                       | (installation_id) REFERENCES github_installation(id)
 #  github_installation_private_subnet | github_installation_private_subnet_github_installation_id_fkey | (github_installation_id) REFERENCES github_installation(id)
 #  github_repository                  | github_repository_installation_id_fkey                         | (installation_id) REFERENCES github_installation(id)

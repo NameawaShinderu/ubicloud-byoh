@@ -40,13 +40,15 @@ module ThawedMock
 
   # Ruby Core Classes
   allow_mocking(ENV, :[])
-  allow_mocking(File, :exist?, :open, :rename, :write)
+  allow_mocking(File, :exist?, :open, :read, :rename, :write)
   allow_mocking(Kernel, :exit, :exit!, :URI)
+  allow_mocking(RubyVM::YJIT, :enabled?, :runtime_stats)
+  allow_mocking(Process, :kill)
   allow_mocking(Thread, :new, :list)
   allow_mocking(Time, :now)
 
   # Database
-  allow_mocking(DB, :[], :get, :copy_table, :run)
+  allow_mocking(DB, :[], :get, :copy_table, :run, :transaction)
 
   # Models
   allow_mocking(Account, :[])
@@ -90,7 +92,7 @@ module ThawedMock
   allow_mocking(StorageKeyEncryptionKey, :create)
   allow_mocking(Strand, :create, :create_with_id)
   allow_mocking(UsageAlert, :where)
-  allow_mocking(VmHost, :[], :where)
+  allow_mocking(VmHost, :[], :dataset, :where)
   allow_mocking(Vm, :[], :where, :generate_ubid, :from_runtime_jwt_payload)
   allow_mocking(VmPool, :[], :where)
   allow_mocking(VmHostCpu, :create)
@@ -136,11 +138,12 @@ module ThawedMock
   allow_mocking(OptionTreeFilter, :filter)
   allow_mocking(RunpodClient, :new)
   allow_mocking(Scheduling::Allocator, :allocate)
-  allow_mocking(Scheduling::Allocator::Allocation, :best_allocation, :candidate_hosts, :new, :random_score, :update_vm)
+  allow_mocking(Scheduling::Allocator::Allocation, :ranked_allocations, :candidate_hosts, :new, :random_score, :update_vm)
   allow_mocking(Scheduling::Allocator::StorageAllocation, :new)
   allow_mocking(Scheduling::Allocator::VmHostCpuAllocation, :new)
   allow_mocking(Scheduling::Allocator::VmHostAllocation, :new)
   allow_mocking(Serializers::Vm, :serialize_internal)
+  allow_mocking(SemSnap, :new)
   allow_mocking(SshKey, :generate)
   allow_mocking(StripeClient, :checkout, :customers, :payment_intents, :payment_methods, :setup_intents)
   allow_mocking(ThreadPrinter, :puts, :run)

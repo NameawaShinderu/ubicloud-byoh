@@ -30,8 +30,8 @@ class Prog::Parseable::ParseableServerNexus < Prog::Base
       )
 
       id = ubid.to_uuid
-      ParseableServer.create_with_id(id, parseable_resource_id: parseable_resource.id, vm_id: vm_st.id)
-      Strand.create_with_id(id, prog: "Parseable::ParseableServerNexus", label: "start")
+      parseable_server = ParseableServer.create_with_id(id, parseable_resource_id: parseable_resource.id, vm_id: vm_st.id)
+      Strand.create_with_id(parseable_server, prog: "Parseable::ParseableServerNexus", label: "start")
     end
   end
 
@@ -39,7 +39,7 @@ class Prog::Parseable::ParseableServerNexus < Prog::Base
     nap 5 unless vm.strand.label == "wait"
     incr_initial_provisioning
 
-    register_deadline("wait", 10 * 60)
+    register_deadline("wait", 10 * 60, message: "finish setup")
 
     resource.dns_zone&.insert_record(record_name: resource.hostname, type: "A", ttl: 10, data: vm.ip4_string)
     resource.dns_zone&.insert_record(record_name: resource.hostname, type: "AAAA", ttl: 10, data: vm.ip6_string)
@@ -209,7 +209,7 @@ TIMER
   end
 
   label def unavailable
-    register_deadline("wait", 10 * 60)
+    register_deadline("wait", 10 * 60, message: "become available")
 
     if available?
       decr_checkup
@@ -229,7 +229,7 @@ TIMER
   end
 
   label def destroy
-    register_deadline(nil, 10 * 60)
+    register_deadline(nil, 10 * 60, message: "finish destroying")
     decr_destroy
 
     resource.dns_zone&.delete_record(record_name: resource.hostname, type: "A", data: vm.ip4_string)
@@ -263,7 +263,7 @@ TIMER
       # Keep the marker and wait instead of restarting every checkup cycle.
       return true
     when "Failed", "NotStarted"
-      vm.sshable.d_run("restart_parseable", "/home/ubi/parseable/bin/restart")
+      vm.sshable.d_run("restart_parseable", "systemctl", "restart", "parseable")
     end
     false
   end

@@ -9,35 +9,103 @@ class GithubRepository < Sequel::Model
   many_to_one :installation, class: :GithubInstallation
   one_to_many :runners, key: :repository_id, class: :GithubRunner, read_only: true
   one_to_many :cache_entries, key: :repository_id, class: :GithubCacheEntry, remover: nil, clearer: nil
+  one_to_one :active_billing_record, class: :BillingRecord, key: :resource_id, read_only: true, &:active
+  one_to_many :active_workflow_runs, key: :repository_id, class: :GithubActiveWorkflowRun, read_only: true, order: [Sequel.desc(:run_id), Sequel.desc(:run_attempt)]
+  one_to_many :completed_workflow_runs, key: :repository_id, class: :GithubCompletedWorkflowRun, read_only: true, order: [Sequel.desc(:create_date), Sequel.desc(:run_id), Sequel.desc(:run_attempt)]
+  one_to_many :completed_workflow_jobs, key: :repository_id, class: :GithubCompletedWorkflowJob, read_only: true, order: [Sequel.desc(:workflow_run_create_date), Sequel.desc(:job_id)]
 
   plugin :association_dependencies, cache_entries: :destroy
 
   plugin ResourceMethods, encrypted_columns: :secret_key
-  plugin SemaphoreMethods, :destroy
+  plugin SemaphoreMethods, :destroy, :reset_blob_storage
   dataset_module Pagination
+
+  TEMPORARY_CREDENTIALS = "temp-creds"
+  NO_RUNNER_LAST_JOB_CUTOFF = Time.utc(2000)
+
+  dataset_module do
+    where :with_runners, Sequel[:last_job_at] > NO_RUNNER_LAST_JOB_CUTOFF
+  end
 
   def self.cache_size_limit
     10_737_418_240 # 10GB
   end
 
   def bucket_name
-    Config.is_e2e ? "e2e-#{ubid}" : ubid
+    super || (Config.is_e2e ? "e2e-#{ubid}" : ubid)
   end
 
   def repository_name
     name.split("/", 2).last
   end
 
-  def blob_storage_client
-    @blob_storage_client ||= s3_client(access_key, secret_key)
+  def cache_storage_gib
+    installation.cache_storage_gib + (extra_cache_storage_gib || 0)
   end
 
-  def url_presigner
-    @url_presigner ||= Aws::S3::Presigner.new(client: blob_storage_client)
+  def update_extra_cache_storage_gib(gib)
+    DB.transaction do
+      update(extra_cache_storage_gib: gib)
+
+      project = installation.project
+      if project.billable
+        active_billing_record&.finalize
+        if gib
+          BillingRecord.create(
+            project_id: project.id,
+            resource_id: id,
+            resource_name: name,
+            billing_rate_id: BillingRate.from_resource_properties("GitHubCacheStorage", "standard", "global")["id"],
+            amount: gib,
+          )
+        end
+      end
+    end
+  end
+
+  def use_temporary_credentials?
+    access_key == TEMPORARY_CREDENTIALS
+  end
+
+  def blob_storage_client
+    @blob_storage_client ||= if use_temporary_credentials?
+      temporary_credentials_client(scope: "object-read-write")
+    else
+      s3_client(access_key, secret_key)
+    end
+  end
+
+  def url_presigner(action, key)
+    client = if use_temporary_credentials?
+      temporary_credentials_client(actions: [action], paths: {prefixPaths: [], objectPaths: [key]})
+    else
+      blob_storage_client
+    end
+    Aws::S3::Presigner.new(client:)
+  end
+
+  private def temporary_credentials_client(**claims)
+    now = Time.now.to_i
+    access_key_id = Config.github_cache_blob_storage_access_key
+    payload = {
+      sub: Config.github_cache_blob_storage_account_id,
+      iss: access_key_id,
+      aud: URI(Config.github_cache_blob_storage_endpoint).host,
+      iat: now,
+      exp: now + GithubCacheEntry.presigned_url_expires_in,
+      bucket: bucket_name,
+      **claims,
+    }
+    jwt = JWT.encode(payload, Config.github_cache_blob_storage_secret_key, "HS256", {typ: "JWT"})
+    s3_client(access_key_id, Digest::SHA256.hexdigest(jwt), session_token: Base64.strict_encode64("jwt/#{jwt}"))
+  end
+
+  def self.admin_client
+    s3_client(Config.github_cache_blob_storage_access_key, Config.github_cache_blob_storage_secret_key)
   end
 
   def admin_client
-    @admin_client ||= s3_client(Config.github_cache_blob_storage_access_key, Config.github_cache_blob_storage_secret_key)
+    @admin_client ||= self.class.admin_client
   end
 
   def destroy_blob_storage
@@ -58,46 +126,66 @@ class GithubRepository < Sequel::Model
     end
 
     begin
-      CloudflareClient.new(Config.github_cache_blob_storage_api_key).delete_token(access_key)
+      CloudflareClient.new(Config.github_cache_blob_storage_api_key).delete_token(access_key) unless use_temporary_credentials?
     rescue Excon::Error::HTTPStatus
       Clog.emit("Repository credentials failed to delete Cloudflare token", {failed_cloudflare_token_delete: {bucket_name:}})
     end
 
-    this.update(access_key: nil, secret_key: nil)
+    this.update(bucket_name: nil, access_key: nil, secret_key: nil)
+  end
+
+  def switch_to_temporary_credentials
+    return if !access_key || use_temporary_credentials?
+    CloudflareClient.new(Config.github_cache_blob_storage_api_key).delete_token(access_key)
+    this.where(access_key:).update(access_key: TEMPORARY_CREDENTIALS, secret_key: nil)
+  end
+
+  def self.create_bucket(bucket_name, rescue_bucket_already_owned: true, location: nil)
+    admin_client.create_bucket({
+      bucket: bucket_name,
+      create_bucket_configuration: {location_constraint: location || Config.github_cache_blob_storage_region},
+    })
+  rescue Aws::S3::Errors::BucketAlreadyOwnedByYou
+    raise unless rescue_bucket_already_owned
   end
 
   def setup_blob_storage
     DB.transaction do
       lock!(:no_key_update)
-      return if access_key && secret_key
+      return if access_key
 
-      begin
-        admin_client.create_bucket({
-          bucket: bucket_name,
-          create_bucket_configuration: {location_constraint: Config.github_cache_blob_storage_region},
-        })
-      rescue Aws::S3::Errors::BucketAlreadyOwnedByYou
+      unless (location = installation.preferred_cache_location)
+        ds = DB[:github_repository_bucket_pool]
+        bucket = ds
+          .where(id: ds
+            .limit(1)
+            .for_update
+            .skip_locked
+            .select(:id))
+          .returning
+          .delete
+          .first
       end
 
-      policies = [
-        {
-          "effect" => "allow",
-          "permission_groups" => [{"id" => "2efd5506f9c8494dacb1fa10a3e7d5b6", "name" => "Workers R2 Storage Bucket Item Write"}],
-          "resources" => {"com.cloudflare.edge.r2.bucket.#{Config.github_cache_blob_storage_account_id}_default_#{bucket_name}" => "*"},
-        },
-      ]
-
-      token_id, token = CloudflareClient.new(Config.github_cache_blob_storage_api_key).create_token("#{bucket_name}-token", policies)
-      update(access_key: token_id, secret_key: Digest::SHA256.hexdigest(token))
-      Clog.emit("Blob storage setup completed", {blob_storage_setup_completed: {bucket_name:}})
+      if bucket
+        bucket = GithubRepositoryBucketPool.call(bucket)
+        update(bucket_name: bucket.ubid, access_key: bucket.access_key, secret_key: bucket.secret_key)
+        Prog::Github::MaintainRepositoryBucketPool.schedule_strand
+      else
+        new_bucket_name = location ? "#{bucket_name}-#{location}" : bucket_name
+        self.class.create_bucket(new_bucket_name, location:)
+        update(bucket_name: new_bucket_name, access_key: TEMPORARY_CREDENTIALS)
+        Clog.emit("Blob storage setup completed", {blob_storage_setup_completed: {bucket_name:}})
+      end
     end
   end
 
-  private def s3_client(access_key_id, secret_access_key)
+  def self.s3_client(access_key_id, secret_access_key, session_token: nil)
     Aws::S3::Client.new(
       endpoint: Config.github_cache_blob_storage_endpoint,
       access_key_id:,
       secret_access_key:,
+      session_token:,
       region: Config.github_cache_blob_storage_region,
       request_checksum_calculation: "when_required",
       response_checksum_validation: "when_required",
@@ -113,25 +201,34 @@ class GithubRepository < Sequel::Model
       retry_limit: 2,
     )
   end
+
+  def s3_client(access_key_id, secret_access_key, session_token: nil)
+    self.class.s3_client(access_key_id, secret_access_key, session_token:)
+  end
 end
 
 # Table: github_repository
 # Columns:
-#  id              | uuid                     | PRIMARY KEY
-#  installation_id | uuid                     |
-#  name            | text                     | NOT NULL
-#  created_at      | timestamp with time zone | NOT NULL DEFAULT CURRENT_TIMESTAMP
-#  last_job_at     | timestamp with time zone | NOT NULL DEFAULT CURRENT_TIMESTAMP
-#  last_check_at   | timestamp with time zone | NOT NULL DEFAULT CURRENT_TIMESTAMP
-#  default_branch  | text                     |
-#  access_key      | text                     |
-#  secret_key      | text                     |
-#  no_cache_since  | timestamp with time zone |
+#  id                      | uuid                     | PRIMARY KEY
+#  installation_id         | uuid                     |
+#  name                    | text                     | NOT NULL
+#  created_at              | timestamp with time zone | NOT NULL DEFAULT CURRENT_TIMESTAMP
+#  last_job_at             | timestamp with time zone | NOT NULL DEFAULT CURRENT_TIMESTAMP
+#  last_check_at           | timestamp with time zone | NOT NULL DEFAULT CURRENT_TIMESTAMP
+#  default_branch          | text                     |
+#  access_key              | text                     |
+#  secret_key              | text                     |
+#  no_cache_since          | timestamp with time zone |
+#  bucket_name             | text                     |
+#  extra_cache_storage_gib | integer                  |
 # Indexes:
 #  github_repository_pkey                       | PRIMARY KEY btree (id)
 #  github_repository_installation_id_name_index | UNIQUE btree (installation_id, name)
+# Check constraints:
+#  github_repository_extra_cache_storage_gib_positive | (extra_cache_storage_gib > 0)
 # Foreign key constraints:
 #  github_repository_installation_id_fkey | (installation_id) REFERENCES github_installation(id)
 # Referenced By:
-#  github_cache_entry | github_cache_entry_repository_id_fkey | (repository_id) REFERENCES github_repository(id)
-#  github_runner      | github_runner_repository_id_fkey      | (repository_id) REFERENCES github_repository(id)
+#  github_active_workflow_run | github_active_workflow_run_repository_id_fkey | (repository_id) REFERENCES github_repository(id)
+#  github_cache_entry         | github_cache_entry_repository_id_fkey         | (repository_id) REFERENCES github_repository(id)
+#  github_runner              | github_runner_repository_id_fkey              | (repository_id) REFERENCES github_repository(id)

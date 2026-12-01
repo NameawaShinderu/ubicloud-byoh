@@ -281,9 +281,7 @@ class Vm < Sequel::Model
   end
 
   # Various names in linux, like interface names, are obliged to be
-  # short, so truncate the ubid. This does introduce the spectre of
-  # collisions.  When the time comes, we'll have to ensure it doesn't
-  # happen on a single host, pushing into the allocation process.
+  # short, so truncate the ubid.
   def self.ubid_to_name(id)
     id.to_s[0..7]
   end
@@ -333,6 +331,14 @@ class Vm < Sequel::Model
     return true if maintenance_window_start_at.nil?
     offset = Time.now.utc.hour - maintenance_window_start_at
     (offset % 24) < MAINTENANCE_DURATION_IN_HOURS
+  end
+
+  def observe_provisioned(provider)
+    allocation = allocated_at - created_at
+    provisioning = provisioned_at - allocated_at
+    runner = [Config.github_runner_service_project_id, Config.vm_pool_project_id].include?(project_id)
+    ControlPlaneMetrics.observe_vm_provision(provider:, arch:, family: vm_host&.family || "", runner:, allocation:, provisioning:)
+    {duration: provisioning.round(3), allocation_duration: allocation.round(3)}
   end
 
   def validate
@@ -410,7 +416,11 @@ end
 #  vm_pkey                             | PRIMARY KEY btree (id)
 #  vm_ephemeral_net6_key               | UNIQUE btree (ephemeral_net6)
 #  vm_project_id_location_id_name_uidx | UNIQUE btree (project_id, location_id, name)
+#  vm_vm_host_id_inhost_name_uidx      | UNIQUE btree (vm_host_id, ((((get_byte(uuid_send(id), 0) << 22) | (get_byte(uuid_send(id), 1) << 14)) | (get_byte(uuid_send(id), 2) << 6)) | (get_byte(uuid_send(id), 3) >> 2)))
+#  vm_location_id_index                | btree (location_id)
 #  vm_pool_id_index                    | btree (pool_id) WHERE pool_id IS NOT NULL
+#  vm_vm_host_id_index                 | btree (vm_host_id)
+#  vm_vm_host_slice_id_index           | btree (vm_host_slice_id)
 # Check constraints:
 #  valid_maintenance_windows_start_at | (maintenance_window_start_at >= 0 AND maintenance_window_start_at <= 23)
 #  vm_ip4_exposure_check              | (ip4_exposure = ANY (ARRAY['internet'::text, 'internal'::text]))

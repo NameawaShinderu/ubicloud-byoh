@@ -404,18 +404,53 @@ PGDATA=/dat/17/data
       expect(Aws::S3::Client).to receive(:new).and_return(s3_client).at_least(:once)
     end
 
-    it "creates bucket" do
-      expect(postgres_timeline).to receive(:location).and_return(instance_double(Location, aws?: true, provider_dispatcher_group_name: "aws", name: "us-east-2", location_credential_aws: instance_double(LocationCredentialAws, credentials: nil))).at_least(:once)
-      s3_client.stub_responses(:create_bucket)
-      expect(s3_client).to receive(:create_bucket).with({bucket: postgres_timeline.ubid, create_bucket_configuration: {tags: Util.aws_tags(postgres_timeline.ubid), location_constraint: "us-east-2"}})
-      postgres_timeline.create_bucket
-    end
+    describe "#create_bucket" do
+      let(:bucket_policy) {
+        {Version: "2012-10-17", Statement: [{
+          Sid: "DenyInsecureTransport",
+          Effect: "Deny",
+          Principal: "*",
+          Action: "s3:*",
+          Resource: ["arn:aws:s3:::#{postgres_timeline.ubid}", "arn:aws:s3:::#{postgres_timeline.ubid}/*"],
+          Condition: {Bool: {"aws:SecureTransport": "false"}},
+        }]}.to_json
+      }
 
-    it "creates bucket in us-east-1" do
-      expect(postgres_timeline).to receive(:location).and_return(instance_double(Location, aws?: true, provider_dispatcher_group_name: "aws", name: "us-east-1", location_credential_aws: instance_double(LocationCredentialAws, credentials: nil))).at_least(:once)
-      s3_client.stub_responses(:create_bucket)
-      expect(s3_client).to receive(:create_bucket).with({bucket: postgres_timeline.ubid, create_bucket_configuration: {tags: Util.aws_tags(postgres_timeline.ubid)}})
-      postgres_timeline.create_bucket
+      before do
+        postgres_timeline.update(location_id: create_aws_location(name: "us-east-2").id)
+      end
+
+      it "creates bucket and denies insecure requests" do
+        expect(s3_client).to receive(:create_bucket).with({bucket: postgres_timeline.ubid, create_bucket_configuration: {tags: Util.aws_tags(postgres_timeline.ubid), location_constraint: "us-east-2"}}).ordered
+        expect(s3_client).to receive(:put_bucket_policy).with(bucket: postgres_timeline.ubid, policy: bucket_policy).ordered
+
+        postgres_timeline.create_bucket
+      end
+
+      it "creates bucket in us-east-1" do
+        postgres_timeline.update(location_id: create_aws_location(name: "us-east-1").id)
+        expect(s3_client).to receive(:create_bucket).with({bucket: postgres_timeline.ubid, create_bucket_configuration: {tags: Util.aws_tags(postgres_timeline.ubid)}}).ordered
+        expect(s3_client).to receive(:put_bucket_policy).with(bucket: postgres_timeline.ubid, policy: bucket_policy).ordered
+
+        postgres_timeline.create_bucket
+      end
+
+      it "retries policy installation after bucket creation succeeds" do
+        s3_client.stub_responses(:create_bucket, [{}, "BucketAlreadyOwnedByYou"])
+        s3_client.stub_responses(:put_bucket_policy, ["AccessDenied", {}])
+        expect(s3_client).to receive(:create_bucket).twice.and_call_original
+        expect(s3_client).to receive(:put_bucket_policy).with(bucket: postgres_timeline.ubid, policy: bucket_policy).twice.and_call_original
+
+        expect { postgres_timeline.create_bucket }.to raise_error(Aws::S3::Errors::AccessDenied)
+        expect { postgres_timeline.create_bucket }.not_to raise_error
+      end
+
+      it "propagates other bucket creation failures" do
+        s3_client.stub_responses(:create_bucket, "BucketAlreadyExists")
+        expect(s3_client).not_to receive(:put_bucket_policy)
+
+        expect { postgres_timeline.create_bucket }.to raise_error(Aws::S3::Errors::BucketAlreadyExists)
+      end
     end
 
     describe "#set_lifecycle_policy" do
@@ -788,5 +823,138 @@ PGDATA=/dat/17/data
     it "is a no-op for metal timelines" do
       expect(postgres_timeline.refresh_blob_storage_policy).to be_nil
     end
+  end
+
+  describe "#latest_completed_backup_lsn" do
+    def sentinel(name, age, size: 392) = instance_double(Minio::Client::Blob, key: "basebackups_005/#{name}_backup_stop_sentinel.json", last_modified: Time.now - age, size:)
+
+    def mock_store(objects, body = :none)
+      create_minio_cluster
+      client = instance_double(Minio::Client)
+      expect(client).to receive(:list_objects).with(postgres_timeline.ubid, "basebackups_005/", delimiter: "/").and_return(objects)
+      expect(client).to receive(:get_object).and_return(body) unless body == :none
+      expect(Minio::Client).to receive(:new).and_return(client)
+    end
+
+    it "reads the start LSN from the newest sentinel" do
+      older = sentinel("base_00000003000000BD00000024", 100)
+      newest = sentinel("base_00000004000000C2000000C6", 0)
+      mock_store([newest, older], '{"LSN":836545544232,"FinishLSN":836545544480,"PgVersion":170000}')
+
+      expect(postgres_timeline.latest_completed_backup_lsn).to eq("C2/C6000028")
+    end
+
+    it "re-lists the bucket rather than reusing a memoized listing" do
+      newest = sentinel("base_00000004000000C2000000C6", 0)
+      create_minio_cluster
+      client = instance_double(Minio::Client)
+      expect(client).to receive(:list_objects).with(postgres_timeline.ubid, "basebackups_005/", delimiter: "/").and_return([], [newest])
+      expect(client).to receive(:get_object).and_return('{"LSN":836545544232}')
+      expect(Minio::Client).to receive(:new).and_return(client)
+
+      expect(postgres_timeline.backups).to eq([])
+
+      expect(postgres_timeline.latest_completed_backup_lsn).to eq("C2/C6000028")
+    end
+
+    it "returns nil when the store holds no backups" do
+      mock_store([])
+
+      expect(postgres_timeline.latest_completed_backup_lsn).to be_nil
+    end
+
+    it "skips a sentinel too large to be one" do
+      mock_store([sentinel("base_00000004000000C2000000C6", 0, size: 64 * 1024 + 1)])
+
+      expect(postgres_timeline.latest_completed_backup_lsn).to be_nil
+    end
+
+    it "skips a listing entry with no size" do
+      mock_store([sentinel("base_00000004000000C2000000C6", 0, size: nil)])
+
+      expect(postgres_timeline.latest_completed_backup_lsn).to be_nil
+    end
+
+    it "returns nil when the object is gone by the time it is read" do
+      mock_store([sentinel("base_00000004000000C2000000C6", 0)], nil)
+
+      expect(postgres_timeline.latest_completed_backup_lsn).to be_nil
+    end
+
+    it "returns nil when the sentinel body is null" do
+      mock_store([sentinel("base_00000004000000C2000000C6", 0)], "null")
+
+      expect(postgres_timeline.latest_completed_backup_lsn).to be_nil
+    end
+
+    it "returns nil when the newest sentinel carries no start LSN" do
+      mock_store([sentinel("base_00000004000000C2000000C6", 0)], '{"FinishLSN":836545544480}')
+
+      expect(postgres_timeline.latest_completed_backup_lsn).to be_nil
+    end
+
+    it "returns nil when the start LSN is not an integer" do
+      mock_store([sentinel("base_00000004000000C2000000C6", 0)], '{"LSN":"x"}')
+
+      expect(postgres_timeline.latest_completed_backup_lsn).to be_nil
+    end
+
+    it "returns nil when the start LSN is negative" do
+      mock_store([sentinel("base_00000004000000C2000000C6", 0)], '{"LSN":-1}')
+
+      expect(postgres_timeline.latest_completed_backup_lsn).to be_nil
+    end
+
+    it "returns nil when the start LSN is past the largest pg_lsn" do
+      mock_store([sentinel("base_00000004000000C2000000C6", 0)], '{"LSN":18446744073709551616}')
+
+      expect(postgres_timeline.latest_completed_backup_lsn).to be_nil
+    end
+
+    it "logs and returns nil when the read fails" do
+      create_minio_cluster
+      client = instance_double(Minio::Client)
+      expect(client).to receive(:list_objects).and_return([sentinel("base_00000004000000C2000000C6", 0)])
+      expect(client).to receive(:get_object).and_raise(RuntimeError.new("AccessDenied"))
+      expect(Minio::Client).to receive(:new).and_return(client)
+      expect(Clog).to receive(:emit).with("Could not read the wal-g backup sentinel", anything).and_call_original
+
+      expect(postgres_timeline.latest_completed_backup_lsn).to be_nil
+    end
+  end
+
+  it "reads an object body" do
+    create_minio_cluster
+    minio_client = instance_double(Minio::Client)
+    expect(minio_client).to receive(:get_object).with(postgres_timeline.ubid, "basebackups_005/x_backup_stop_sentinel.json").and_return("{}")
+    expect(Minio::Client).to receive(:new).and_return(minio_client)
+
+    expect(postgres_timeline.get_object("basebackups_005/x_backup_stop_sentinel.json")).to eq("{}")
+  end
+
+  it "reads an object body with the timeline's own user for AWS regions" do
+    postgres_timeline.update(location_id: create_aws_location.id)
+
+    s3_client = Aws::S3::Client.new(stub_responses: true)
+    s3_client.stub_responses(:get_object, {body: "{}"})
+    expect(Aws::S3::Client).to receive(:new) { |args|
+      expect(args[:credentials].access_key_id).to eq("dummy-access-key")
+      s3_client
+    }
+
+    expect(postgres_timeline.get_object("basebackups_005/x_backup_stop_sentinel.json")).to eq("{}")
+  end
+
+  it "falls back to the location credential when the timeline has no user" do
+    postgres_timeline.update(location_id: create_aws_location.id, access_key: nil, secret_key: nil)
+
+    s3_client = Aws::S3::Client.new(stub_responses: true)
+    s3_client.stub_responses(:get_object, {body: "{}"})
+    expect(Aws::S3::Client).to receive(:new) { |args|
+      expect(args[:credentials].access_key_id).to eq("aws-access-key")
+      s3_client
+    }
+
+    expect(postgres_timeline.get_object("basebackups_005/x_backup_stop_sentinel.json")).to eq("{}")
   end
 end

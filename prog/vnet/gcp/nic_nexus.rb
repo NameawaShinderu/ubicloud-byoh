@@ -4,10 +4,11 @@ class Prog::Vnet::Gcp::NicNexus < Prog::Base
   include GcpLro
 
   subject_is :nic
+  frame_reader :use_eip
   frame_accessor :gcp_address_name
 
   label def start
-    register_deadline("wait", 5 * 60)
+    register_deadline("wait", 5 * 60, message: "finish setup")
 
     # Record which VPC and subnet this NIC belongs to. The VPC is per (project, location)
     # and the subnet maps 1:1 to an Ubicloud PrivateSubnet. Firewall rules and tag bindings
@@ -19,6 +20,7 @@ class Prog::Vnet::Gcp::NicNexus < Prog::Base
       subnet_name: "ubicloud-#{ps.ubid}",
     )
 
+    hop_wait if use_eip == false
     hop_allocate_static_ip
   end
 
@@ -79,12 +81,14 @@ class Prog::Vnet::Gcp::NicNexus < Prog::Base
   label def destroy
     decr_destroy
 
-    begin
-      op = addresses_client.delete(project: gcp_project_id, region: gcp_region, address: "ubicloud-#{nic.name}")
-      save_gcp_op("release_ip", op_name: op.name, scope: "region", scope_value: gcp_region)
-      hop_wait_release_ip
-    rescue Google::Cloud::NotFoundError
-      nil
+    unless use_eip == false
+      begin
+        op = addresses_client.delete(project: gcp_project_id, region: gcp_region, address: "ubicloud-#{nic.name}")
+        save_gcp_op("release_ip", op_name: op.name, scope: "region", scope_value: gcp_region)
+        hop_wait_release_ip
+      rescue Google::Cloud::NotFoundError
+        nil
+      end
     end
 
     hop_finalize_destroy

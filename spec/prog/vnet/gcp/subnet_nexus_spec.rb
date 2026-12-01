@@ -50,6 +50,51 @@ RSpec.describe Prog::Vnet::Gcp::SubnetNexus do
     )
   end
 
+  describe ".assemble_management" do
+    let(:service_project) { Project.create(name: "pg-service") }
+
+    before { allow(Config).to receive(:postgres_service_project_id).and_return(service_project.id) }
+
+    it "creates the location's management subnet and its strand" do
+      st = described_class.assemble_management(location.id)
+
+      expect(st.prog).to eq("Vnet::Gcp::SubnetNexus")
+      expect(st.label).to eq("start")
+      mgmt_ps = st.subject
+      expect(mgmt_ps.gcp_management?).to be true
+      expect(mgmt_ps.location_id).to eq(location.id)
+      expect(mgmt_ps.net4.to_s).to eq("100.64.32.0/19")
+      expect(mgmt_ps.net6.to_s).to end_with("::/64")
+      expect(mgmt_ps.firewalls).to be_empty
+    end
+
+    it "takes the management range from gcp_postgres_mgmt_net4" do
+      expect(Config).to receive(:gcp_postgres_mgmt_net4).and_return("100.127.0.0/20")
+
+      expect(described_class.assemble_management(location.id).subject.net4.to_s).to eq("100.127.0.0/20")
+    end
+
+    it "returns the existing strand when the management subnet exists" do
+      st = described_class.assemble_management(location.id)
+
+      expect(described_class.assemble_management(location.id).id).to eq(st.id)
+      expect(PrivateSubnet.where(project_id: service_project.id, location_id: location.id).count).to eq(1)
+    end
+
+    it "fails for a location that is not on GCP" do
+      expect { described_class.assemble_management(Location::HETZNER_FSN1_ID) }.to raise_error(RuntimeError, "No existing GCP location")
+    end
+
+    it "fails for a location that does not exist" do
+      expect { described_class.assemble_management(Location.generate_uuid) }.to raise_error(RuntimeError, "No existing GCP location")
+    end
+
+    it "fails without the Postgres service project" do
+      allow(Config).to receive(:postgres_service_project_id).and_return(Project.generate_uuid)
+      expect { described_class.assemble_management(location.id) }.to raise_error(RuntimeError, "No existing Postgres service project")
+    end
+  end
+
   describe "#start" do
     it "creates a GcpVpc via VpcNexus.assemble when none exists, links it, fires VPC sem, and hops to wait_vpc_ready" do
       DB[:private_subnet_gcp_vpc].where(private_subnet_id: ps.id).delete
@@ -122,6 +167,18 @@ RSpec.describe Prog::Vnet::Gcp::SubnetNexus do
       expect(DB[:private_subnet_gcp_vpc].where(private_subnet_id: ps.id).get(:gcp_vpc_id)).to eq(gcp_vpc.id)
     end
 
+    it "gives the management subnet a dedicated VPC even when the project uses shared VPCs" do
+      allow(Config).to receive(:postgres_service_project_id).and_return(project.id)
+      nx.private_subnet.update(name: PrivateSubnet::GCP_MANAGEMENT_SUBNET_NAME)
+      DB[:private_subnet_gcp_vpc].where(private_subnet_id: ps.id).delete
+
+      expect { nx.start }.to hop("wait_vpc_ready")
+      new_vpc = GcpVpc[DB[:private_subnet_gcp_vpc].where(private_subnet_id: ps.id).get(:gcp_vpc_id)]
+      expect(new_vpc.id).not_to eq(gcp_vpc.id)
+      expect(new_vpc.dedicated_for_subnet_id).to eq(ps.id)
+      expect(new_vpc.is_management).to be(true)
+    end
+
     context "when project.gcp_dedicated_subnet_vpcs is true" do
       before { project.update(gcp_dedicated_subnet_vpcs: true) }
 
@@ -136,6 +193,7 @@ RSpec.describe Prog::Vnet::Gcp::SubnetNexus do
         new_vpc = GcpVpc[linked_id]
         expect(new_vpc.dedicated_for_subnet_id).to eq(ps.id)
         expect(new_vpc.name).to eq("ubicloud-vpc-#{ps.ubid}")
+        expect(new_vpc.is_management).to be(false)
         expect(new_vpc.update_firewall_rules_set?).to be(true)
       end
     end
@@ -179,6 +237,17 @@ RSpec.describe Prog::Vnet::Gcp::SubnetNexus do
 
       expect { nx.create_subnet }.to hop("wait_create_subnet")
       expect(st.stack.first.dig("create_subnet", "name")).to eq("op-subnet-123")
+    end
+
+    it "creates the management subnet without Private Google Access" do
+      allow(Config).to receive(:postgres_service_project_id).and_return(project.id)
+      nx.private_subnet.update(name: PrivateSubnet::GCP_MANAGEMENT_SUBNET_NAME)
+      expect(subnetworks_client).to receive(:insert) do |args|
+        expect(args[:subnetwork_resource].private_ip_google_access).to be(false)
+        instance_double(Gapic::GenericLRO::Operation, name: "op-subnet-mgmt")
+      end
+
+      expect { nx.create_subnet }.to hop("wait_create_subnet")
     end
   end
 
@@ -233,6 +302,14 @@ RSpec.describe Prog::Vnet::Gcp::SubnetNexus do
     before do
       allow(nx.send(:credential)).to receive(:crm_client).and_return(crm_client)
       stub_fetch_all_via_list(crm_client)
+    end
+
+    it "creates no tag resources or allow rules for the management subnet" do
+      allow(Config).to receive(:postgres_service_project_id).and_return(project.id)
+      nx.private_subnet.update(name: PrivateSubnet::GCP_MANAGEMENT_SUBNET_NAME)
+      expect(crm_client).not_to receive(:create_tag_key)
+
+      expect { nx.create_tag_resources }.to hop("wait")
     end
 
     it "creates tag key and tag value, stores in frame, and hops to create_subnet_allow_rules" do
@@ -330,6 +407,16 @@ RSpec.describe Prog::Vnet::Gcp::SubnetNexus do
 
     before do
       refresh_frame(nx, new_values: {"subnet_tag_value_name" => subnet_tag_value_name})
+    end
+
+    it "creates no allow rule for the GitHub runner subnet, so its VMs cannot reach each other" do
+      nx.private_subnet.update(name: PrivateSubnet::GCP_GITHUB_RUNNER_SUBNET_NAME, firewall_priority: nil)
+      expect(Config).to receive(:github_runner_service_project_id).and_return(ps.project_id)
+      expect(nfp_client).not_to receive(:get_rule)
+      expect(nfp_client).not_to receive(:add_rule)
+
+      expect { nx.create_subnet_allow_rules }.to hop("wait")
+      expect(ps.reload.firewall_priority).to be_nil
     end
 
     it "creates IPv4+IPv6 tag-based egress allow rules (fire-and-forget)" do
@@ -734,6 +821,70 @@ RSpec.describe Prog::Vnet::Gcp::SubnetNexus do
       expect(subnetworks_client).to receive(:delete).and_return(delete_op)
 
       expect { nx.destroy }.to hop("wait_delete_subnet")
+    end
+
+    describe "with VPC peerings" do
+      let(:waiting_msg) { "Cannot destroy subnet with VPC peerings, waiting for them to be destroyed" }
+
+      before { gcp_vpc.update(dedicated_for_subnet_id: ps.id) }
+
+      def peering(network, subnet = ps)
+        Prog::Vnet::VpcPeeringNexus.assemble(subnet, peer_account_id: "customer-project", peer_vpc_id: "projects/customer-project/global/networks/#{network}").subject
+      end
+
+      def semaphore_names(model)
+        Semaphore.where(strand_id: model.id).select_order_map(:name)
+      end
+
+      it "sets destroy on its VPC peerings once and naps until they are gone" do
+        vp = peering("customer-vpc")
+        other_ps = Prog::Vnet::SubnetNexus.assemble(project.id, name: "other-ps", location_id: location.id).subject
+        Prog::Vnet::Gcp::VpcNexus.assemble(project.id, location.id, dedicated_for_subnet_id: other_ps.id).subject.add_private_subnet(other_ps)
+        other_vp = peering("customer-vpc", other_ps)
+        expect(Clog).to receive(:emit).with(waiting_msg, instance_of(PrivateSubnet)).twice.and_call_original
+
+        expect { nx.destroy }.to nap(5)
+          .and change { semaphore_names(vp) }.from([]).to(["destroy"])
+        expect { nx.destroy }.to nap(5)
+          .and not_change { semaphore_names(vp) }
+        expect(frame_value(nx, "deadline_at")).to be_nil
+
+        vp.destroy
+        expect(nfp_client).to receive(:get_rule).twice.and_raise(Google::Cloud::NotFoundError.new("not found"))
+        expect(subnetworks_client).to receive(:delete)
+          .with(project: "test-gcp-project", region: "us-central1", subnetwork: "ubicloud-#{ps.ubid}")
+          .and_return(instance_double(Gapic::GenericLRO::Operation, name: "op-delete-subnet"))
+        expect { nx.destroy }.to hop("wait_delete_subnet")
+        expect(semaphore_names(other_vp)).to eq []
+      end
+
+      it "does not set destroy on a VPC peering already being destroyed" do
+        destroying = peering("customer-vpc")
+        destroying.incr_destroying
+        vp = peering("other-vpc")
+        expect(Clog).to receive(:emit).with(waiting_msg, instance_of(PrivateSubnet)).and_call_original
+
+        expect { nx.destroy }.to nap(5)
+          .and change { semaphore_names(vp) }.from([]).to(["destroy"])
+        expect(semaphore_names(destroying)).to eq ["destroying"]
+      end
+
+      it "reaches the peerings from a destroy request and keeps it set while it waits" do
+        vp = peering("customer-vpc")
+        st.update(label: "wait")
+        ps.incr_destroy
+        expect(Clog).to receive(:emit).with("hopped", {strand_hopped: hash_including(from: "Vnet::Gcp::SubnetNexus.wait", to: "Vnet::Gcp::SubnetNexus.destroy")}).and_call_original
+        expect(Clog).to receive(:emit).with(waiting_msg, instance_of(PrivateSubnet)).twice.and_call_original
+
+        expect(st.run).to be_a(Prog::Base::Hop)
+        2.times do
+          expect(st.run).to be_a(Prog::Base::Nap)
+          expect(st.label).to eq "destroy"
+          expect(semaphore_names(ps)).to eq %w[destroy destroying]
+        end
+        expect(semaphore_names(vp)).to eq ["destroy"]
+        expect(semaphore_names(gcp_vpc)).to eq []
+      end
     end
   end
 

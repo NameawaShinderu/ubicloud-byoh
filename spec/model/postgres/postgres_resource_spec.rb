@@ -253,6 +253,205 @@ RSpec.describe PostgresResource do
     end
   end
 
+  it "requests no management NIC on metal" do
+    expect(postgres_resource.ensure_management_subnet).to be_nil
+    expect(postgres_resource.use_separate_management_nic?).to be false
+    expect(postgres_resource.management_nic_use_eip?).to be true
+  end
+
+  context "with a GCP location" do
+    let(:gcp_location) { Location[name: "gcp-us-central1"] }
+    let(:service_project) { Project.create(name: "pg-service-project") }
+    let(:gcp_resource) {
+      described_class.create(
+        name: "pg-gcp", superuser_password: "dummy-password", ha_type: "none",
+        target_version: "17", location_id: gcp_location.id, project_id: project.id,
+        user_config: {}, pgbouncer_user_config: {}, target_vm_size: "c4a-standard-lssd-4",
+        target_storage_size_gib: 64,
+      )
+    }
+
+    def create_management_subnet(label: "wait")
+      ps = PrivateSubnet.create(name: PrivateSubnet::GCP_MANAGEMENT_SUBNET_NAME, project_id: service_project.id,
+        location_id: gcp_location.id, net4: "100.64.0.0/20", net6: "fd1b:9793:dcef:cd0e::/64")
+      Strand.create_with_id(ps, prog: "Vnet::Gcp::SubnetNexus", label:)
+      ps
+    end
+
+    def create_gcp_server(name, private_subnet_id: nil)
+      vm = Prog::Vm::Nexus.assemble_with_sshable(project.id, name:, location_id: gcp_location.id, private_subnet_id:,
+        unix_user: "ubi", boot_image: "ubuntu-jammy", size: "c4a-standard-lssd-4", arch: "arm64").subject
+      PostgresServer.create(timeline: create_postgres_timeline(location_id: gcp_location.id), resource_id: gcp_resource.id,
+        vm_id: vm.id, synchronization_status: "ready", timeline_access: "push", version: "17")
+      vm
+    end
+
+    def add_management_nic(vm, mgmt_subnet)
+      Prog::Vnet::NicNexus.assemble(mgmt_subnet.id, name: "#{vm.name}-mgmt-nic", is_management: true).subject.update(vm_id: vm.id)
+    end
+
+    before do
+      allow(Config).to receive(:postgres_service_project_id).and_return(service_project.id)
+    end
+
+    describe "#use_separate_management_nic?" do
+      it "is true with the Config or the project flag once the management subnet is ready" do
+        create_management_subnet
+        expect(gcp_resource.use_separate_management_nic?).to be false
+
+        allow(Config).to receive(:gcp_postgres_dual_nic).and_return(true)
+        expect(gcp_resource.use_separate_management_nic?).to be true
+
+        allow(Config).to receive(:gcp_postgres_dual_nic).and_return(false)
+        gcp_resource.project.set_ff_postgres_gcp_dual_nic(true)
+        expect(gcp_resource.use_separate_management_nic?).to be true
+      end
+
+      it "is true with the use_dual_nic semaphore once the management subnet is ready" do
+        create_management_subnet
+        Strand.create_with_id(gcp_resource, prog: "Postgres::PostgresResourceNexus", label: "wait")
+        expect(gcp_resource.use_separate_management_nic?).to be false
+
+        gcp_resource.incr_use_dual_nic
+        expect(gcp_resource.reload.use_separate_management_nic?).to be true
+      end
+
+      it "is false while the management subnet is missing or not ready" do
+        project.set_ff_postgres_gcp_dual_nic(true)
+        expect(gcp_resource.use_separate_management_nic?).to be false
+
+        create_management_subnet(label: "create_subnet")
+        expect(gcp_resource.use_separate_management_nic?).to be false
+      end
+
+      it "stays true once a server has a management NIC, also with the flag off" do
+        mgmt_subnet = create_management_subnet
+        vm = create_gcp_server("pg-gcp-vm1")
+        expect(gcp_resource.use_separate_management_nic?).to be false
+
+        add_management_nic(vm, mgmt_subnet)
+        mgmt_subnet.strand.update(label: "update_firewall_rules")
+        expect(gcp_resource.use_separate_management_nic?).to be true
+      end
+    end
+
+    describe "#ensure_management_subnet" do
+      it "creates the management subnet of the location once, only under the flag" do
+        gcp_resource.ensure_management_subnet
+        expect(PrivateSubnet.gcp_management_subnet(gcp_location)).to be_nil
+
+        gcp_resource.project.set_ff_postgres_gcp_dual_nic(true)
+        gcp_resource.ensure_management_subnet
+        mgmt_subnet = PrivateSubnet.gcp_management_subnet(gcp_location)
+        expect(mgmt_subnet.strand.prog).to eq("Vnet::Gcp::SubnetNexus")
+        expect(mgmt_subnet.strand.label).to eq("start")
+
+        gcp_resource.ensure_management_subnet
+        expect(PrivateSubnet.where(name: PrivateSubnet::GCP_MANAGEMENT_SUBNET_NAME).select_map(:id)).to eq([mgmt_subnet.id])
+      end
+
+      it "creates the management subnet of the location under the use_dual_nic semaphore" do
+        Strand.create_with_id(gcp_resource, prog: "Postgres::PostgresResourceNexus", label: "wait")
+        gcp_resource.incr_use_dual_nic
+        gcp_resource.ensure_management_subnet
+        expect(PrivateSubnet.gcp_management_subnet(gcp_location).strand.label).to eq("start")
+      end
+    end
+
+    describe "#mgmt_ssh_via_user_security_group?" do
+      let(:ssh_rules) { gcp_resource.internal_firewall_rules.select { it[:port_range].to_range.cover?(22) } }
+
+      before do
+        allow(Config).to receive(:control_plane_outbound_cidrs).and_return(["1.2.3.4/32"])
+        gcp_subnet = PrivateSubnet.create(name: "pg-gcp-subnet", project_id: project.id, location_id: gcp_location.id,
+          net4: "172.0.4.0/26", net6: "fdfa:b5aa:14a3:4a41::/64")
+        gcp_resource.update(private_subnet_id: gcp_subnet.id)
+        create_management_subnet
+      end
+
+      it "keeps port 22 in the internal firewall of a single-NIC resource" do
+        expect(gcp_resource.mgmt_ssh_via_user_security_group?).to be true
+        expect(ssh_rules.map { it[:cidr] }).to eq(["1.2.3.4/32"])
+      end
+
+      it "leaves port 22 out of the internal firewall of a new dual-NIC resource" do
+        gcp_resource.project.set_ff_postgres_gcp_dual_nic(true)
+        expect(gcp_resource.mgmt_ssh_via_user_security_group?).to be false
+        expect(ssh_rules).to be_empty
+      end
+
+      it "keeps port 22 while a server of a dual-NIC resource has no management NIC" do
+        add_management_nic(create_gcp_server("pg-gcp-vm1"), PrivateSubnet.gcp_management_subnet(gcp_location))
+        expect(gcp_resource.mgmt_ssh_via_user_security_group?).to be false
+
+        create_gcp_server("pg-gcp-vm2")
+        expect(gcp_resource.reload.mgmt_ssh_via_user_security_group?).to be true
+      end
+    end
+
+    describe "#remove_unneeded_internal_ssh_rules" do
+      let(:firewall) { Firewall.create(name: "#{gcp_resource.ubid}-internal-firewall", location: gcp_location, project: service_project) }
+      let(:mgmt_subnet) { create_management_subnet }
+      let(:gcp_subnet) {
+        PrivateSubnet.create(name: "pg-gcp-subnet", project_id: project.id, location_id: gcp_location.id,
+          net4: "172.0.4.0/26", net6: "fdfa:b5aa:14a3:4a41::/64")
+      }
+      let(:gcp_vpc) {
+        vpc = GcpVpc.create(project_id: project.id, location_id: gcp_location.id, name: "ubicloud-vpc")
+        Strand.create_with_id(vpc, prog: "Vnet::Gcp::VpcNexus", label: "wait")
+        DB[:private_subnet_gcp_vpc].insert(private_subnet_id: gcp_subnet.id, gcp_vpc_id: vpc.id)
+        vpc
+      }
+      let(:ssh_cidrs) { firewall.reload.firewall_rules.select { it.port_range.to_range.cover?(22) }.map { it.cidr.to_s } }
+      let(:update_semaphores) { Semaphore.where(name: "update_firewall_rules") }
+
+      def create_attached_server(name, with_mgmt_nic:)
+        vm = create_gcp_server(name, private_subnet_id: gcp_subnet.id)
+        add_management_nic(vm, mgmt_subnet) if with_mgmt_nic
+        vm.add_vm_firewall(firewall)
+        vm
+      end
+
+      before do
+        allow(Config).to receive(:control_plane_outbound_cidrs).and_return(["1.2.3.4/32"])
+        gcp_vpc
+        gcp_resource.update(private_subnet_id: gcp_subnet.id)
+        firewall.replace_firewall_rules(gcp_resource.internal_firewall_rules)
+      end
+
+      it "keeps port 22 while a server has no management NIC" do
+        create_attached_server("pg-gcp-vm1", with_mgmt_nic: true)
+        create_attached_server("pg-gcp-vm2", with_mgmt_nic: false)
+        update_semaphores.delete
+
+        gcp_resource.remove_unneeded_internal_ssh_rules
+        expect(ssh_cidrs).to eq(["1.2.3.4/32"])
+        expect(update_semaphores.count).to eq(0)
+      end
+
+      it "removes port 22 and updates the VPC and the VMs once every server has a management NIC" do
+        vm = create_attached_server("pg-gcp-vm1", with_mgmt_nic: true)
+        update_semaphores.delete
+
+        gcp_resource.remove_unneeded_internal_ssh_rules
+        expect(ssh_cidrs).to be_empty
+        expect(firewall.firewall_rules.map { it.port_range.begin }.uniq.sort).to eq([5432, 6432])
+        expect(update_semaphores.select_map(:strand_id)).to contain_exactly(vm.id, gcp_vpc.id)
+
+        gcp_resource.remove_unneeded_internal_ssh_rules
+        expect(update_semaphores.count).to eq(2)
+      end
+    end
+
+    describe "#management_nic_use_eip?" do
+      it "is false with the IPv6 SSH flag" do
+        expect(gcp_resource.management_nic_use_eip?).to be true
+        gcp_resource.project.set_ff_postgres_gcp_ssh_ipv6(true)
+        expect(gcp_resource.management_nic_use_eip?).to be false
+      end
+    end
+  end
+
   it "client_ca_certificates is nil while either client_root_cert_1 or client_root_cert_2 also nil" do
     postgres_resource.update(client_root_cert_1: "1", client_root_cert_2: "2")
     expect(postgres_resource.client_ca_certificates).not_to be_nil
@@ -784,13 +983,6 @@ RSpec.describe PostgresResource do
     end
   end
 
-  describe ".default_version" do
-    it "returns the default version, which the standard flavor must offer" do
-      expect(Option::POSTGRES_VERSION_OPTIONS[PostgresResource::Flavor::STANDARD]).to include(PostgresResource::DEFAULT_VERSION)
-      expect(described_class.default_version).to eq(PostgresResource::DEFAULT_VERSION)
-    end
-  end
-
   describe "#boot_image" do
     it "returns the metal image for the image family" do
       expect(postgres_resource.boot_image("16", "x64", "ubuntu-2204")).to eq("postgres-ubuntu-2204")
@@ -1055,6 +1247,21 @@ RSpec.describe PostgresResource do
       expect(postgres_resource.display_state).to eq("unavailable")
     end
 
+    it "returns 'unavailable' when representative server's strand label is 'lockout'" do
+      create_representative_server(strand_label: "lockout")
+      expect(postgres_resource.display_state).to eq("unavailable")
+    end
+
+    it "returns 'unavailable' when representative server's strand label is 'wait_lockout_attempt'" do
+      create_representative_server(strand_label: "wait_lockout_attempt")
+      expect(postgres_resource.display_state).to eq("unavailable")
+    end
+
+    it "returns 'unavailable' when representative server's strand label is 'wait_locked_out'" do
+      create_representative_server(strand_label: "wait_locked_out")
+      expect(postgres_resource.display_state).to eq("unavailable")
+    end
+
     it "returns 'restoring_backup' when representative server's strand label is 'initialize_database_from_backup'" do
       create_representative_server(strand_label: "initialize_database_from_backup")
       expect(postgres_resource.display_state).to eq("restoring_backup")
@@ -1083,12 +1290,6 @@ RSpec.describe PostgresResource do
 
     it "returns 'running' when strand label is 'wait' and has no children" do
       create_representative_server(strand_label: "wait")
-      expect(postgres_resource.display_state).to eq("running")
-    end
-
-    it "returns 'running' while waiting for a public certificate renewal" do
-      create_representative_server(strand_label: "wait")
-      postgres_resource.strand.update(label: "wait_refresh_public_cert")
       expect(postgres_resource.display_state).to eq("running")
     end
 
@@ -1315,6 +1516,13 @@ RSpec.describe PostgresResource do
           expect(postgres_resource.check_all_dns_records).to eq []
         end
 
+        it "resolves A records but no private AAAA record for GCP databases" do
+          postgres_resource.update(location_id: Location[name: "gcp-us-central1"].id)
+          expect(checker).to receive(:check).with(:A, postgres_resource.hostname, "10.1.2.3")
+          expect(checker).to receive(:check).with(:A, postgres_resource.private_hostname, postgres_resource.representative_server.vm.private_ipv4_string)
+          expect(postgres_resource.check_all_dns_records).to eq []
+        end
+
         it "does not attempt to resolve AAAA public record for old metal databases lacking one" do
           postgres_resource.update(created_at: Time.utc(2025))
           expect(checker).to receive(:check).with(:A, postgres_resource.hostname, "10.1.2.3")
@@ -1457,12 +1665,12 @@ RSpec.describe PostgresResource do
 
   describe "#can_upgrade?" do
     it "returns true if the postgres resource can be upgraded" do
-      postgres_resource.update(target_version: "16", flavor: PostgresResource::Flavor::STANDARD)
+      postgres_resource.update(target_version: "16")
       expect(postgres_resource.can_upgrade?).to be true
     end
 
     it "returns false if the postgres resource cannot be upgraded" do
-      postgres_resource.update(target_version: PostgresResource::LATEST_VERSION, flavor: PostgresResource::Flavor::STANDARD)
+      postgres_resource.update(target_version: PostgresResource::LATEST_VERSION)
       expect(postgres_resource.can_upgrade?).to be false
     end
   end
@@ -1867,7 +2075,14 @@ RSpec.describe PostgresResource do
       )
     end
 
-    it "tells accounts with access that an unplanned promotion follows an unavailable primary" do
+    it "does not send an email for an unplanned promotion unless enabled" do
+      postgres_resource.send_failover_notification(mode: "unplanned")
+
+      expect(Util).not_to have_received(:send_email)
+    end
+
+    it "tells accounts with access that an unplanned promotion follows an unavailable primary when enabled" do
+      allow(Config).to receive(:postgres_unplanned_failover_notification_enabled).and_return(true)
       postgres_resource.send_failover_notification(mode: "unplanned")
 
       expect(Util).to have_received(:send_email).with(
@@ -2032,33 +2247,33 @@ RSpec.describe PostgresResource do
     it "allows GCP families for GCP locations" do
       family_names = gcp_family_names(project)
 
-      expect(family_names).to include("c4a-standard", "c4a-highmem")
+      expect(family_names).to include("c4a-standard-lssd", "c4a-highmem-lssd")
       expect(family_names).not_to include("standard")
       expect(family_names).not_to include("hobby")
       expect(family_names).not_to include("m8gd")
     end
 
     it "hides a flag-gated GCP family until the project enables it" do
-      expect(gcp_family_names(project)).not_to include("z3-highlssd")
+      expect(gcp_family_names(project)).not_to include("z3-highmem-highlssd")
 
-      project.set_ff_enable_z3_highlssd(true)
-      expect(gcp_family_names(project)).to include("z3-highlssd")
+      project.set_ff_enable_z3_highmem_highlssd(true)
+      expect(gcp_family_names(project)).to include("z3-highmem-highlssd")
     end
 
     it "lets a project opt out of a default-enabled GCP family" do
-      project.set_ff_enable_c4a_standard(false)
+      project.set_ff_enable_c4a_standard_lssd(false)
 
       family_names = gcp_family_names(project)
-      expect(family_names).not_to include("c4a-standard")
-      expect(family_names).to include("c4a-highmem")
+      expect(family_names).not_to include("c4a-standard-lssd")
+      expect(family_names).to include("c4a-highmem-lssd")
     end
 
     it "does not offer a family in a location GCE does not have it in" do
       west3 = Location.create(name: "gcp-europe-west3", provider: "gcp", display_name: "europe-west3", ui_name: "Frankfurt, DE (GCP)", visible: false)
-      project.set_ff_enable_c4d_standard(true)
+      project.set_ff_enable_c4d_standard_lssd(true)
 
-      expect(gcp_family_names(project, location: west3)).not_to include("c4d-standard")
-      expect(gcp_family_names(project)).to include("c4d-standard")
+      expect(gcp_family_names(project, location: west3)).not_to include("c4d-standard-lssd")
+      expect(gcp_family_names(project)).to include("c4d-standard-lssd")
     end
 
     it "allows metal families for metal locations" do
@@ -2076,11 +2291,21 @@ RSpec.describe PostgresResource do
       option_tree, parents = described_class.generate_postgres_options(project, location: [gcp_location])
       allowed_storage = OptionTreeGenerator.generate_allowed_options("storage_size", option_tree, parents)
 
-      c4a_8_options = allowed_storage.select { it["size"] == "c4a-standard-8" }
+      c4a_8_options = allowed_storage.select { it["size"] == "c4a-standard-lssd-8" }
       expect(c4a_8_options.map { it["storage_size"] }).to eq([750])
 
-      c4a_highmem_72_options = allowed_storage.select { it["size"] == "c4a-highmem-72" }
+      c4a_highmem_72_options = allowed_storage.select { it["size"] == "c4a-highmem-lssd-72" }
       expect(c4a_highmem_72_options.map { it["storage_size"] }).to eq([6000])
+    end
+
+    it "offers the two storage rungs of an n2d size" do
+      project.set_ff_enable_n2d_highmem(true)
+      option_tree, parents = described_class.generate_postgres_options(project, location: [gcp_location])
+      allowed_storage = OptionTreeGenerator.generate_allowed_options("storage_size", option_tree, parents)
+
+      n2d_8_options = allowed_storage.select { it["size"] == "n2d-highmem-8" }
+      expect(n2d_8_options.map { it["storage_size"] }).to eq([3000, 6000])
+      expect(allowed_storage.map { it["size"] }).not_to include("n2d-standard-8")
     end
 
     describe "AWS 48xlarge sizes" do
@@ -2143,5 +2368,13 @@ RSpec.describe PostgresResource do
       postgres_resource.setup_log_aggregation
       expect(postgres_resource.parseable_password).to eq("test-parseable-pass")
     end
+  end
+
+  it "without_private_link_service excludes resources that already have one" do
+    postgres_resource.update(private_subnet_id: private_subnet.id)
+    expect(described_class.without_private_link_service.select_map(:id)).to eq [postgres_resource.id]
+
+    PrivateLinkService.create(name: "pl", project_id: project.id, location_id:, private_subnet_id: private_subnet.id, postgres_resource_id: postgres_resource.id)
+    expect(described_class.without_private_link_service).to be_empty
   end
 end

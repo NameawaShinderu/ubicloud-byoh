@@ -48,40 +48,117 @@ RSpec.describe Clover, "github" do
     expect(page.title).to eq("Ubicloud - Active Runners")
   end
 
+  it "redirects to the setup page if the installation cannot run jobs without billing info" do
+    allow(Config).to receive(:stripe_secret_key).and_return("secret_key")
+    installation
+
+    visit "#{project.path}/github"
+
+    expect(page).to have_current_path("#{project.path}/github/setup")
+    expect(page).to have_content("Step 3 of 4")
+
+    project.update(billing_info_id: BillingInfo.create(stripe_id: "cs_1234567890").id)
+    visit "#{project.path}/github"
+
+    expect(page).to have_current_path("#{project.path}/github/#{installation.ubid}/runner")
+    expect(page.title).to eq("Ubicloud - Active Runners")
+  end
+
+  describe "setup" do
+    before do
+      allow(Config).to receive(:stripe_secret_key).and_return("secret_key")
+    end
+
+    it "can install GitHub app and add payment method from project" do
+      visit "#{project.path}/github/setup"
+
+      expect(page.title).to eq("Ubicloud - GitHub Actions Setup")
+      expect(page).to have_content("Step 2 of 4")
+      expect(page).to have_link("Back", href: project.path)
+      within "#desktop-menu" do
+        expect(page).to have_link("GitHub Runners")
+      end
+
+      click_link "Install the Ubicloud GitHub app"
+      expect(page.driver.request.session["login_redirect"]).to eq("/apps/runner-app/installations/new")
+
+      require "octokit"
+      oauth_client = instance_double(Octokit::Client)
+      adhoc_client = instance_double(Octokit::Client)
+      expect(Github).to receive(:oauth_client).and_return(oauth_client)
+      expect(Octokit::Client).to receive(:new).and_return(adhoc_client)
+      expect(oauth_client).to receive(:exchange_code_for_token).with("123123").and_return({access_token: "123"})
+      expect(adhoc_client).to receive(:get).with("/user/installations").and_return({installations: [{id: 345, account: {login: "test-user", type: "User"}}]})
+
+      visit "/set_github_installation_project_id/#{project.ubid}"
+      visit "/github/callback?code=123123&installation_id=345"
+      expect(page).to have_current_path("#{project.path}/github/setup")
+      expect(page).to have_content("Step 3 of 4")
+
+      customers_service = instance_double(Stripe::CustomerService)
+      payment_methods_service = instance_double(Stripe::PaymentMethodService)
+      payment_intents_service = instance_double(Stripe::PaymentIntentService)
+      setup_intents_service = instance_double(Stripe::SetupIntentService)
+      checkout_sessions_service = instance_double(Stripe::Checkout::SessionService)
+      expect(StripeClient).to receive_messages(
+        customers: customers_service,
+        payment_methods: payment_methods_service,
+        payment_intents: payment_intents_service,
+        setup_intents: setup_intents_service,
+        checkout: instance_double(Stripe::CheckoutService, sessions: checkout_sessions_service),
+      )
+
+      # rubocop:disable RSpec/VerifiedDoubles
+      expect(checkout_sessions_service).to receive(:create).and_return(double(Stripe::Checkout::Session, url: "#{project.path}/billing/success?session_id=session_123"))
+      expect(payment_intents_service).to receive(:create).and_return(double(Stripe::PaymentIntent, status: "requires_capture", id: "pi_1234567890"))
+      # rubocop:enable RSpec/VerifiedDoubles
+      expect(checkout_sessions_service).to receive(:retrieve).with("session_123").and_return({"setup_intent" => "st_123456790"})
+      expect(setup_intents_service).to receive(:retrieve).with("st_123456790").and_return({"customer" => "cs_1234567890", "payment_method" => "pm_1234567890"})
+      expect(customers_service).to receive(:retrieve).with("cs_1234567890").and_return({"name" => "ACME Inc.", "address" => {"line1" => "Test Rd", "country" => "NL"}, "metadata" => {"company_name" => "Foo Company Name"}})
+      expect(payment_methods_service).to receive(:retrieve).with("pm_1234567890").and_return(Stripe::StripeObject.construct_from("card" => {"brand" => "visa"}, "billing_details" => {}))
+
+      click_button "Add payment method"
+      expect(page).to have_current_path("#{project.path}/github/setup")
+      expect(page).to have_content("Step 4 of 4")
+      expect(page).to have_flash_notice(/Payment method added successfully/)
+
+      click_link "Go to your runners"
+      expect(page.title).to eq("Ubicloud - Active Runners")
+    end
+
+    it "asks for a project admin to add payment method if user cannot manage billing" do
+      installation
+      AccessControlEntry.dataset.update(action_id: ActionType::NAME_MAP["Project:github"])
+
+      visit "#{project.path}/github/setup"
+
+      expect(page).to have_content("Step 3 of 4")
+      expect(page).to have_no_button("Add payment method")
+      expect(page).to have_content("Ask a project admin to add a payment method.")
+    end
+  end
+
   describe "setting" do
     it "can connect GitHub account" do
       visit "#{project.path}/github"
 
-      click_link "Connect New Account"
+      expect(page).to have_current_path("#{project.path}/github/setup")
+      click_link "Install the Ubicloud GitHub app"
 
       expect(page.status_code).to eq(200)
       expect(page.driver.request.session["login_redirect"]).to eq("/apps/runner-app/installations/new")
     end
 
-    it "can not connect GitHub account if project has no valid payment method" do
+    it "can connect GitHub account before adding payment method" do
       expect(Config).to receive(:stripe_secret_key).and_return("secret_key").at_least(:once)
-
-      visit "#{project.path}/github/create"
-
-      expect(page.status_code).to eq(400)
-      expect(page.title).to eq("Ubicloud - GitHub Runners Integration")
-      expect(page).to have_flash_error("Project doesn't have valid billing information")
-    end
-
-    it "shows new billing info button instead of connect account if project has no valid payment method" do
-      expect(Config).to receive(:stripe_secret_key).and_return("secret_key").at_least(:once)
-      sessions_service = instance_double(Stripe::Checkout::SessionService)
-      allow(StripeClient).to receive(:checkout).and_return(instance_double(Stripe::CheckoutService, sessions: sessions_service))
-
-      # rubocop:disable RSpec/VerifiedDoubles
-      expect(sessions_service).to receive(:create).and_return(double(Stripe::Checkout::Session, url: ""))
-      # rubocop:enable RSpec/VerifiedDoubles
 
       visit "#{project.path}/github"
-      click_button "New Billing Information"
+
+      expect(page).to have_content("Step 2 of 4")
+      click_link "Install the Ubicloud GitHub app"
 
       expect(page.status_code).to eq(200)
-      expect(page.title).to eq("Ubicloud - Project Billing")
+      expect(page.driver.request.session["login_redirect"]).to eq("/apps/runner-app/installations/new")
     end
 
     it "can switch between installations" do
@@ -109,7 +186,7 @@ RSpec.describe Clover, "github" do
       # enable
       visit "#{project.path}/github/#{installation.ubid}/setting"
       within("form#premium_runner_enabled_toggle") do
-        _csrf = find("input[name='_csrf']", visible: false).value
+        _csrf = find_field(name: "_csrf", type: "hidden", visible: :hidden).value
         page.driver.post "#{project.path}/github/#{installation.ubid}/set-premium", {premium_runner_enabled: true, _csrf:}
       end
       expect(page.status_code).to eq(302)
@@ -119,7 +196,7 @@ RSpec.describe Clover, "github" do
       # no change
       visit "#{project.path}/github/#{installation.ubid}/setting"
       within("form#premium_runner_enabled_toggle") do
-        _csrf = find("input[name='_csrf']", visible: false).value
+        _csrf = find_field(name: "_csrf", type: "hidden", visible: :hidden).value
         page.driver.post "#{project.path}/github/#{installation.ubid}/set-premium", {premium_runner_enabled: true, _csrf:}
       end
       expect(page.status_code).to eq(302)
@@ -128,7 +205,7 @@ RSpec.describe Clover, "github" do
       # disable
       visit "#{project.path}/github/#{installation.ubid}/setting"
       within("form#premium_runner_enabled_toggle") do
-        _csrf = find("input[name='_csrf']", visible: false).value
+        _csrf = find_field(name: "_csrf", type: "hidden", visible: :hidden).value
         page.driver.post "#{project.path}/github/#{installation.ubid}/set-premium", {premium_runner_enabled: false, _csrf:}
       end
       expect(page.status_code).to eq(302)
@@ -152,7 +229,7 @@ RSpec.describe Clover, "github" do
       # enable
       visit "#{project.path}/github/#{installation.ubid}/setting"
       within("form#cache_enabled_toggle") do
-        _csrf = find("input[name='_csrf']", visible: false).value
+        _csrf = find_field(name: "_csrf", type: "hidden", visible: :hidden).value
         page.driver.post "#{project.path}/github/#{installation.ubid}/set-cache", {cache_enabled: true, _csrf:}
       end
       expect(page.status_code).to eq(302)
@@ -162,7 +239,7 @@ RSpec.describe Clover, "github" do
       # no change
       visit "#{project.path}/github/#{installation.ubid}/setting"
       within("form#cache_enabled_toggle") do
-        _csrf = find("input[name='_csrf']", visible: false).value
+        _csrf = find_field(name: "_csrf", type: "hidden", visible: :hidden).value
         page.driver.post "#{project.path}/github/#{installation.ubid}/set-cache", {cache_enabled: true, _csrf:}
       end
       expect(page.status_code).to eq(302)
@@ -171,7 +248,7 @@ RSpec.describe Clover, "github" do
       # disable
       visit "#{project.path}/github/#{installation.ubid}/setting"
       within("form#cache_enabled_toggle") do
-        _csrf = find("input[name='_csrf']", visible: false).value
+        _csrf = find_field(name: "_csrf", type: "hidden", visible: :hidden).value
         page.driver.post "#{project.path}/github/#{installation.ubid}/set-cache", {cache_enabled: false, _csrf:}
       end
       expect(page.status_code).to eq(302)
@@ -185,7 +262,7 @@ RSpec.describe Clover, "github" do
       visit "#{project.path}/github/#{installation.ubid}/setting"
 
       within("form#cache_enabled_toggle") do
-        _csrf = find("input[name='_csrf']", visible: false).value
+        _csrf = find_field(name: "_csrf", type: "hidden", visible: :hidden).value
         installation.destroy
         page.driver.post "#{project.path}/github/#{installation.ubid}/set-cache", {cache_enabled: true, _csrf:}
       end
@@ -199,7 +276,7 @@ RSpec.describe Clover, "github" do
       # enable
       visit "#{project.path}/github/#{installation.ubid}/setting"
       within("form#cache_scope_protected_toggle") do
-        _csrf = find("input[name='_csrf']", visible: false).value
+        _csrf = find_field(name: "_csrf", type: "hidden", visible: :hidden).value
         page.driver.post "#{project.path}/github/#{installation.ubid}/set-cache-scope", {cache_scope_protected: true, _csrf:}
       end
       expect(page.status_code).to eq(302)
@@ -209,7 +286,7 @@ RSpec.describe Clover, "github" do
       # no change
       visit "#{project.path}/github/#{installation.ubid}/setting"
       within("form#cache_scope_protected_toggle") do
-        _csrf = find("input[name='_csrf']", visible: false).value
+        _csrf = find_field(name: "_csrf", type: "hidden", visible: :hidden).value
         page.driver.post "#{project.path}/github/#{installation.ubid}/set-cache-scope", {cache_scope_protected: true, _csrf:}
       end
       expect(page.status_code).to eq(302)
@@ -218,7 +295,7 @@ RSpec.describe Clover, "github" do
       # disable
       visit "#{project.path}/github/#{installation.ubid}/setting"
       within("form#cache_scope_protected_toggle") do
-        _csrf = find("input[name='_csrf']", visible: false).value
+        _csrf = find_field(name: "_csrf", type: "hidden", visible: :hidden).value
         page.driver.post "#{project.path}/github/#{installation.ubid}/set-cache-scope", {cache_scope_protected: false, _csrf:}
       end
       expect(page.status_code).to eq(302)
@@ -239,6 +316,20 @@ RSpec.describe Clover, "github" do
       expect(page.status_code).to eq(200)
       expect(page).to have_content "No active runners"
       expect(page).to have_no_content "You’re eligible for an exclusive 50% off premium runners"
+      expect(page).to have_no_css "#spending-cutoff-warning"
+    end
+
+    it "shows warning when project has exceeded its spending cutoff" do
+      project.update(cutoff_at: Time.now)
+      visit "#{project.path}/github/#{installation.ubid}/runner"
+      within("#spending-cutoff-warning") do
+        expect(page).to have_content "This project has exceeded its spending cutoff and cannot create additional runners unless the spending cutoff is increased or removed."
+        expect(page).to have_link "the spending cutoff", href: "#{project.path}/billing#cutoff-alert"
+      end
+
+      project.update(cutoff_at: Time.now - 60 * 60 * 24 * 45)
+      visit "#{project.path}/github/#{installation.ubid}/runner"
+      expect(page).to have_no_css "#spending-cutoff-warning"
     end
 
     it "can list active runners" do
@@ -268,6 +359,7 @@ RSpec.describe Clover, "github" do
       )
       runner_concurrency_limit = Prog::Github::GithubRunnerNexus.assemble(installation, label: "ubicloud-standard-2", repository_name: "my-repo").update(label: "wait_concurrency_limit").subject.update(created_at: now - 3.68 * 60 * 60)
       runner_custom_label_quota = Prog::Github::GithubRunnerNexus.assemble(installation, label: "ubicloud-standard-4", repository_name: "my-repo").update(label: "apply_custom_label_quota").subject.update(created_at: now - 120)
+      runner_allocation_slot = Prog::Github::GithubRunnerNexus.assemble(installation, label: "ubicloud-standard-2", repository_name: "my-repo").update(label: "wait_allocation_slot").subject.update(created_at: now - 60)
 
       [
         [now, "standard-2", 15],
@@ -293,12 +385,13 @@ RSpec.describe Clover, "github" do
         ["my-repo", "#{runner_with_job.ubid}\n4 vCPU\npremium\nx64\nubuntu-24", "test-workflow\ntest-job", "Running for 40s\nStarted in 20s", ""],
         ["my-repo", "#{runner_waiting_job.ubid}\n2 vCPU\nstandard\nx64\nubuntu-24", "Waiting for GitHub to assign a job\nReady for 6m 40s", "", ""],
         ["my-repo", "#{runner_not_created.ubid}\n2 vCPU\nstandard\narm64\nubuntu-24", "Provisioning an ephemeral virtual machine\nWaiting for 38s", "", ""],
+        ["my-repo", "#{runner_allocation_slot.ubid}\n2 vCPU\nstandard\nx64\nubuntu-24", "Queued for provisioning\nWaiting for 1m", "", ""],
         ["my-repo", "#{runner_custom_label_quota.ubid}\n4 vCPU\nstandard\nx64\nubuntu-24", "Checking concurrency quota for custom labels\nWaiting for 2m", "", ""],
         ["my-repo", "#{runner_concurrency_limit.ubid}\n2 vCPU\nstandard\nx64\nubuntu-24", "Reached your concurrency limit\nWaiting for 3h 40m 48s", "", ""],
       ]
       expect(page.all("#current-usages div").map { it.text.split("\n") }).to eq [
         ["Allocated vCPU", "4 vCPU"],
-        ["Requested vCPU", "14 vCPU"],
+        ["Requested vCPU", "16 vCPU"],
         ["Today", "$0.02"],
         ["Last 30 Days", "$1600.02"],
       ]
@@ -392,6 +485,8 @@ RSpec.describe Clover, "github" do
       visit "#{project.path}/github/#{installation.ubid}/runner"
       expect(page.status_code).to eq(200)
       expect(page).to have_content "You've reached your vCPU concurrency limit"
+      expect(page).to have_content "we recommend updating your account email to your company email address"
+      expect(page).to have_link "updating your account email", href: "/account/change-login"
     end
   end
 
@@ -409,7 +504,7 @@ RSpec.describe Clover, "github" do
 
       expect(page.status_code).to eq(200)
       expect(page).to have_content "3 cache entries"
-      expect(page).to have_content "21.4 KB used"
+      expect(page).to have_content "21.4 KB used of 100 GB"
       expect(page).to have_content "created just now"
       expect(page).to have_content "Never used"
       expect(page).to have_content "800 B"
@@ -418,6 +513,17 @@ RSpec.describe Clover, "github" do
       expect(page).to have_content "20.6 KB"
       expect(page).to have_content "created 4 days ago"
       expect(page).to have_content "3 hours ago"
+    end
+
+    it "shows the cache storage limit of each repository" do
+      repository2 = GithubRepository.create(name: "test-user/test-repo2", installation_id: installation.id, extra_cache_storage_gib: 300)
+      create_cache_entry(size: 800)
+      create_cache_entry(size: 900, repository_id: repository2.id)
+
+      visit "#{project.path}/github/#{installation.ubid}/cache"
+
+      expect(page).to have_content "800 B used of 100 GB"
+      expect(page).to have_content "900 B used of 400 GB"
     end
 
     it "can delete a cache entry" do
@@ -491,6 +597,528 @@ RSpec.describe Clover, "github" do
 
       st = Strand.first(prog: "Github::DeleteCacheEntries")
       expect(st).to be_nil
+    end
+  end
+
+  describe "repositories" do
+    let(:repositories_path) { "#{project.path}/github/#{installation.ubid}/repository" }
+
+    def active_tab
+      page.all("nav[aria-label=Tabs] a.text-orange-600").map(&:text)
+    end
+
+    it "shows empty state if the installation has no repositories" do
+      visit "#{project.path}/github/#{installation.ubid}/runner"
+      click_link "Repositories"
+      expect(page).to have_current_path(repositories_path)
+
+      expect(page.status_code).to eq(200)
+      expect(page.title).to eq "Ubicloud - Repositories"
+      expect(active_tab).to eq ["Repositories"]
+      expect(page).to have_content "No Repositories"
+    end
+
+    it "lists repositories for the installation with links to their workflow runs and job metrics" do
+      other_repository = GithubRepository.create(name: "test-user/another-repo", installation_id: installation.id)
+      repository
+      other_installation = GithubInstallation.create(installation_id: 456, name: "other-user", type: "User", project_id: project.id)
+      GithubRepository.create(name: "other-user/other-repo", installation_id: other_installation.id)
+      GithubRepository.create(name: "test-user/no-runner-repo", installation_id: installation.id, last_job_at: GithubRepository::NO_RUNNER_LAST_JOB_CUTOFF - 1)
+
+      visit repositories_path
+      expect(page.all("#repositories tbody tr").map { it[:id] }).to eq ["repository-#{other_repository.ubid}", "repository-#{repository.ubid}"]
+      expect(page.all("#repositories tbody td").map(&:text)).to eq [
+        "test-user/another-repo", "Workflow Runs", "Job Metrics",
+        "test-user/test-repo", "Workflow Runs", "Job Metrics",
+      ]
+
+      within("#repository-#{repository.ubid}") { click_link "Workflow Runs" }
+      expect(page).to have_current_path("#{repositories_path}/#{repository.ubid}/runs")
+      expect(page.title).to eq "Ubicloud - Workflow Runs"
+
+      click_link "Repositories"
+      within("#repository-#{repository.ubid}") { click_link "Job Metrics" }
+      expect(page).to have_current_path("#{repositories_path}/#{repository.ubid}/job-metrics")
+      expect(page.title).to eq "Ubicloud - Job Metrics"
+      expect(active_tab).to eq []
+
+      click_link "Caches"
+      expect(active_tab).to eq ["Caches"]
+    end
+  end
+
+  describe "runs" do
+    let(:runs_path) { "#{project.path}/github/#{installation.ubid}/repository/#{repository.ubid}/runs" }
+
+    def create_active_run(run_id, run_attempt: 1, **)
+      GithubActiveWorkflowRun.create(
+        installation_id: installation.id,
+        repository_id: repository.id,
+        repository_name: repository.name,
+        create_date: Time.now.utc.to_date,
+        run_id:,
+        run_attempt:,
+        event: "push",
+        status: "queued",
+        display_title: "Active #{run_id}-#{run_attempt}",
+        actor_login: "octocat",
+        cache_scope: "main",
+        **,
+      )
+    end
+
+    def create_completed_run(run_id, create_date: Time.now.utc.to_date, run_attempt: 1, **)
+      GithubCompletedWorkflowRun.create_partition(create_date) unless GithubCompletedWorkflowRun.partition_days.include?(create_date)
+      now = Time.now
+      GithubCompletedWorkflowRun.insert(
+        repository_id: repository.id,
+        run_id:,
+        run_attempt:,
+        create_date:,
+        installation_id: installation.id,
+        created_at: now,
+        run_started_at: now,
+        completed_at: now,
+        event: "push",
+        status: "completed",
+        conclusion: "success",
+        display_title: "Completed #{run_id}-#{run_attempt}",
+        actor_login: "octocat",
+        duration: 90,
+        **,
+      )
+    end
+
+    def create_completed_job(job_id, create_date: Time.now.utc.to_date, **)
+      GithubCompletedWorkflowJob.create_partition(create_date) unless GithubCompletedWorkflowJob.partition_days.include?(create_date)
+      now = Time.now
+      GithubCompletedWorkflowJob.insert(
+        repository_id: repository.id,
+        job_id:,
+        workflow_run_create_date: create_date,
+        installation_id: installation.id,
+        runner_id: GithubRunner.generate_uuid,
+        runner_vm_id: Vm.generate_uuid,
+        completed_at: now,
+        run_id: 1005,
+        run_attempt: 2,
+        workflow_name: "CI",
+        job_name: "Completed job #{job_id}",
+        job_created_at: now - 60,
+        job_started_at: now - 50,
+        job_completed_at: now - 5,
+        ready_at: now - 55,
+        status: "completed",
+        conclusion: "failure",
+        label: "ubicloud-standard-4",
+        actual_label: "ubicloud-standard-4",
+        billed_vm_size: "standard-4",
+        vm_family: "standard",
+        duration: 45,
+        **,
+      )
+    end
+
+    def run_ids
+      page.all("#workflow-runs tbody tr").map { it[:id] }
+    end
+
+    it "shows empty state with the searched date range if there are no matching runs" do
+      today = Time.now.utc.to_date
+      create_completed_run(300, create_date: today - 20)
+
+      visit runs_path
+      expect(page.status_code).to eq(200)
+      expect(page.title).to eq "Ubicloud - Workflow Runs"
+      expect(page).to have_content "No workflow runs were created between #{today - 6} and #{today} (UTC)."
+      expect(page).to have_no_css ".auto-refresh"
+
+      click_link "Older Runs"
+      expect(page).to have_current_path("#{runs_path}?date=#{today - 7}")
+      expect(page).to have_content "No workflow runs were created between #{today - 13} and #{today - 7} (UTC)."
+
+      click_link "Older Runs"
+      expect(page).to have_current_path("#{runs_path}?date=#{today - 14}")
+      expect(run_ids).to eq %w[run-300-1]
+      expect(page).to have_link "Older Runs", href: "?date=#{today - 21}"
+
+      visit "#{runs_path}?date=#{today - 36}"
+      expect(page).to have_content "No workflow runs were created between #{today - 42} and #{today - 36} (UTC)."
+      expect(page).to have_no_content "Older Runs"
+
+      visit "#{runs_path}?date=#{today - 100}"
+      expect(page).to have_content "No workflow runs were created between #{today - 42} and #{today - 42} (UTC)."
+      expect(page).to have_no_content "Older Runs"
+    end
+
+    it "shows details of active and completed workflow runs" do
+      now = Time.now
+      create_active_run(1006, created_at: now - 65)
+      create_active_run(1005, run_attempt: 2, status: "in_progress", run_started_at: now - 125, head_branch: "feature", head_repository_full_name: "contributor/test-repo", commit_hash: "a" * 40, commit_message: "Active 1005-2\n\nDetails", event: "pull_request", actor_login: "alice")
+      create_active_run(1004, status: "completed", conclusion: "success", run_started_at: now - 100, completed_at: now - 10, head_branch: "main", head_repository_full_name: repository.name)
+      create_active_run(1003, status: "completed", conclusion: nil, completed_at: now - 10, commit_hash: "b" * 40, commit_message: "")
+      create_completed_run(503, conclusion: "failure", head_branch: "main", commit_hash: "c" * 40, commit_message: "Fix bug\n\nLonger description")
+      create_completed_run(502, conclusion: "action_required", run_started_at: nil, duration: nil)
+      create_completed_run(501, conclusion: "cancelled", commit_hash: "d" * 40)
+
+      visit runs_path
+
+      expect(page.status_code).to eq(200)
+      expect(page).to have_css ".auto-refresh"
+      expect(run_ids).to eq %w[run-1006-1 run-1005-2 run-1004-1 run-1003-1 run-503-1 run-502-1 run-501-1]
+      expect(page).to have_link "Older Runs", href: "?date=#{Time.now.utc.to_date - 7}"
+
+      row = find_by_id("run-1006-1")
+      expect(row).to have_content "Queued"
+      expect(row).to have_content(/Queued for 1m \d+s/)
+      expect(row).to have_content "Created 1 minutes ago"
+      expect(row).to have_no_css "a.font-mono"
+
+      row = find_by_id("run-1005-2")
+      expect(row).to have_content "pull_request by alice"
+      expect(row).to have_link "alice", href: "https://github.com/alice"
+      expect(row).to have_content "In progress"
+      expect(row).to have_content "contributor:feature"
+      expect(row).to have_link "aaaaaaa", href: "https://github.com/contributor/test-repo/commit/#{"a" * 40}"
+      expect(row).to have_no_content "Details"
+      expect(row).to have_content(/Running for 2m \d+s/)
+      expect(row).to have_content "Started 2 minutes ago"
+
+      row = find_by_id("run-1004-1")
+      expect(row).to have_content "Success"
+      expect(row).to have_content "Took 1m 30s"
+      expect(row).to have_no_content "contributor"
+
+      row = find_by_id("run-1003-1")
+      expect(row).to have_content "Completed"
+      expect(row).to have_link "bbbbbbb", href: "https://github.com/#{repository.name}/commit/#{"b" * 40}"
+      expect(row).to have_no_content "Took"
+      expect(row).to have_content "Created just now"
+
+      row = find_by_id("run-503-1")
+      expect(row).to have_content "Failure"
+      expect(row).to have_content "ccccccc Fix bug"
+      expect(row).to have_no_content "Longer description"
+      expect(row).to have_content "Took 1m 30s"
+
+      row = find_by_id("run-502-1")
+      expect(row).to have_content "Action required"
+      expect(row).to have_no_content "Took"
+      expect(row).to have_content "Created just now"
+
+      row = find_by_id("run-501-1")
+      expect(row).to have_content "Cancelled"
+      expect(row).to have_link "ddddddd"
+    end
+
+    it "paginates through active and completed workflow runs" do
+      today = Time.now.utc.to_date
+      (1002..1026).each { create_active_run(it) }
+      create_active_run(1001, run_attempt: 2)
+      create_active_run(1001)
+      (500..529).each { create_completed_run(it) }
+      create_completed_run(400, create_date: today - 10)
+
+      visit runs_path
+      expect(run_ids).to eq((1002..1026).reverse_each.map { "run-#{it}-1" })
+
+      click_link "Older Runs"
+      expect(page).to have_current_path("#{runs_path}?run_id=1001&run_attempt=2")
+      expect(run_ids).to eq(%w[run-1001-2 run-1001-1] + (507..529).reverse_each.map { "run-#{it}-1" })
+
+      click_link "Older Runs"
+      expect(page).to have_current_path("#{runs_path}?run_id=506&run_attempt=1&date=#{today}")
+      expect(run_ids).to eq((500..506).reverse_each.map { "run-#{it}-1" })
+
+      click_link "Older Runs"
+      expect(page).to have_current_path("#{runs_path}?date=#{today - 7}")
+      expect(run_ids).to eq %w[run-400-1]
+      expect(page).to have_link "Older Runs", href: "?date=#{today - 14}"
+      expect(page).to have_no_css ".auto-refresh"
+    end
+
+    describe "job-metrics" do
+      let(:job_metrics_path) { "#{project.path}/github/#{installation.ubid}/repository/#{repository.ubid}/job-metrics" }
+
+      def job_metrics_stats
+        page.all("#job-metrics-stats div").to_h { [it.find("dt").text, it.find("dd").text] }
+      end
+
+      def job_metrics_rows
+        page.all("#job-metrics-workflows tbody tr").map { |tr| tr.all("td").map(&:text) }
+      end
+
+      def job_metrics_bars
+        page.all("#job-metrics-workflows tbody tr").map { |tr| tr.all("rect").drop(1).map { it[:width] } }
+      end
+
+      it "shows empty state if there are no completed jobs in the last 7 days" do
+        create_completed_job(300, create_date: Time.now.utc.to_date - 7)
+
+        visit job_metrics_path
+        expect(page.status_code).to eq(200)
+        expect(page.title).to eq "Ubicloud - Job Metrics"
+        expect(page).to have_content "No job metrics"
+        expect(page).to have_content "No completed jobs are available from the last 7 days."
+        expect(page).to have_no_css "#job-metrics-scope"
+        expect(page).to have_no_css "#job-metrics-stats"
+        expect(page).to have_no_css "#job-metrics-workflows"
+      end
+
+      it "shows metrics for jobs from the last 7 days grouped by workflow" do
+        today = Time.now.utc.to_date
+        create_completed_job(300, create_date: today - 7, duration: 10_000)
+        create_completed_job(301, create_date: today - 6, duration: 30, conclusion: "success")
+        create_completed_job(302, create_date: today - 3, duration: 60, conclusion: "success")
+        create_completed_job(303, duration: 90)
+        create_completed_job(304, duration: 600, conclusion: "success")
+        create_completed_job(305, duration: 3700, workflow_name: "Deploy", conclusion: "success")
+        create_completed_job(306, duration: 45, workflow_name: nil, conclusion: "cancelled")
+
+        visit job_metrics_path
+        expect(page.status_code).to eq(200)
+        expect(page.find_by_id("job-metrics-scope").text).to eq "Metrics for all jobs in the last 7 days, grouped by workflow"
+        expect(job_metrics_stats).to eq(
+          "Jobs" => "6",
+          "Success Rate" => "66.7%",
+          "Workflows" => "3",
+          "Runner Time" => "1h 15m 25s",
+        )
+        expect(job_metrics_rows).to eq [
+          ["Deploy", "1", "100.0%", "1h 1m 40s", "1h 1m 40s", "1h 1m 40s", "1h 1m 40s", "1h 1m 40s", ""],
+          ["CI", "4", "75.0%", "1m", "10m", "10m", "10m", "13m", ""],
+          ["Unnamed workflow", "1", "0.0%", "45s", "45s", "45s", "45s", "45s", ""],
+        ]
+        expect(job_metrics_bars).to eq [
+          ["100.0%", "100.0%"],
+          ["16.22%", "1.62%"],
+          ["1.22%", "1.22%"],
+        ]
+        expect(page).to have_css "#job-metrics-workflows td[title='Median: 1m, p90: 10m']"
+      end
+
+      it "shows metrics for the last 1000 jobs" do
+        today = Time.now.utc.to_date
+        create_completed_job(1, duration: 5000, create_date: today - 1)
+        now = Time.now
+        GithubCompletedWorkflowJob.import(
+          %i[repository_id job_id workflow_run_create_date installation_id runner_id runner_vm_id completed_at run_id run_attempt workflow_name job_name job_created_at job_started_at ready_at status conclusion label actual_label billed_vm_size vm_family duration],
+          (2..1001).map { [repository.id, it, today, installation.id, GithubRunner.generate_uuid, Vm.generate_uuid, now, 1, 1, "CI", "Job #{it}", now, now, now, "completed", "failure", "ubicloud", "ubicloud", "standard-2", "standard", it] },
+        )
+
+        visit job_metrics_path
+        expect(page.find_by_id("job-metrics-scope").text).to eq "Metrics for 1000 recent jobs, grouped by workflow"
+        expect(job_metrics_stats).to include(
+          "Jobs" => "1000",
+          "Success Rate" => "0.0%",
+          "Workflows" => "1",
+        )
+        expect(job_metrics_rows).to eq [["CI", "1000", "0.0%", "8m 21s", "15m 1s", "16m 31s", "16m 41s", "139h 18m 20s", ""]]
+      end
+    end
+
+    describe "run" do
+      let(:run_path_prefix) { "#{project.path}/github/#{installation.ubid}/repository/#{repository.ubid}/run" }
+
+      def create_runner(job_id, **)
+        GithubRunner.create(
+          installation_id: installation.id,
+          repository_id: repository.id,
+          repository_name: repository.name,
+          label: "ubicloud",
+          run_id: 1005,
+          run_attempt: 2,
+          job_id:,
+          job_name: "Runner job #{job_id}",
+          **,
+        )
+      end
+
+      def job_ids
+        page.all("#workflow-jobs tbody tr").map { it[:id] }
+      end
+
+      it "shows details of an active workflow run and its jobs" do
+        now = Time.now
+        today = Time.now.utc.to_date
+        create_active_run(1005, run_attempt: 2, status: "in_progress", run_started_at: now - 125, head_branch: "feature", commit_hash: "a" * 40, commit_message: "Active 1005-2", event: "pull_request", actor_login: "alice")
+        create_runner(30, workflow_name: "CI", status: "in_progress", job_created_at: now - 90, job_started_at: now - 80, label: "ubicloud-arm")
+        create_runner(31, status: "completed", conclusion: "success", job_created_at: now - 90, job_started_at: now - 80, completed_at: now - 20)
+        create_runner(32, status: "queued", job_created_at: now - 70)
+        create_runner(33, status: "queued")
+        create_completed_job(20)
+
+        visit runs_path
+        click_link "Active 1005-2"
+        expect(page).to have_current_path("#{run_path_prefix}/#{today}/1005/2")
+
+        expect(page.status_code).to eq(200)
+        expect(page.title).to eq "Ubicloud - Workflow Run"
+        expect(page).to have_css ".auto-refresh"
+        expect(page).to have_content "In progress"
+        expect(page).to have_content "CI"
+        expect(page).to have_content "pull_request by alice"
+        expect(page).to have_content "Attempt #2"
+        expect(page).to have_content "feature"
+        expect(page).to have_link "aaaaaaa", href: "https://github.com/#{repository.name}/commit/#{"a" * 40}"
+        expect(page).to have_content(/Running for 2m \d+s/)
+        expect(page).to have_link "View on GitHub", href: "https://github.com/#{repository.name}/actions/runs/1005/attempts/2"
+        expect(job_ids).to eq %w[job-30 job-31 job-32 job-33 job-20]
+
+        row = find_by_id("job-30")
+        expect(row).to have_link "Runner job 30", href: "https://github.com/#{repository.name}/actions/runs/1005/job/30"
+        expect(row).to have_content "In progress"
+        expect(row).to have_content "ubicloud-arm"
+        expect(row).to have_content(/Running for 1m \d+s/)
+        expect(row).to have_content "Started 1 minutes ago"
+
+        row = find_by_id("job-31")
+        expect(row).to have_content "Success"
+        expect(row).to have_content "Took 1m"
+        expect(row).to have_content "Started 1 minutes ago"
+
+        row = find_by_id("job-32")
+        expect(row).to have_content "Queued"
+        expect(row).to have_content(/Queued for 1m \d+s/)
+        expect(row).to have_no_content "Started"
+
+        row = find_by_id("job-33")
+        expect(row).to have_content "Queued"
+        expect(row).to have_no_content "Queued for"
+        expect(row).to have_no_content "Started"
+
+        row = find_by_id("job-20")
+        expect(row).to have_link "Completed job 20", href: "#{run_path_prefix}/#{today}/1005/2/20"
+        expect(row).to have_content "Failure"
+        expect(row).to have_content "ubicloud-standard-4"
+        expect(row).to have_content "Took 45s"
+        expect(row).to have_content "Started just now"
+      end
+
+      it "shows details of a completed workflow run and its jobs" do
+        today = Time.now.utc.to_date
+        create_completed_run(1005, create_date: today - 2, run_attempt: 2)
+        create_completed_job(20, create_date: today - 2, conclusion: "success")
+        create_completed_job(21, create_date: today - 2)
+
+        visit "#{runs_path}?date=#{today}"
+        click_link "Completed 1005-2"
+        expect(page).to have_current_path("#{run_path_prefix}/#{today - 2}/1005/2")
+
+        expect(page.status_code).to eq(200)
+        expect(page).to have_no_css ".auto-refresh"
+        expect(page).to have_content "Took 1m 30s"
+        expect(job_ids).to eq %w[job-20 job-21]
+        expect(find_by_id("job-20")).to have_content "Success"
+        expect(find_by_id("job-21")).to have_content "Failure"
+
+        click_link "Completed job 21"
+        expect(page).to have_current_path("#{run_path_prefix}/#{today - 2}/1005/2/21")
+        expect(page.title).to eq "Ubicloud - Workflow Job"
+      end
+
+      it "shows empty state for a workflow run without jobs" do
+        today = Time.now.utc.to_date
+        create_completed_run(1005)
+
+        visit "#{run_path_prefix}/#{today}/1005/1"
+        expect(page.status_code).to eq(200)
+        expect(page).to have_content "Completed 1005-1"
+        expect(page).to have_no_content "Attempt #"
+        expect(page).to have_content "No workflow jobs"
+        expect(page).to have_no_css "#workflow-jobs thead"
+      end
+
+      it "returns 404 for missing workflow run or invalid date" do
+        today = Time.now.utc.to_date
+        create_completed_run(1005)
+
+        visit "#{run_path_prefix}/#{today}/1005/2"
+        expect(page.status_code).to eq(404)
+
+        visit "#{run_path_prefix}/#{today - 1}/1005/1"
+        expect(page.status_code).to eq(404)
+
+        visit "#{run_path_prefix}/2026-02-30/1005/1"
+        expect(page.status_code).to eq(404)
+      end
+
+      describe "job" do
+        it "shows details of a completed job for an active workflow run" do
+          now = Time.now
+          today = Time.now.utc.to_date
+          create_active_run(1005, run_attempt: 2, status: "in_progress", run_started_at: now - 125, head_branch: "feature", commit_hash: "a" * 40, commit_message: "Fix bug\n\nLonger explanation", event: "pull_request", actor_login: "alice")
+          runner_id = GithubRunner.generate_uuid
+          create_completed_job(20, runner_id:, head_branch: "feature", job_created_at: now - 125, job_started_at: now - 50, job_completed_at: now - 5, actual_label: "custom-label", billed_vm_size: "standard-4-arm", duration: 52)
+
+          visit "#{run_path_prefix}/#{today}/1005/2/20"
+          expect(page.status_code).to eq(200)
+          expect(page.title).to eq "Ubicloud - Workflow Job"
+          expect(page).to have_no_css ".auto-refresh"
+          expect(page).to have_css "h3", text: "Completed job 20"
+          expect(page).to have_content "pull_request by alice"
+          expect(page).to have_link "alice", href: "https://github.com/alice"
+          expect(page).to have_content(/feature\s+\|\s+aaaaaaa Fix bug/)
+          expect(page).to have_link "aaaaaaa", href: "https://github.com/#{repository.name}/commit/#{"a" * 40}"
+          expect(page).to have_no_content "Longer explanation"
+          expect(page).to have_link "View on GitHub", href: "https://github.com/#{repository.name}/actions/runs/1005/job/20"
+
+          rows = page.all("dl div").to_h { [it.find("dt").text, it.find("dd").text] }
+          time_format = "%Y-%m-%d %H:%M:%S UTC"
+          expect(rows).to include(
+            "Job ID" => "20",
+            "Job" => "Completed job 20",
+            "Workflow Name" => "CI",
+            "Workflow Run" => "Active 1005-2",
+            "Label" => "ubicloud-standard-4",
+            "Actual Label" => "custom-label",
+            "Billed VM Size" => "standard-4-arm",
+            "Status" => "Failure",
+            "Created At" => (now - 125).getutc.strftime(time_format),
+            "Started At" => (now - 50).getutc.strftime(time_format),
+            "Completed At" => (now - 5).getutc.strftime(time_format),
+            "Queued For" => "1m 15s",
+            "Duration" => "52s",
+            "GitHub Workflow Job Duration" => "45s",
+          )
+
+          click_link "Active 1005-2"
+          expect(page).to have_current_path("#{run_path_prefix}/#{today}/1005/2")
+        end
+
+        it "shows details of a completed job for a completed workflow run" do
+          today = Time.now.utc.to_date
+          create_completed_run(1005, create_date: today - 2)
+          completed_at = Time.now - 3
+          create_completed_job(20, create_date: today - 2, run_attempt: 1, workflow_name: nil, conclusion: "success", job_completed_at: nil, completed_at:)
+
+          visit "#{run_path_prefix}/#{today - 2}/1005/1/20"
+          expect(page.status_code).to eq(200)
+          expect(page).to have_content "push by octocat"
+          expect(page).to have_no_css "a.font-mono"
+
+          rows = page.all("dl div").to_h { [it.find("dt").text, it.find("dd").text] }
+          expect(rows).to include("Workflow Name" => "-", "Workflow Run" => "Completed 1005-1", "Status" => "Success", "Completed At" => completed_at.getutc.strftime("%Y-%m-%d %H:%M:%S UTC"), "Duration" => "45s")
+          expect(rows).not_to have_key "GitHub Workflow Job Duration"
+        end
+
+        it "returns 404 for missing job" do
+          today = Time.now.utc.to_date
+          create_active_run(1005, run_attempt: 2)
+          create_runner(30, status: "in_progress")
+          create_completed_job(20)
+          create_completed_job(21, run_attempt: 1)
+
+          visit "#{run_path_prefix}/#{today}/1005/2/30"
+          expect(page.status_code).to eq(404)
+
+          visit "#{run_path_prefix}/#{today}/1005/2/21"
+          expect(page.status_code).to eq(404)
+
+          visit "#{run_path_prefix}/#{today}/1005/1/20"
+          expect(page.status_code).to eq(404)
+        end
+      end
     end
   end
 end

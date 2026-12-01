@@ -48,6 +48,10 @@ module Config
   end
 
   mandatory :clover_database_url, string, clear: true
+  override :clover_database_url_web, clover_database_url, string, clear: true
+  override :clover_database_url_respirate, clover_database_url, string, clear: true
+  override :clover_database_url_monitor, clover_database_url, string, clear: true
+  override :repartitioner_database_port, 5432, int
   mandatory :clover_column_encryption_key, base64, clear: true
   mandatory :clover_session_secret, base64, clear: true
   mandatory :rack_env, string
@@ -131,6 +135,8 @@ module Config
   override :control_plane_outbound_cidrs, "0.0.0.0/0,::/0", array(string)
   override :pg_network_metering_enabled, false, bool
   optional :billing_rates_extra_dir, string
+  override :private_link_service_enabled, false, bool
+  override :vpc_peering_enabled, false, bool
   optional :git_commit_hash, string
   optional :ip_from_header, string
   optional :ubid_routing_stamp, match?(/\A[0-9a-hj-km-np-tv-z]{2}\z/)
@@ -147,11 +153,15 @@ module Config
   optional :github_runner_service_project_id, uuid
   override :enable_github_workflow_poller, true, bool
   optional :github_runner_aws_location_id, uuid
+  optional :github_runner_gcp_location_id, uuid
+  optional :github_runner_gcp_private_subnet_id, uuid
   override :github_runner_aws_spot_instance_enabled, false, bool
   optional :github_runner_aws_spot_instance_max_price_per_vcpu, float
   override :github_runner_aws_spill_threshold_seconds, 30, int
   override :github_runner_aws_spill_vcpu_capacity, 100, int
-  override :github_runner_aws_spill_runner_capacity, 50, int
+  override :github_runner_aws_spill_installation_capacity, 50, int
+  # 0 disables the limit on unallocated runner VMs
+  override :github_runner_allocation_slots, 1000, int
 
   # GitHub Cache
   optional :github_cache_blob_storage_endpoint, string
@@ -176,16 +186,26 @@ module Config
   # VictoriaMetrics
   optional :victoria_metrics_service_project_id, uuid
   override :victoria_metrics_host_name, "metrics.ubicloud.com", string
-  override :victoria_metrics_version, "v1.149.0", string
+  override :victoria_metrics_version, "v1.157.0", string
   optional :victoria_metrics_endpoint_override, string
+  optional :api_metrics_service_project_id, uuid
+  optional :control_plane_metrics_service_project_id, uuid
   override :api_metrics_report_enabled, false, bool
+  override :control_plane_metrics_report_enabled, false, bool
   override :api_metrics_store_dir, File.join(Dir.pwd, "var", "api_metrics"), string
+
+  # Object growth reports (memory leak checking) (0 disables)
+  override :object_growth_report_interval, 0, int
+  override :object_growth_report_top, 20, int
+
+  # Puma
+  override :puma_worker_refresh_deadline, 80, float
 
   # Spdk
   override :spdk_version, "v23.09-ubi-0.3", string
 
   # Vhost Block Backend
-  override :vhost_block_backend_version, "v0.4.2", string
+  override :vhost_block_backend_version, "v0.7.0", string
 
   # Rotate a storage volume's key-encryption key once it reaches this age.
   override :storage_kek_rotation_interval_days, 700, int
@@ -212,12 +232,14 @@ module Config
   override :postgres_service_hostname_v3, "pg.ubicloud.app", string
   override :postgres_hostname_version_default, "v3", string
   override :postgres_default_image_family, "ubuntu-2604", string
-  override :postgres_monitor_database_url, Config.clover_database_url, string
-  optional :postgres_monitor_database_root_certs, string
   optional :postgres_notification_email, string
+  override :postgres_unplanned_failover_notification_enabled, false, bool
   override :aws_postgres_iam_access, false, bool
   override :aws_postgres_blob_storage_iam_sweep, true, bool
   override :gcp_postgres_iam_access, false, bool
+  override :gcp_postgres_dual_nic, false, bool
+  override :gcp_postgres_mgmt_net4, "100.64.32.0/19", string
+  override :gcp_postgres_mgmt_iap, false, bool
   override :postgres_internal_firewall_cidrs, "", array(string)
 
   # Logging
@@ -263,18 +285,22 @@ module Config
   # "public" uses the public upstream mirror for images that have one.
   override :boot_image_source, "auto", match?(/\A(auto|public)\z/)
 
-  override :github_ubuntu_2204_x64_aws_ami_version, "ami-0f1fbe99fe0b007bd", string
-  override :github_ubuntu_2404_x64_aws_ami_version, "ami-038c8beee8816e610", string
-  override :github_ubuntu_2604_x64_aws_ami_version, "ami-0b279d51ff437b9df", string
-  override :github_ubuntu_2204_arm64_aws_ami_version, "ami-0f96a092b8dacaa0b", string
-  override :github_ubuntu_2404_arm64_aws_ami_version, "ami-011a891ee685bf937", string
-  override :github_ubuntu_2604_arm64_aws_ami_version, "ami-06b8362ceda7c4240", string
+  override :github_ubuntu_2204_x64_aws_ami_version, "ami-07c382512acb28097", string
+  override :github_ubuntu_2404_x64_aws_ami_version, "ami-04a39b939966cddfe", string
+  override :github_ubuntu_2604_x64_aws_ami_version, "ami-018f829e11b9e9952", string
+  override :github_ubuntu_2204_arm64_aws_ami_version, "ami-0d5dafd38d506fa00", string
+  override :github_ubuntu_2404_arm64_aws_ami_version, "ami-022049c9683cb3351", string
+  override :github_ubuntu_2604_arm64_aws_ami_version, "ami-07050887582e851f6", string
+  override :github_ubuntu_2204_x64_gce_image, "projects/ubicloud-images/global/images/github-ubuntu-2204-20261124-0-1", string
+  override :github_ubuntu_2404_x64_gce_image, "projects/ubicloud-images/global/images/github-ubuntu-2404-20261124-0-1", string
+  override :github_ubuntu_2604_x64_gce_image, "projects/ubicloud-images/global/images/github-ubuntu-2604-20261124-0-1", string
   override :postgres_gce_image_gcp_project_id, "ubicloud-images", string
 
   # Allocator
   override :allocator_target_host_utilization, 0.72, float
   override :allocator_target_premium_host_utilization, 0.85, float
   override :allocator_max_random_score, 0.1, float
+  override :allocator_max_host_attempts, 5, int
   override :allocator_large_storage_device_gib, 4096, int
   override :allocator_protected_large_storage_location_ids, "caa7a807-36c5-8420-a75c-f906839dad71", array(uuid)
   # Percentage of GitHub Action VMs to run with CloudHypervisor 53.0, while it is being gradually rolled out

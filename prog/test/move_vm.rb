@@ -13,7 +13,7 @@ class Prog::Test::MoveVm < Prog::Test::Base
       project_id ||= Project.create(name: "move-vm-test").id
 
       if vm_host.vhost_block_backends_dataset.where { version_code >= 500 }.empty?
-        Prog::Storage::SetupVhostBlockBackend.assemble(VmHost.first.id, "v0.5.1", allocation_weight: 100)
+        Prog::Storage::SetupVhostBlockBackend.assemble(VmHost.first.id, "v0.7.0", allocation_weight: 100)
       end
 
       vm_st = Prog::Vm::Nexus.assemble_with_sshable(
@@ -55,7 +55,7 @@ class Prog::Test::MoveVm < Prog::Test::Base
 
   label def move_vm
     nap 10 unless vm.strand.label == "stopped_by_admin"
-    self.new_vm_id = Prog::Vm::Metal::MoveVm.assemble(vm, VmHost[vm_host_id], parent_id: strand.id).stack.first["subject_id"]
+    self.new_vm_id = Prog::Vm::Metal::MoveVm.assemble(vm, VmHost[vm_host_id], parent_id: strand.id, destroy_after: 30).stack.first["subject_id"]
     hop_wait_vm_moved
   end
 
@@ -69,6 +69,11 @@ class Prog::Test::MoveVm < Prog::Test::Base
       actual_sha256 = sshable.cmd("sudo sha256sum :marker_file", marker_file:).split.first
       fail_test "Marker file #{marker_file} has unexpected sha256" unless actual_sha256 == expected_sha256
     end
+    hop_wait_source_destroyed
+  end
+
+  label def wait_source_destroyed
+    nap 10 unless Vm.where(id: vm_id).empty?
     hop_destroy
   end
 

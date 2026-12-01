@@ -98,6 +98,13 @@ module AdminModelSpecHelper
       ConnectedSubnet.create(subnet_id_1: subnet_ids[0], subnet_id_2: subnet_ids[1])
     end
 
+    def create_detachable_volume
+      project = Project.create(name: "test-project")
+      kek = create_storage_key_encryption_key
+      DetachableVolume.create(project_id: project.id, location_id: Location::HETZNER_FSN1_ID, size_gib: 2,
+        key_encryption_key_1_id: kek.id, source_image: "ubuntu-noble")
+    end
+
     def create_discount_code
       DiscountCode.create(code: "TEST123", credit_amount: 10, expires_at: Time.now + 86400)
     end
@@ -164,9 +171,19 @@ module AdminModelSpecHelper
       GithubRepository.create(installation_id: installation.id, name: "test-repo")
     end
 
+    def create_github_repository_bucket_pool
+      GithubRepositoryBucketPool.create(access_key: "test-access-key", secret_key: "test-secret-key")
+    end
+
     def create_github_runner
       installation = GithubInstallation.create(installation_id: 123, name: "test-installation", type: "User")
       GithubRunner.create(installation_id: installation.id, repository_name: "test-repo", label: "ubicloud")
+    end
+
+    def create_github_active_workflow_run
+      installation = GithubInstallation.create(installation_id: 123, name: "test-installation", type: "User")
+      repo = GithubRepository.create(installation_id: installation.id, name: "test-repo")
+      GithubActiveWorkflowRun.create(installation_id: installation.id, repository_id: repo.id, repository_name: "test-user/test-repo", run_id: 111, run_attempt: 1, create_date: Time.now.utc.to_date, head_branch: "main", head_repository_full_name: "test-user/test-repo", event: "push", status: "queued", display_title: "CI", commit_message: "cm", actor_login: "al", cache_scope: "main")
     end
 
     def create_globally_blocked_dnsname
@@ -521,6 +538,15 @@ module AdminModelSpecHelper
       PrivateSubnetAwsResource.create_with_id(ps, vpc_id: "vpc-12345")
     end
 
+    def create_private_link_service
+      ps = create_private_subnet
+      PrivateLinkService.create(name: "test-es", project_id: ps.project_id, location_id: ps.location_id, private_subnet_id: ps.id)
+    end
+
+    def create_private_link_service_aws_resource
+      PrivateLinkServiceAwsResource.create_with_id(create_private_link_service, service_name: "com.amazonaws.vpce.us-west-2.vpce-svc-0123456789abcdef0")
+    end
+
     def create_project
       Project.create(name: "test-project")
     end
@@ -652,7 +678,7 @@ module AdminModelSpecHelper
       vm = Vm.create(
         unix_user: "ubi", public_key: "ssh-ed25519 key",
         name: "vmgcpres-vm",
-        family: "c4a-standard", cores: 0, vcpus: 8,
+        family: "c4a-standard-lssd", cores: 0, vcpus: 8,
         memory_gib: 32, arch: "arm64",
         location_id: location.id, project_id: project.id,
         boot_image: "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64",
@@ -697,6 +723,22 @@ module AdminModelSpecHelper
     def create_vm_storage_volume
       vm = create_vm
       VmStorageVolume.create(vm_id: vm.id, boot: false, size_gib: 10, disk_index: 1)
+    end
+
+    def create_vpc_peering
+      ps = create_private_subnet
+      VpcPeering.create(private_subnet_id: ps.id, peer_account_id: "111122223333", peer_vpc_id: "vpc-0a1b2c3d4e5f60718", peer_cidrs: Sequel.pg_array(["10.200.0.0/16"], :cidr))
+    end
+
+    def create_vpc_peering_aws_resource
+      vp = create_vpc_peering
+      VpcPeeringAwsResource.create_with_id(vp, peer_region: "us-east-1", peering_connection_id: "pcx-0123456789abcdef0", requester_account_id: "999988887777", expires_at: Time.now + 7 * 24 * 60 * 60)
+    end
+
+    def create_vpc_peering_gcp_resource
+      ps = create_private_subnet
+      vp = VpcPeering.create(private_subnet_id: ps.id, peer_account_id: "customer-project", peer_vpc_id: "projects/customer-project/global/networks/customer-vpc")
+      VpcPeeringGcpResource.create_with_id(vp, peering_name: "ubicloud-#{vp.ubid}")
     end
 
     def create_network_volume

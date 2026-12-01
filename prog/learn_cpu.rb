@@ -16,9 +16,15 @@ class Prog::LearnCpu < Prog::Base
     total_cpus = parsed.count
     sockets = parsed.map { |socket, _| socket }.uniq.count
     cores = parsed.uniq.count
-    cpu_numa_nodes = cpus.sort_by! { |cpu| cpu.fetch("cpu").to_i }.map! { |cpu| cpu["node"]&.to_i }
+    cpus.sort_by! { |cpu| cpu.fetch("cpu").to_i }
+    cpu_numa_nodes = cpus.map { |cpu| cpu["node"]&.to_i }
 
-    {total_cpus:, total_cores: cores, total_sockets: sockets, cpu_numa_nodes:}
+    # Like total_cores, identify a core by its socket and core, and number
+    # the cores in the order of their first cpu.
+    core_numbers = {}
+    cpu_cores = cpus.map { |cpu| core_numbers[cpu.fetch_values("socket", "core")] ||= core_numbers.size }
+
+    {total_cpus:, total_cores: cores, total_sockets: sockets, cpu_numa_nodes:, cpu_cores:}
   end
 
   # BYOH hosts can have offline CPUs, partial SMT and hybrid CPUs. The
@@ -48,7 +54,12 @@ class Prog::LearnCpu < Prog::Base
     total_cpus = rows.size
     # With a non-uniform thread count per core, count every CPU as a core,
     # so the host has one thread per core.
-    total_cores = threads_per_core.uniq.one? ? threads_per_core.size : total_cpus
+    uniform = threads_per_core.uniq.one?
+    total_cores = uniform ? threads_per_core.size : total_cpus
+    # Number the cores like upstream, in the order of their first cpu, by
+    # position: cpu_cores is aligned with cpu_numbers.
+    core_numbers = {}
+    cpu_cores = rows.each_with_index.map { |(_, _, socket, core), i| uniform ? (core_numbers[[socket, core]] ||= core_numbers.size) : i }
 
     {
       total_cpus:,
@@ -56,6 +67,7 @@ class Prog::LearnCpu < Prog::Base
       total_sockets: sockets.size,
       cpu_numa_nodes: rows.map { it[1] },
       cpu_numbers: rows.map(&:first),
+      cpu_cores:,
     }
   end
 
@@ -76,6 +88,6 @@ class Prog::LearnCpu < Prog::Base
     arch = get_arch
     topo = vm_host&.byoh? ? get_byoh_topology : get_topology
     total_dies = count_dies(total_sockets: topo[:total_sockets], arch:, cpu_numbers: topo[:cpu_numbers])
-    pop(arch:, **topo, total_dies:)
+    pop({arch:, **topo, total_dies:}.transform_keys(&:to_s))
   end
 end

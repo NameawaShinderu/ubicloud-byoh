@@ -1359,7 +1359,7 @@ paths:
               type: object
               properties:
                 flavor:
-                  description: Deprecated. standard is the only flavor and the default, so omit this.
+                  description: Deprecated and ignored.
                   type: string
                   deprecated: true
                 ha_type:
@@ -1378,12 +1378,17 @@ paths:
                     - '16'
                     - '17'
                     - '18'
+                    - '19'
                 restrict_by_default:
                   description: Whether to restrict access by default (if so, firewall rules must be added to access)
                   type: boolean
                 private_subnet_name:
                   description: Name for the private subnet (if not provided, a name will be auto-generated)
                   type: string
+                private_subnet_ipv4_range:
+                  description: IPv4 range of the database's private subnet, from /16 to /26 (/16 to /24 in AWS locations) inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, not overlapping another private subnet of the project in the location. A random range is used if not provided.
+                  type: string
+                  example: 10.20.0.0/20
                 pg_config:
                   type: object
                   example:
@@ -1960,6 +1965,38 @@ paths:
           $ref: '#/components/responses/Error'
       tags:
         - Postgres Database
+  /project/{project_id}/location/{location}/postgres/{postgres_database_reference}/private-link-service:
+    parameters:
+      - $ref: '#/components/parameters/project_id'
+      - $ref: '#/components/parameters/location'
+      - $ref: '#/components/parameters/postgres_database_reference'
+    get:
+      operationId: getLocationPostgresPrivateLinkService
+      summary: Get the private link service exposing a PostgreSQL database
+      responses:
+        '200':
+          $ref: '#/components/responses/PrivateLinkService'
+        default:
+          $ref: '#/components/responses/Error'
+      tags:
+        - Private Link Service
+    post:
+      operationId: createLocationPostgresPrivateLinkService
+      summary: Create a private link service exposing a PostgreSQL database
+      description: Creates the service in the database's private subnet, attached to the database. A database has at most one service. Ports default to 5432 and 6432.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PostgresPrivateLinkServiceCreate'
+      responses:
+        '200':
+          $ref: '#/components/responses/PrivateLinkService'
+        default:
+          $ref: '#/components/responses/Error'
+      tags:
+        - Private Link Service
   /project/{project_id}/location/{location}/postgres/{postgres_database_reference}/promote:
     parameters:
       - $ref: '#/components/parameters/project_id'
@@ -2021,6 +2058,10 @@ paths:
                     max_client_conn: '100'
                   additionalProperties:
                     type: string
+                private_subnet_ipv4_range:
+                  description: IPv4 range of the read replica's private subnet, from /16 to /26 (/16 to /24 in AWS locations) inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, not overlapping another private subnet of the project in the location. A random range is used if not provided.
+                  type: string
+                  example: 10.20.0.0/20
                 tags:
                   description: Tags for the read replica
                   type: array
@@ -2155,6 +2196,10 @@ paths:
                     max_client_conn: '100'
                   additionalProperties:
                     type: string
+                private_subnet_ipv4_range:
+                  description: IPv4 range of the restored database's private subnet, from /16 to /26 (/16 to /24 in AWS locations) inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, not overlapping another private subnet of the project in the location. A random range is used if not provided.
+                  type: string
+                  example: 10.20.0.0/20
                 tags:
                   description: Tags for the Postgres Database
                   type: array
@@ -2244,6 +2289,100 @@ paths:
           $ref: '#/components/responses/Error'
       tags:
         - Postgres Database
+  /project/{project_id}/location/{location}/private-link-service:
+    parameters:
+      - $ref: '#/components/parameters/project_id'
+      - $ref: '#/components/parameters/location'
+    get:
+      operationId: listLocationPrivateLinkServices
+      summary: List private link services in a location
+      parameters:
+        - $ref: '#/components/parameters/start_after'
+        - $ref: '#/components/parameters/page_size'
+        - $ref: '#/components/parameters/order_column'
+      responses:
+        '200':
+          $ref: '#/components/responses/PrivateLinkServices'
+        default:
+          $ref: '#/components/responses/Error'
+      tags:
+        - Private Link Service
+  /project/{project_id}/location/{location}/private-link-service/{private_link_service_reference}:
+    parameters:
+      - $ref: '#/components/parameters/project_id'
+      - $ref: '#/components/parameters/location'
+      - $ref: '#/components/parameters/private_link_service_reference'
+    post:
+      operationId: createLocationPrivateLinkService
+      summary: Create a private link service in a private subnet of the location
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PrivateLinkServiceCreate'
+      responses:
+        '200':
+          $ref: '#/components/responses/PrivateLinkService'
+        default:
+          $ref: '#/components/responses/Error'
+      tags:
+        - Private Link Service
+    get:
+      operationId: getLocationPrivateLinkService
+      summary: Get details of a private link service
+      responses:
+        '200':
+          $ref: '#/components/responses/PrivateLinkService'
+        default:
+          $ref: '#/components/responses/Error'
+      tags:
+        - Private Link Service
+    patch:
+      operationId: updateLocationPrivateLinkService
+      summary: Change the settings of a private link service
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              description: Each setting given is applied; settings left out are unchanged. Provider settings live under the provider's key, as in the response.
+              type: object
+              properties:
+                aws:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    allowed_principals:
+                      type: array
+                      items:
+                        type: string
+                    allowed_vpc_endpoints:
+                      type: array
+                      items:
+                        $ref: '#/components/schemas/PrivateLinkServiceAllowedEndpoint'
+                    supported_regions:
+                      type: array
+                      items:
+                        type: string
+              additionalProperties: false
+      responses:
+        '200':
+          $ref: '#/components/responses/PrivateLinkService'
+        default:
+          $ref: '#/components/responses/Error'
+      tags:
+        - Private Link Service
+    delete:
+      operationId: deleteLocationPrivateLinkService
+      summary: Delete a private link service
+      responses:
+        '204':
+          $ref: '#/components/responses/Delete'
+        default:
+          $ref: '#/components/responses/Error'
+      tags:
+        - Private Link Service
   /project/{project_id}/location/{location}/private-subnet:
     get:
       operationId: listLocationPrivateSubnets
@@ -2298,6 +2437,10 @@ paths:
               properties:
                 firewall_id:
                   type: string
+                ipv4_range:
+                  description: Private IPv4 range of the subnet, from /16 to /26 (/16 to /24 in AWS locations) inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, not overlapping another private subnet of the project in the location. A random range is used if not provided.
+                  type: string
+                  example: 10.20.0.0/20
               additionalProperties: false
       responses:
         '200':
@@ -2375,6 +2518,84 @@ paths:
           $ref: '#/components/responses/Error'
       tags:
         - Private Subnet
+  /project/{project_id}/location/{location}/private-subnet/{private_subnet_reference}/vpc-peering:
+    parameters:
+      - $ref: '#/components/parameters/project_id'
+      - $ref: '#/components/parameters/location'
+      - $ref: '#/components/parameters/private_subnet_reference'
+    get:
+      operationId: listPrivateSubnetVpcPeerings
+      summary: List VPC peerings of a private subnet
+      description: A PostgreSQL database's private subnet is named "<database id>-subnet" unless private_subnet_name was given at creation, and each read replica has its own "<replica id>-subnet".
+      responses:
+        '200':
+          $ref: '#/components/responses/VpcPeerings'
+        default:
+          $ref: '#/components/responses/Error'
+      tags:
+        - VPC Peering
+    post:
+      operationId: createPrivateSubnetVpcPeering
+      summary: Request a VPC peering between a private subnet and a VPC in your account
+      description: A PostgreSQL database's private subnet is named "<database id>-subnet" unless private_subnet_name was given at creation, and each read replica has its own "<replica id>-subnet". On GCP, Ubicloud adds its side of the peering and you create the matching side in your project; connections can be opened only from your network into the private subnet.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                aws:
+                  description: AWS only; refused in other locations
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    peer_region:
+                      description: Region of the peer VPC. It must be the region of the location, the default; cross-region peering is not supported yet
+                      type: string
+                peer_account_id:
+                  description: 'Account that owns the peer VPC: for AWS, the 12-digit account ID, with dashes and spaces ignored; for GCP, the project ID (not the project number)'
+                  type: string
+                peer_vpc_id:
+                  description: For AWS, the VPC ID. For GCP, the VPC network name, its path projects/PROJECT/global/networks/NETWORK, or its self link; it is stored and returned as the path.
+                  type: string
+              additionalProperties: false
+              required:
+                - peer_account_id
+                - peer_vpc_id
+      responses:
+        '200':
+          $ref: '#/components/responses/VpcPeering'
+        default:
+          $ref: '#/components/responses/Error'
+      tags:
+        - VPC Peering
+  /project/{project_id}/location/{location}/private-subnet/{private_subnet_reference}/vpc-peering/{vpc_peering_id}:
+    parameters:
+      - $ref: '#/components/parameters/project_id'
+      - $ref: '#/components/parameters/location'
+      - $ref: '#/components/parameters/private_subnet_reference'
+      - $ref: '#/components/parameters/vpc_peering_id'
+    delete:
+      operationId: deletePrivateSubnetVpcPeering
+      summary: Delete a VPC peering
+      responses:
+        '204':
+          $ref: '#/components/responses/Delete'
+        default:
+          $ref: '#/components/responses/Error'
+      tags:
+        - VPC Peering
+    get:
+      operationId: getPrivateSubnetVpcPeering
+      summary: Get VPC peering details
+      responses:
+        '200':
+          $ref: '#/components/responses/VpcPeering'
+        default:
+          $ref: '#/components/responses/Error'
+      tags:
+        - VPC Peering
   /project/{project_id}/location/{location}/vm:
     get:
       operationId: listLocationVMs
@@ -2660,6 +2881,22 @@ paths:
           $ref: '#/components/responses/Error'
       tags:
         - Postgres Database
+  /project/{project_id}/private-link-service:
+    get:
+      operationId: listPrivateLinkServices
+      summary: List all private link services in the project
+      parameters:
+        - $ref: '#/components/parameters/project_id'
+        - $ref: '#/components/parameters/start_after'
+        - $ref: '#/components/parameters/page_size'
+        - $ref: '#/components/parameters/order_column'
+      responses:
+        '200':
+          $ref: '#/components/responses/PrivateLinkServices'
+        default:
+          $ref: '#/components/responses/Error'
+      tags:
+        - Private Link Service
   /project/{project_id}/private-location:
     parameters:
       - $ref: '#/components/parameters/project_id'
@@ -3071,6 +3308,18 @@ components:
       required: true
       schema:
         $ref: '#/components/schemas/Reference'
+    private_link_service_reference:
+      description: Private link service ID or name
+      examples:
+        id:
+          value: pn45xss5619a5gx2k7xz482n0s
+        name:
+          value: private-link-service-name
+      in: path
+      name: private_link_service_reference
+      required: true
+      schema:
+        $ref: '#/components/schemas/Reference'
     private_location_name:
       description: Name of the private location
       in: path
@@ -3147,6 +3396,15 @@ components:
       required: true
       schema:
         $ref: '#/components/schemas/Reference'
+    vpc_peering_id:
+      description: ID of the VPC peering
+      in: path
+      name: vpc_peering_id
+      required: true
+      schema:
+        type: string
+        example: px3dngttwvje2kmr2sn8x12x4r
+        pattern: ^px[0-9a-hj-km-np-tv-z]{24}$
   schemas:
     MaintenanceWindowDay:
       type: string
@@ -3647,6 +3905,7 @@ components:
         dst_port:
           description: Destination port for the Load Balancer
           type: integer
+          nullable: true
         health_check_endpoint:
           description: Health check endpoint URL
           type: string
@@ -3670,6 +3929,7 @@ components:
         src_port:
           description: Source port for the Load Balancer
           type: integer
+          nullable: true
         cert_enabled:
           description: Whether SSL certificate is enabled
           type: boolean
@@ -3832,6 +4092,7 @@ components:
             - '16'
             - '17'
             - '18'
+            - '19'
         target_version:
           description: Target Postgres version
           type: string
@@ -3839,6 +4100,7 @@ components:
             - '16'
             - '17'
             - '18'
+            - '19'
         vm_size:
           description: Size of the underlying VM
           type: string
@@ -4143,6 +4405,214 @@ components:
         - name
         - type
         - url
+    PostgresPrivateLinkServiceCreate:
+      description: Neutral settings at the top level; everything provider-shaped under the provider's key, matching the response. The subnet is the database's.
+      type: object
+      properties:
+        name:
+          type: string
+        ports:
+          description: Ports consumers connect on; default 5432 and 6432
+          type: array
+          items:
+            type: integer
+        target_ports:
+          description: Ports the target listens on, one per entry of ports
+          type: array
+          items:
+            type: integer
+        ip_address_type:
+          description: Address families consumers connect over; default ipv4. An ipv6 service reaches its targets over IPv6, the others over IPv4
+          type: string
+          enum:
+            - ipv4
+            - ipv6
+            - dual
+        aws:
+          $ref: '#/components/schemas/PrivateLinkServiceAwsSettings'
+      additionalProperties: false
+      required:
+        - name
+        - aws
+    PrivateLinkService:
+      type: object
+      properties:
+        id:
+          type: string
+          pattern: ^pn[0-9a-hj-km-np-tv-z]{24}$
+        name:
+          type: string
+        location:
+          type: string
+        private_subnet:
+          description: Name of the private subnet the service lives in
+          type: string
+        state:
+          type: string
+          enum:
+            - creating
+            - available
+            - deleting
+        postgres_resource:
+          description: ID of the attached PostgreSQL database, whose primary is the target
+          type: string
+          nullable: true
+        ports:
+          type: array
+          items:
+            $ref: '#/components/schemas/PrivateLinkServicePort'
+        allowed_principals:
+          description: IAM ARNs allowed to connect, or "*" for anyone
+          type: array
+          items:
+            type: string
+        ip_address_type:
+          type: string
+          enum:
+            - ipv4
+            - ipv6
+            - dual
+        private_dns_name:
+          description: Derived from the attached database's private hostname; never user-set
+          type: string
+          nullable: true
+        private_hostname:
+          description: The attached database's private hostname, the name its server certificate carries; consumers reach it through their endpoint once the private DNS name is verified. Null without an attached database
+          type: string
+          nullable: true
+        aws:
+          $ref: '#/components/schemas/PrivateLinkServiceAws'
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - location
+        - private_subnet
+        - state
+        - postgres_resource
+        - ports
+        - allowed_principals
+        - ip_address_type
+        - private_dns_name
+        - private_hostname
+    PrivateLinkServiceAws:
+      description: AWS PrivateLink state of the service
+      type: object
+      properties:
+        service_name:
+          description: The com.amazonaws.vpce.<region>.vpce-svc-... name consumers use
+          type: string
+          nullable: true
+        service_id:
+          type: string
+          nullable: true
+        supported_regions:
+          description: Additional regions consumers may connect from; the service's own region is implicit
+          type: array
+          items:
+            type: string
+        allowed_vpc_endpoints:
+          description: Consumer VPC endpoints approved to connect; acceptance is always required, so waiting connections from these are accepted and established connections from any other endpoint are rejected on each connection reconcile
+          type: array
+          items:
+            $ref: '#/components/schemas/PrivateLinkServiceAllowedEndpoint'
+        registered_target_ips:
+          type: array
+          items:
+            type: string
+        private_dns_verification_state:
+          type: string
+          nullable: true
+      additionalProperties: false
+      nullable: true
+      required:
+        - service_name
+        - service_id
+        - supported_regions
+        - allowed_vpc_endpoints
+        - registered_target_ips
+        - private_dns_verification_state
+    PrivateLinkServiceAllowedEndpoint:
+      description: A consumer VPC endpoint approved to connect, with the owner's note on it
+      type: object
+      properties:
+        vpc_endpoint_id:
+          description: VPC endpoint ID (vpce-...)
+          type: string
+        description:
+          description: Free text for the owner, such as which team or VPC the endpoint belongs to; empty by default
+          type: string
+      additionalProperties: false
+      required:
+        - vpc_endpoint_id
+    PrivateLinkServiceAwsSettings:
+      description: 'AWS PrivateLink settings of a service in an AWS location: who may create endpoints to it and from which additional regions.'
+      type: object
+      properties:
+        allowed_principals:
+          description: IAM ARNs (account root, role, user) allowed to connect, or "*" for anyone
+          type: array
+          items:
+            type: string
+        allowed_vpc_endpoints:
+          description: Consumer VPC endpoints approved to connect; empty by default, so every connection waits until its endpoint is approved
+          type: array
+          items:
+            $ref: '#/components/schemas/PrivateLinkServiceAllowedEndpoint'
+        supported_regions:
+          description: Additional AWS regions consumers may connect from; must be enabled in the provider account
+          type: array
+          items:
+            type: string
+      additionalProperties: false
+      required:
+        - allowed_principals
+    PrivateLinkServiceCreate:
+      description: Neutral settings at the top level; everything provider-shaped under the provider's key, matching the response. The section must be the one of the subnet's location.
+      type: object
+      properties:
+        private_subnet_id:
+          description: ID of the private subnet, in the location, the service lives in
+          type: string
+        postgres_resource_id:
+          description: ID of a PostgreSQL database in that subnet to expose
+          type: string
+        ports:
+          description: Ports consumers connect on; default 5432 and 6432
+          type: array
+          items:
+            type: integer
+        target_ports:
+          description: Ports the target listens on, one per entry of ports
+          type: array
+          items:
+            type: integer
+        ip_address_type:
+          description: Address families consumers connect over; default ipv4. An ipv6 service reaches its targets over IPv6, the others over IPv4
+          type: string
+          enum:
+            - ipv4
+            - ipv6
+            - dual
+        aws:
+          $ref: '#/components/schemas/PrivateLinkServiceAwsSettings'
+      additionalProperties: false
+      required:
+        - private_subnet_id
+        - aws
+    PrivateLinkServicePort:
+      type: object
+      properties:
+        port:
+          description: Port consumers connect on
+          type: integer
+        target_port:
+          description: Port the target listens on
+          type: integer
+      additionalProperties: false
+      required:
+        - port
+        - target_port
     PrivateSubnet:
       type: object
       properties:
@@ -4315,6 +4785,109 @@ components:
         - storage_size_gib
         - unix_user
       x-go-name: VmSchema
+    VpcPeering:
+      type: object
+      properties:
+        aws:
+          $ref: '#/components/schemas/VpcPeeringAws'
+        created_at:
+          description: Time the VPC peering was created
+          type: string
+          format: date-time
+        gcp:
+          $ref: '#/components/schemas/VpcPeeringGcp'
+        id:
+          description: ID of the VPC peering
+          type: string
+          example: px3dngttwvje2kmr2sn8x12x4r
+          pattern: ^px[0-9a-hj-km-np-tv-z]{24}$
+        local_cidr:
+          description: IPv4 CIDR of the private subnet
+          type: string
+        location:
+          description: Location of the private subnet
+          type: string
+        peer_account_id:
+          description: 'Account that owns the peer VPC: the AWS account ID, or the GCP project ID'
+          type: string
+        peer_cidrs:
+          description: CIDR blocks of the peer VPC that are routed over the peering; for GCP, the subnet ranges imported from the peer network
+          type: array
+          items:
+            type: string
+        peer_vpc_id:
+          description: 'ID of the peer VPC: for AWS the VPC ID, for GCP the network path projects/PROJECT/global/networks/NETWORK'
+          type: string
+        private_subnet_id:
+          description: ID of the private subnet
+          type: string
+        state:
+          description: 'State of the VPC peering: creating, waiting_for_peer, configuring (AWS only), active, failed or deleting'
+          type: string
+        state_message:
+          description: Failure reason, a notice while the peering request is delayed, or warnings about the VPC peering
+          type: string
+          nullable: true
+      additionalProperties: false
+      required:
+        - created_at
+        - id
+        - local_cidr
+        - location
+        - peer_account_id
+        - peer_cidrs
+        - peer_vpc_id
+        - private_subnet_id
+        - state
+        - state_message
+      x-go-name: VpcPeeringSchema
+    VpcPeeringAws:
+      type: object
+      properties:
+        expires_at:
+          description: Time the peering request expires unless it is accepted
+          type: string
+          format: date-time
+          nullable: true
+        peer_region:
+          description: Region of the peer VPC
+          type: string
+        peering_connection_id:
+          description: ID of the AWS VPC peering connection to accept
+          type: string
+          nullable: true
+        requester_account_id:
+          description: AWS account that sends the peering request
+          type: string
+          nullable: true
+        requester_vpc_id:
+          description: ID of the VPC of the private subnet
+          type: string
+          nullable: true
+      additionalProperties: false
+      required:
+        - expires_at
+        - peer_region
+        - peering_connection_id
+        - requester_account_id
+        - requester_vpc_id
+    VpcPeeringGcp:
+      type: object
+      properties:
+        local_network_name:
+          description: Name of the Ubicloud VPC network; use it as --peer-network
+          type: string
+        local_project_id:
+          description: ID of the Ubicloud GCP project; use it as --peer-project
+          type: string
+        peering_name:
+          description: Name of Ubicloud's side of the peering
+          type: string
+      additionalProperties: false
+      required:
+        - local_network_name
+        - local_project_id
+        - peering_name
     RunCommand:
       type: object
       properties:
@@ -4438,7 +5011,7 @@ components:
         - version
       x-go-name: KubernetesNodepoolSchema
     PostgresCapabilities:
-      description: 'Tree of valid option combinations and metadata for each option value. The option_tree encodes parent-child dependencies: traverse from flavor -> location -> family -> size -> storage_size -> ha_type (with version branching from flavor). Only combinations present in the tree are valid for provisioning.'
+      description: 'Tree of valid option combinations and metadata for each option value. The option_tree encodes parent-child dependencies: traverse from location -> family -> size -> storage_size -> ha_type'
       type: object
       properties:
         option_tree:
@@ -4450,16 +5023,6 @@ components:
           type: object
           additionalProperties: false
           properties:
-            flavor:
-              type: object
-              additionalProperties:
-                type: object
-                additionalProperties: false
-                properties:
-                  display_name:
-                    type: string
-                required:
-                  - display_name
             location:
               type: object
               additionalProperties:
@@ -4516,7 +5079,6 @@ components:
                   - display_name
                   - standby_count
           required:
-            - flavor
             - location
             - family
             - size
@@ -4911,12 +5473,14 @@ components:
                   - '16'
                   - '17'
                   - '18'
+                  - '19'
               target_version:
                 type: string
                 enum:
                   - '16'
                   - '17'
                   - '18'
+                  - '19'
               upgrade_status:
                 type: string
               upgrade_stage:
@@ -5026,6 +5590,29 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/CertAuthUserList'
+    PrivateLinkService:
+      description: Details of a private link service
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PrivateLinkService'
+    PrivateLinkServices:
+      description: A list of private link services
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              count:
+                type: integer
+              items:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PrivateLinkService'
+            additionalProperties: false
+            required:
+              - count
+              - items
     PrivateSubnet:
       description: A Private Subnet
       content:
@@ -5118,6 +5705,29 @@ components:
                 type: array
                 items:
                   $ref: '#/components/schemas/Vm'
+            additionalProperties: false
+            required:
+              - count
+              - items
+    VpcPeering:
+      description: A VPC peering
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/VpcPeering'
+    VpcPeerings:
+      description: A list of VPC peerings
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              count:
+                type: integer
+              items:
+                type: array
+                items:
+                  $ref: '#/components/schemas/VpcPeering'
             additionalProperties: false
             required:
               - count
@@ -5244,12 +5854,16 @@ tags:
     name: Postgres Metric Destination
   - description: Postgres Log Destination
     name: Postgres Log Destination
+  - description: Private Link Service Operations
+    name: Private Link Service
   - description: Private Subnet Operations
     name: Private Subnet
   - description: Project Operations
     name: Project
   - description: Virtual Machine Operations
     name: Virtual Machine
+  - description: VPC Peering Operations
+    name: VPC Peering
   - description: Private Location Operations
     name: Private Location
   - description: Kubernetes Cluster Operations

@@ -14,9 +14,9 @@ RSpec.describe Prog::RolloutRhizome do
   }
   let(:project_id) { Project.create(name: "RolloutRhizomeTest").id }
 
-  let(:fsn1_host) { create_vm_host(created_at: Time.utc(2024, 1, 1), location_id: Location::HETZNER_FSN1_ID) }
+  let(:fsn1_host) { create_host_with_boot_image(created_at: Time.utc(2024, 1, 1), location_id: Location::HETZNER_FSN1_ID) }
   let(:hel1_host) { create_vm_host(created_at: Time.utc(2024, 1, 2), location_id: Location::HETZNER_HEL1_ID) }
-  let(:wdc2_host) { create_vm_host(created_at: Time.utc(2024, 1, 3), location_id: Location::LEASEWEB_WDC02_ID) }
+  let(:wdc2_host) { create_host_with_boot_image(created_at: Time.utc(2024, 1, 3), location_id: Location::LEASEWEB_WDC02_ID) }
   let(:ghr_hosts) {
     [
       create_vm_host(created_at: Time.utc(2024, 1, 4), arch: "arm64", location_id: Location::GITHUB_RUNNERS_ID),
@@ -35,6 +35,12 @@ RSpec.describe Prog::RolloutRhizome do
     ]
   }
 
+  def create_host_with_boot_image(**)
+    host = create_vm_host(**)
+    BootImage.create(name: Config.default_boot_image_name, version: "20240101", vm_host_id: host.id, activated_at: Time.now, size_gib: 3)
+    host
+  end
+
   describe ".assemble" do
     it "creates strand with hosts to rollout to" do
       expect(st.label).to eq("start")
@@ -44,6 +50,7 @@ RSpec.describe Prog::RolloutRhizome do
       expect(frame["vm_project_id"]).to eq(project_id)
       expect(frame["initial_host_ids"]).to eq([fsn1_host.id, wdc2_host.id])
       expect(frame["completed"]).to eq([])
+      expect(frame["gap"]).to eq 30
       expect(frame["auto_exit"]).to be false
       expect(frame["started_by"]).to be_nil
 
@@ -90,6 +97,19 @@ RSpec.describe Prog::RolloutRhizome do
       Address.create(cidr: "1.1.1.0/30", routed_to_host_id: fsn1_host.id).populate_ipv4_addresses
       Address.create(cidr: "2.1.1.0/30", routed_to_host_id: wdc2_host.id).populate_ipv4_addresses
       st = described_class.assemble(vm_project_id: project_id)
+
+      expect(st.stack.first["initial_host_ids"]).to eq([wdc2_host.id])
+    end
+
+    it "skips an initial host without the default boot image" do
+      fsn1_host.boot_images_dataset.destroy
+      BootImage.create(name: "ubuntu-jammy", version: "20240101", vm_host_id: fsn1_host.id, activated_at: Time.now, size_gib: 3)
+
+      expect(st.stack.first["initial_host_ids"]).to eq([wdc2_host.id])
+    end
+
+    it "skips an initial host whose default boot image is not activated" do
+      fsn1_host.boot_images_dataset.update(activated_at: nil)
 
       expect(st.stack.first["initial_host_ids"]).to eq([wdc2_host.id])
     end
@@ -270,6 +290,13 @@ RSpec.describe Prog::RolloutRhizome do
       expect { nx.wait }.to hop("rollout_next")
       expect(st.stack[0]["next_runner_time"]).to be_within(5).of(Time.now.to_i + 30)
       expect(st.stack[0]["completed"]).to eq [vm_host_id]
+    end
+
+    it "uses the gap from the frame for the next runner time" do
+      refresh_frame(nx, new_values: {"gap" => 5})
+      Strand.create(prog: "InstallRhizome", label: "start", parent_id: st.id, exitval: {msg: "installed rhizome"}, stack: [{"subject_id" => VmHost.generate_uuid}])
+      expect { nx.wait }.to hop("rollout_next")
+      expect(st.stack[0]["next_runner_time"]).to be_within(2).of(Time.now.to_i + 5)
     end
   end
 

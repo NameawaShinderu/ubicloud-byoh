@@ -146,7 +146,7 @@ function setupCountdownButtons() {
     const retryAtMs = parseInt(button.data("countdown-until"), 10) * 1000;
 
     function tick() {
-      const remainingSeconds = Math.ceil((retryAtMs - Date.now()) / 1000);
+      const remainingSeconds = Math.ceil((retryAtMs - Date.now()) / 1000) + 1;
       if (remainingSeconds <= 0) {
         button.prop("disabled", false).text(label);
         return;
@@ -245,7 +245,7 @@ function redrawChildOptions(name) {
     let value = $("input[name=" + name + "]:checked").val().replace(/\./g, '-');
     let classes = $("input[name=" + name + "]:checked").parent().attr('class');
     classes = classes ? classes.split(" ") : [];
-    classes = "." + classes.concat("form_" + name, "form_" + name + "_" + value).join('.');
+    classes = classes.concat("form_" + name, "form_" + name + "_" + value).map((c) => "." + $.escapeSelector(c)).join('');
 
     option_children[name].forEach(function (child_name) {
       let child_type = document.getElementsByName(child_name)[0].nodeName.toLowerCase();
@@ -266,7 +266,7 @@ function redrawChildOptions(name) {
           $("input[name=" + child_name + "]").parent(classes + available).children("input[name=" + child_name + "]").prop('disabled', false);
 
           if (option_dirty[child_name]) {
-            elements2select = $("input[name=" + child_name + "][value=" + option_dirty[child_name] + "]").parent(classes + available);
+            elements2select = $("input[name=" + child_name + "][value=\"" + option_dirty[child_name] + "\"]").parent(classes + available);
           }
 
           if (elements2select.length == 0) {
@@ -288,7 +288,7 @@ function redrawChildOptions(name) {
           $("select[name=" + child_name + "]").children(".always-visible, " + classes).show().prop('disabled', false);
 
           if (option_dirty[child_name]) {
-            elements2select = $("select[name=" + child_name + "]").children(classes + "[value=" + option_dirty[child_name] + "]");
+            elements2select = $("select[name=" + child_name + "]").children(classes + "[value=\"" + option_dirty[child_name] + "\"]");
           }
 
           if (elements2select.length == 0) {
@@ -1209,10 +1209,25 @@ function setupLogDestinationForm() {
       $("#log-destination-syslog-auth").removeClass("hidden");
     }
   });
-
-  $(document).on("submit", "form:has(#url-display)", function () {
-    const prefix = $("#url-prefix").text();
-    const suffix = $("#url-display").val();
-    $("#url-hidden").val(prefix + suffix);
-  });
 }
+
+// Multi-value input: a data-multi-input container holds .multi-input-row rows;
+// Add clones the last row, Remove always keeps one.
+$(document).on("click", ".add-multi-input", function (event) {
+  event.preventDefault();
+  const container = $($(this).data("target"));
+  const row = container.find(".multi-input-row").last().clone();
+  row.find("input, select").val("").removeAttr("id");
+  container.append(row);
+});
+
+$(document).on("click", ".remove-multi-input", function (event) {
+  event.preventDefault();
+  const container = $(this).closest("[data-multi-input]");
+  const row = $(this).closest(".multi-input-row");
+  if (container.find(".multi-input-row").length > 1) {
+    row.remove();
+  } else {
+    row.find("input, select").val("");
+  }
+});

@@ -17,6 +17,16 @@ class Strand < Sequel::Model
   one_to_many :semaphores
 
   plugin ResourceMethods
+  plugin :update_refresh, columns: :schedule
+
+  def self.create_with_id(id_or_model_object, **)
+    strand = super
+    if Sequel::Model === id_or_model_object && UBID.class_for_ubid(id_or_model_object.ubid) == id_or_model_object.class
+      strand.instance_variable_set(:@subject, id_or_model_object)
+      id_or_model_object.associations[:strand] = strand
+    end
+    strand
+  end
 
   def subject
     return @subject if defined?(@subject) && @subject != :reload
@@ -57,6 +67,10 @@ class Strand < Sequel::Model
     def total_delay
       lease_checked - scheduled
     end
+
+    def complete?
+      !!(scan_picked_up && worker_started && lease_checked)
+    end
   end
 
   # If the lease time is after this, we must be dealing with an
@@ -86,14 +100,6 @@ class Strand < Sequel::Model
     respirate_metrics.old_strand = true
   end
 
-  # simplecov:disable
-  ps_sch = if Config.development?
-    Sequel.function(:least, 5, :try)
-  # simplecov:enable
-  else
-    Sequel.function(:least, Sequel[2]**Sequel.function(:least, :try, 20), 600) * Sequel.function(:random)
-  end
-
   # schedule also is an optimistic concurrency control key for the nap
   # handler's compare-and-set in #unsynchronized_run, which detects a
   # mid-run wake-up only by the stored value having changed.
@@ -107,24 +113,25 @@ class Strand < Sequel::Model
   # priority, e.g. when strand handling is running behind.
   SCHEDULE_NO_LATER_THAN_NOW = Sequel.function(:least, Sequel[:schedule], Sequel::CURRENT_TIMESTAMP) - Sequel.cast("1 microsecond", :interval)
 
-  TAKE_LEASE_PS = DB[:strand]
-    .returning
-    .where(
-      Sequel[id: DB[:strand].select(:id).where(id: :$id).for_no_key_update.skip_locked, exitval: nil] &
-        (Sequel[:lease] < Sequel::CURRENT_TIMESTAMP),
-    )
-    .prepare_sql_type(:update)
-    .prepare(:first, :strand_take_lease_and_reload,
-      lease: Sequel::CURRENT_TIMESTAMP + Sequel.cast("120 seconds", :interval),
-      try: Sequel[:try] + 1,
-      schedule: Sequel::CURRENT_TIMESTAMP + (ps_sch * Sequel.cast("1 second", :interval)))
+  TAKE_LEASE = Sequel::Postgres::AutoParameterize::PlaceholderLiteralizer.loader(DB.dataset) do |pl, ds|
+    ds.with_sql("UPDATE strand
+SET
+  lease = (CURRENT_TIMESTAMP + CAST('120 seconds' AS interval)),
+  try = (try + 1),
+  schedule = (CURRENT_TIMESTAMP + ((least(power(2, least(try, 20)), 600) * random()) * CAST('1 second' AS interval)))
+WHERE ((id IN (SELECT id FROM strand WHERE (id = ?) FOR NO KEY UPDATE SKIP LOCKED))
+  AND (exitval IS NULL)
+  AND (lease < CURRENT_TIMESTAMP))
+RETURNING *",
+      pl.arg)
+  end
 
-  RELEASE_LEASE_PS = DB[<<SQL, :$id, :$lease_time].prepare(:update, :strand_release_lease)
-UPDATE strand SET lease = now() - '1000 years'::interval WHERE id = ? AND lease = ?
-SQL
+  RELEASE_LEASE = Sequel::Postgres::AutoParameterize::PlaceholderLiteralizer.loader(DB.dataset) do |pl, ds|
+    ds.with_sql("UPDATE strand SET lease = now() - '1000 years'::interval WHERE id = ? AND lease = ? RETURNING id", pl.arg, pl.arg)
+  end
 
   def take_lease_and_reload
-    affected = TAKE_LEASE_PS.call(id:)
+    affected = TAKE_LEASE.first(id)
     lease_checked!(affected)
     return false unless affected
 
@@ -144,7 +151,7 @@ SQL
         end
       else
         begin
-          unless RELEASE_LEASE_PS.call(id:, lease_time:) == 1
+          unless RELEASE_LEASE.get(id, lease_time) == id
             Clog.emit("lease violated data", {lease_clear_debug_snapshot: this.all})
             raise InternalError, "BUG: lease violated"
           end
@@ -181,11 +188,17 @@ SQL
 
   # Dispatch the strand as soon as possible, for use by a strand that
   # finished work another strand waits for. A strand that is already
-  # overdue keeps its schedule, so waking it cannot demote it.
-  def wakeup_waiting_strand(key = "waiting_strand_id")
+  # overdue keeps its schedule, so waking it cannot demote it. If a
+  # semaphore argument is given, incr the semaphore (which includes
+  # the schedule change)
+  def wakeup_waiting_strand(key = "waiting_strand_id", semaphore: nil)
     if (id = stack[0].delete(key))
       modified!(:stack)
-      Strand.where(id:).update(schedule: SCHEDULE_NO_LATER_THAN_NOW)
+      if semaphore
+        Semaphore.incr(id, semaphore)
+      else
+        Strand.where(id:).update(schedule: SCHEDULE_NO_LATER_THAN_NOW)
+      end
     end
   end
 
@@ -199,14 +212,26 @@ SQL
   end
 
   def load(snap = nil)
-    Object.const_get("::Prog::" + prog).new(self, snap)
+    prog_class.new(self, snap)
+  end
+
+  def prog_class
+    Object.const_get("::Prog::" + prog)
+  end
+
+  def prog_run(&)
+    prog_class.new(self, false).run(&)
   end
 
   POSTGRES_SERVER_WITH_RESOURCE = ->(s) { s.is_a?(PostgresServer) && s.resource }
 
   def unsynchronized_run
     start_time = Time.now
-    prog_label = "#{prog}.#{label}"
+    run_prog = prog
+    run_label = label
+    prog_label = "#{run_prog}.#{run_label}"
+    outer_strand_run = Thread.current[:strand_run]
+    Thread.current[:strand_run] = [run_prog, run_label]
     top_frame = stack.first
 
     if label == top_frame["deadline_target"]
@@ -217,6 +242,7 @@ SQL
       top_frame.delete("deadline_start")
       top_frame.delete("deadline_page")
       top_frame.delete("deadline_notified")
+      top_frame.delete("deadline_message")
 
       modified!(:stack)
     end
@@ -242,7 +268,8 @@ SQL
           {}
         end
         extra_data.compact!
-        summary = "#{ubid} has an expired deadline! #{effective_prog}.#{label} did not reach #{frame["deadline_target"]} on time"
+        deadline_message = frame["deadline_message"]
+        summary = "#{ubid} #{deadline_message ? "did not #{deadline_message} within deadline" : "has an expired deadline"}! #{effective_prog}.#{label} did not reach #{frame["deadline_target"]} on time"
         if frame["deadline_page"] == false
           Clog.emit(summary, {expired_deadline: {strand: ubid, prog: effective_prog, label:, deadline_target: frame["deadline_target"]}.merge(extra_data)})
         else
@@ -265,77 +292,77 @@ SQL
 
     # Savepoint needed for correct error handling behavior when parent runs
     # child strands via #reap
-    DB.transaction(savepoint: true) do
-      prog_action = SemSnap.use(id) do |snap|
-        prg = load(snap)
-        catch(:prog_return) do
-          prg.public_send(:before_run)
-          prg.public_send(label)
-          nil
-        end
-      end
+    begin
+      prog_run do |prog_action|
+        case prog_action
+        when Prog::Base::Nap
+          raise validation_failed_error unless valid?
 
-      case prog_action
-      when Prog::Base::Nap
-        save_changes
-        seconds = prog_action.seconds
-        unless seconds == 0
-          closest_unnotified_deadline = stack.filter_map do |frame|
-            if frame["deadline_at"] && !frame["deadline_notified"]
-              Time.new(frame["deadline_at"])
+          seconds = prog_action.seconds
+          unless seconds == 0
+            closest_unnotified_deadline = stack.filter_map do |frame|
+              if frame["deadline_at"] && !frame["deadline_notified"]
+                Time.new(frame["deadline_at"])
+              end
+            end.min
+            if closest_unnotified_deadline
+              deadline_seconds = (closest_unnotified_deadline - Time.now).clamp(0, nil)
+              seconds = seconds.clamp(0, deadline_seconds) + 0.001
             end
-          end.min
-          if closest_unnotified_deadline
-            deadline_seconds = (closest_unnotified_deadline - Time.now).clamp(0, nil)
-            seconds = seconds.clamp(0, deadline_seconds) + 0.001
           end
-        end
 
-        # Compare-and-set with schedule as the optimistic concurrency
-        # control key: apply the nap only if schedule still holds the
-        # lease-time value. A concurrent wake wrote through
-        # SCHEDULE_NO_LATER_THAN_NOW, guaranteed to differ from it, so
-        # the wake-up schedule survives the nap.
-        scheduled = DB[<<SQL, schedule, seconds, id].get
-UPDATE strand
-SET try = 0,
-    schedule = CASE WHEN schedule = ? THEN now() + (? * '1 second'::interval)
-                      ELSE schedule END
-WHERE id = ?
-RETURNING schedule
-SQL
-        # For convenience, reflect the updated record's schedule content
-        # in the model object, but since it's fresh, remove it from the
-        # changed columns so save_changes won't update it again.
-        self.schedule = scheduled
-        changed_columns.delete(:schedule)
-      when Prog::Base::Hop
-        hp = prog_action
-        last_changed_at = Time.new(top_frame["last_label_changed_at"])
-        Clog.emit("hopped", {strand_hopped: {strand: ubid, duration: Time.now - last_changed_at, from: prog_label, to: "#{hp.new_prog}.#{hp.new_label}"}})
-        top_frame["last_label_changed_at"] = time_string(Time.now)
-        modified!(:stack)
+          # Compare-and-set with schedule as the optimistic concurrency
+          # control key: apply the nap only if schedule still holds the
+          # lease-time value. A concurrent wake wrote through
+          # SCHEDULE_NO_LATER_THAN_NOW, guaranteed to differ from it, so
+          # the wake-up schedule survives the nap.
+          values[:schedule] = Sequel.lit("CASE WHEN schedule = ? THEN now() + (? * '1 second'::interval) ELSE schedule END", schedule, seconds)
+          modified!(:schedule)
 
-        update(**hp.strand_update_args, try: 0)
-      when Prog::Base::Exit
-        ext = prog_action
-        last_changed_at = Time.new(top_frame["last_label_changed_at"])
-        Clog.emit("exited", {strand_exited: {strand: ubid, duration: Time.now - last_changed_at, from: prog_label}})
+          self.try = 0
+          save_changes(validate: false)
+        when Prog::Base::Hop
+          hp = prog_action
+          label_duration = Time.now - Time.new(top_frame["last_label_changed_at"])
+          Clog.emit("hopped", {strand_hopped: {strand: ubid, duration: label_duration, from: prog_label, to: "#{hp.new_prog}.#{hp.new_label}"}})
+          to = (hp.new_prog == run_prog) ? hp.new_label.to_s : "#{hp.new_prog}.#{hp.new_label}"
+          ControlPlaneMetrics.observe_strand_label(prog: run_prog, label: run_label, outcome: "hop", to:, duration: label_duration)
+          top_frame["last_label_changed_at"] = time_string(Time.now)
+          modified!(:stack)
+          set(**hp.strand_update_args, try: 0)
+          raise validation_failed_error unless valid?
 
-        update(exitval: ext.exitval, retval: nil)
-        if parent_id
-          @exited = true
+          values[:schedule] = hp.schedule
+          modified!(:schedule)
+          save_changes(validate: false)
+        when Prog::Base::Exit
+          ext = prog_action
+          label_duration = Time.now - Time.new(top_frame["last_label_changed_at"])
+          Clog.emit("exited", {strand_exited: {strand: ubid, duration: label_duration, from: prog_label}})
+          ControlPlaneMetrics.observe_strand_label(prog: run_prog, label: run_label, outcome: "exit", to: "", duration: label_duration)
+
+          self.exitval = ext.exitval
+          self.retval = nil
+
+          if parent_id
+            raise validation_failed_error unless valid?
+            values[:schedule] = Sequel::CURRENT_TIMESTAMP
+            modified!(:schedule)
+            save_changes(validate: false)
+            @exited = true
+          else
+            save_changes
+            # No parent Strand to reap here, so self-reap.
+            semaphores_dataset.delete
+            destroy
+            @deleted = true
+          end
         else
-          # No parent Strand to reap here, so self-reap.
-          semaphores_dataset.destroy
-          destroy
-          @deleted = true
+          raise InternalError, "BUG: Prog #{prog}##{label} did not provide flow control"
         end
-      else
-        raise InternalError, "BUG: Prog #{prog}##{label} did not provide flow control"
-      end
 
-      prog_action
+        prog_action
+      end
     rescue RunError, InternalError, Sequel::DatabaseDisconnectError, Sequel::DatabaseConnectionError
       raise
     rescue => ex
@@ -348,7 +375,9 @@ SQL
       raise RunError.new(self)
     end
   ensure
+    Thread.current[:strand_run] = outer_strand_run
     duration = Time.now - start_time
+    ControlPlaneMetrics.observe_strand_run(prog: run_prog, label: run_label, duration:)
     Clog.emit("finished strand", {strand_finished: {strand: ubid, try:, duration:, prog_label:}}) if duration > 1
   end
 
@@ -363,9 +392,7 @@ SQL
         raise(ret.exception) if ret.is_a?(Prog::Base::ChildRunError)
 
         now = Time.now
-        if now > deadline ||
-            (ret.is_a?(Prog::Base::Nap) && ret.seconds != 0) ||
-            ret.is_a?(Prog::Base::Exit)
+        if now > deadline || !ret.allow_another_run?
           return ret
         end
       end

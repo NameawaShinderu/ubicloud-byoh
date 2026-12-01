@@ -91,6 +91,28 @@ RSpec.describe Clover, "postgres" do
     end
 
     describe "create" do
+      it "with a private subnet IPv4 range" do
+        post "/project/#{project.ubid}/location/eu-central-h1/postgres/test-postgres-range", {
+          size: "standard-2",
+          storage_size: 64,
+          private_subnet_ipv4_range: "172.17.0.0/20",
+        }.to_json
+
+        expect(last_response.status).to eq(200)
+        expect(PostgresResource.first(name: "test-postgres-range").private_subnet.net4.to_s).to eq("172.17.0.0/20")
+      end
+
+      it "with an invalid private subnet IPv4 range" do
+        post "/project/#{project.ubid}/location/eu-central-h1/postgres/test-postgres-range", {
+          size: "standard-2",
+          storage_size: 64,
+          private_subnet_ipv4_range: "8.8.8.0/24",
+        }.to_json
+
+        expect(last_response).to have_api_error(400, "Validation failed for following fields: private_subnet_ipv4_range")
+        expect(PostgresResource.where(name: "test-postgres-range").count).to eq(0)
+      end
+
       it "success" do
         post "/project/#{project.ubid}/location/eu-central-h1/postgres/test-postgres-no-ha", {
           size: "standard-2",
@@ -142,17 +164,20 @@ RSpec.describe Clover, "postgres" do
         expect(response_body["pg_config"]).to eq({"wal_level" => "logical"})
       end
 
-      it "fails if invalid flavor is used" do
-        post "/project/#{project.ubid}/location/eu-central-h1/postgres/test-postgres-invalid", {
+      it "ignores submitted flavor" do
+        post "/project/#{project.ubid}/location/eu-central-h1/postgres/test-postgres-config", {
           size: "standard-2",
           storage_size: 64,
           flavor: "invalid",
         }.to_json
-        expect(last_response.status).to eq(400)
+        expect(last_response.status).to eq(200)
+        expect(JSON.parse(last_response.body)["name"]).to eq("test-postgres-config")
+        expect(JSON.parse(last_response.body)["flavor"]).to eq("standard")
       end
 
       it "invalid location" do
-        post "/project/#{project.ubid}/location/eu-north-h1/postgres/test-postgres", {
+        project.set_ff_visible_locations(["latitude-fra"])
+        post "/project/#{project.ubid}/location/eu-central-a1/postgres/test-postgres", {
           size: "standard-2",
           storage_size: 64,
           ha_type: "sync",
@@ -217,6 +242,49 @@ RSpec.describe Clover, "postgres" do
 
         expect(last_response.status).to eq(200)
         expect(JSON.parse(last_response.body)["tags"]).to eq([{"key" => "env", "value" => "prod"}, {"key" => "team", "value" => "devops"}])
+      end
+
+      it "fails to create if project has hit spending cutoff" do
+        project.update(cutoff_at: Time.now)
+        post "/project/#{project.ubid}/location/eu-central-h1/postgres/test-postgres-no-ha", {
+          size: "standard-2",
+          storage_size: 64,
+          ha_type: "none",
+        }.to_json
+
+        expect(last_response).to have_api_error(400, "This project has been cut off from additional spending.")
+        expect(PostgresResource[name: "test-postgres-no-ha"]).to be_nil
+      end
+
+      it "fails to update database properties if project has hit spending cutoff" do
+        project.update(cutoff_at: Time.now)
+        patch "/project/#{project.ubid}/location/#{pg.display_location}/postgres/#{pg.name}", {
+          size: "standard-8",
+        }.to_json
+
+        expect(last_response).to have_api_error(400, "This project has been cut off from additional spending.")
+        expect(pg.reload.target_vm_size).to eq("standard-2")
+      end
+
+      it "fails to create read-replica if project has hit spending cutoff" do
+        project.update(cutoff_at: Time.now)
+        post "/project/#{project.ubid}/location/eu-central-h1/postgres/#{pg.name}/read-replica", {
+          name: "my-read-replica",
+        }.to_json
+
+        expect(last_response).to have_api_error(400, "This project has been cut off from additional spending.")
+        expect(PostgresResource[name: "my-read-replica"]).to be_nil
+      end
+
+      it "fails to restore if project has hit spending cutoff" do
+        project.update(cutoff_at: Time.now)
+        post "/project/#{project.ubid}/location/#{pg.display_location}/postgres/#{pg.name}/restore", {
+          name: "restored-pg",
+          restore_target: Time.now.utc.to_datetime.rfc3339,
+        }.to_json
+
+        expect(last_response).to have_api_error(400, "This project has been cut off from additional spending.")
+        expect(PostgresResource[name: "restored-pg"]).to be_nil
       end
 
       it "can update database properties" do
@@ -336,22 +404,20 @@ RSpec.describe Clover, "postgres" do
       it "can scale down storage if the requested size is enough for existing data" do
         expect(project).to receive(:postgres_resources_dataset).and_return(instance_double(PostgresResource.dataset.class, first: pg, association_join: instance_double(Sequel::Dataset, sum: 1))).at_least(:once)
         expect(described_class).to receive(:authorized_project).with(user, project.id).and_return(project)
-        POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].insert(postgres_server_id: pg.representative_server.id, data_disk_usage_percent: 5, observed_at: Time.now)
+        DB[:postgres_disk_usage_monitor].insert(postgres_server_id: pg.representative_server.id, data_disk_usage_percent: 5, observed_at: Time.now)
 
         patch "/project/#{project.ubid}/location/#{pg.display_location}/postgres/#{pg.name}", {
           storage_size: 64,
         }.to_json
 
         expect(pg.reload.target_storage_size_gib).to eq(64)
-      ensure
-        POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].where(postgres_server_id: pg.representative_server.id).delete
       end
 
       it "does not scale down storage if the requested size is too small for existing data" do
         expect(project).to receive(:postgres_resources_dataset).and_return(instance_double(Sequel::Dataset, first: pg))
         expect(described_class).to receive(:authorized_project).with(user, project.id).and_return(project)
         expect(pg.representative_server).to receive(:storage_size_gib).and_return(128).at_least(:once)
-        POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].insert(postgres_server_id: pg.representative_server.id, data_disk_usage_percent: 95, observed_at: Time.now)
+        DB[:postgres_disk_usage_monitor].insert(postgres_server_id: pg.representative_server.id, data_disk_usage_percent: 95, observed_at: Time.now)
 
         patch "/project/#{project.ubid}/location/#{pg.display_location}/postgres/#{pg.name}", {
           storage_size: 64,
@@ -359,8 +425,6 @@ RSpec.describe Clover, "postgres" do
 
         expect(pg.reload.target_storage_size_gib).to eq(128)
         expect(last_response).to have_api_error(400, "Validation failed for following fields: storage_size", {"storage_size" => "Insufficient storage size is requested. It is only possible to reduce the storage size if the current usage is less than 80% of the requested size."})
-      ensure
-        POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].where(postgres_server_id: pg.representative_server.id).delete
       end
 
       it "returns error message if current usage is unknown" do
@@ -375,7 +439,7 @@ RSpec.describe Clover, "postgres" do
       it "blocks scale down if the disk usage observation is stale" do
         expect(project).to receive(:postgres_resources_dataset).and_return(instance_double(PostgresResource.dataset.class, first: pg, association_join: instance_double(Sequel::Dataset, sum: 1))).at_least(:once)
         expect(described_class).to receive(:authorized_project).with(user, project.id).and_return(project)
-        POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].insert(postgres_server_id: pg.representative_server.id, data_disk_usage_percent: 5, observed_at: Time.now - PostgresServer::DISK_USAGE_MAX_AGE_SECONDS - 60)
+        DB[:postgres_disk_usage_monitor].insert(postgres_server_id: pg.representative_server.id, data_disk_usage_percent: 5, observed_at: Time.now - PostgresServer::DISK_USAGE_MAX_AGE_SECONDS - 60)
 
         patch "/project/#{project.ubid}/location/#{pg.display_location}/postgres/#{pg.name}", {
           storage_size: 64,
@@ -383,8 +447,6 @@ RSpec.describe Clover, "postgres" do
 
         expect(last_response.status).to eq(400)
         expect(JSON.parse(last_response.body)["error"]["message"]).to eq("Metrics unavailable right now to verify scale down safety")
-      ensure
-        POSTGRES_MONITOR_DB[:postgres_disk_usage_monitor].where(postgres_server_id: pg.representative_server.id).delete
       end
 
       it "blocks scale down if there is no disk usage observation" do
@@ -418,6 +480,18 @@ RSpec.describe Clover, "postgres" do
         }.to_json
 
         expect(last_response.status).to eq(200)
+      end
+
+      it "read-replica with a private subnet IPv4 range" do
+        expect(PostgresTimeline).to receive(:earliest_restore_time).and_return(true)
+
+        post "/project/#{project.ubid}/location/eu-central-h1/postgres/#{pg.name}/read-replica", {
+          name: "my-read-replica-with-range",
+          private_subnet_ipv4_range: "172.17.0.0/20",
+        }.to_json
+
+        expect(last_response.status).to eq(200)
+        expect(PostgresResource.first(name: "my-read-replica-with-range").private_subnet.net4.to_s).to eq("172.17.0.0/20")
       end
 
       it "read-replica inherits init_script from parent" do
@@ -772,6 +846,22 @@ RSpec.describe Clover, "postgres" do
         }.to_json
 
         expect(last_response.status).to eq(200)
+      end
+
+      it "restore with a private subnet IPv4 range" do
+        backup = Struct.new(:key, :last_modified)
+        restore_target = Time.now.utc
+        create_minio_cluster_for_blob_storage
+        expect(Minio::Client).to receive(:new).and_return(instance_double(Minio::Client, list_objects: [backup.new("basebackups_005/backup_stop_sentinel.json", restore_target - 10 * 60)])).at_least(:once)
+
+        post "/project/#{project.ubid}/location/#{pg.display_location}/postgres/#{pg.name}/restore", {
+          name: "restored-pg-with-range",
+          restore_target: restore_target.to_datetime.rfc3339,
+          private_subnet_ipv4_range: "172.17.0.0/20",
+        }.to_json
+
+        expect(last_response.status).to eq(200)
+        expect(PostgresResource.first(name: "restored-pg-with-range").private_subnet.net4.to_s).to eq("172.17.0.0/20")
       end
 
       it "restore inherits init_script from parent" do

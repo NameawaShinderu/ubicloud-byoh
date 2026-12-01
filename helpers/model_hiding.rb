@@ -20,6 +20,7 @@ class Clover < Roda
         ::BillingInfo => [:update_or_create_stripe_customer],
         ::DiscountCode => [:first],
         ::FirewallRule => [:cidr_for_source_type, :protocol_and_range_for_port_type, :port_options, :source_options],
+        ::GithubCacheEntry => [:presigned_url_expires_in],
         ::GithubInstallation => [:with_github_installation_id],
         ::GithubRepository => [:cache_size_limit],
         ::InferenceEndpoint => [:is_public],
@@ -32,11 +33,15 @@ class Clover < Roda
         ::OidcProvider => [:[], :name_for_ubid, :identity_name_hash, :with_pk!],
         ::ParseableResource => [:client_for_project],
         ::PaymentMethod => [:fraud?],
-        ::PostgresResource => [:default_flavor, :default_version, :ha_type_none, :generate_postgres_options, :maintenance_hour_options, :maintenance_window_days_mask],
+        ::PostgresLogDestination => [:url_prefix],
+        ::PostgresResource => [:default_version, :ha_type_none, :generate_postgres_options, :maintenance_hour_options, :maintenance_window_days_mask],
         ::PostgresServer => [:victoria_metrics_client, :restart_sensitive_params],
+        ::PrivateLinkServiceAwsResource => [:supported_regions],
         ::SubjectTag => [:admin_tag?, :options_for_project, :subject_id_map_for_project_and_accounts],
+        ::UsageAlert => [:create, :find_or_new],
         ::VictoriaMetricsResource => [:client_for_project],
         ::Vm => [:from_runtime_jwt_payload, :maintenance_hour_options],
+        ::VmHost => [:available_to_project],
       }.freeze
       ALLOWED_CALLS.each_value(&:freeze)
       ALLOWED_MODELS = [
@@ -51,13 +56,11 @@ class Clover < Roda
         ::MachineImage,
         ::MachineImageVersion,
         ::PostgresInitScript,
-        ::PostgresLogDestination,
         ::PostgresMetricDestination,
         ::PrivateSubnet,
         ::Project,
         ::SshPublicKey,
         ::Strand,
-        ::UsageAlert,
       ].freeze
       DEFAULT_ALLOW = [:===, :create, :create_with_id, :new, :new_with_id, :ubid_format, :ubid_type].freeze
 

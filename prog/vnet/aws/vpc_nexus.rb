@@ -5,6 +5,7 @@ class Prog::Vnet::Aws::VpcNexus < Prog::Base
   subject_is :private_subnet
 
   label def start
+    register_deadline("wait", 10 * 60, message: "finish setup")
     # PrivateSubnetAwsResource and AwsSubnet records are created in SubnetNexus.assemble
     vpc_response = client.describe_vpcs({filters: [{name: "tag:Name", values: [private_subnet.name]}]})
 
@@ -197,13 +198,32 @@ class Prog::Vnet::Aws::VpcNexus < Prog::Base
 
   label def destroy
     if private_subnet.nics.any? { |n| !n.vm_id.nil? }
-      register_deadline(nil, 10 * 60, allow_extension: true) if private_subnet.nics.any? { |n| n.vm&.prevent_destroy_set? }
+      register_deadline(nil, 10 * 60, allow_extension: true, message: "finish destroying") if private_subnet.nics.any? { |n| n.vm&.prevent_destroy_set? }
 
       Clog.emit("Cannot destroy subnet with active nics, first clean up the attached resources", private_subnet)
 
       nap 5
     end
-    register_deadline(nil, 10 * 60)
+
+    # Private link services keep NLB interfaces in the AZ subnets and use the
+    # security groups, so they go first. The delete route refuses a subnet
+    # that has services; this covers the internal path
+    # (PrivateSubnet#incr_destroy_if_only_used_internally).
+    pls_ds = private_subnet.private_link_services_dataset
+    unless pls_ds.empty?
+      Semaphore.incr(pls_ds.exclude(id: Semaphore.where(name: ["destroy", "destroying"]).select(:strand_id)).select(:id), "destroy")
+      Clog.emit("Cannot destroy subnet with private link services, waiting for them to be destroyed", private_subnet)
+
+      nap 5
+    end
+
+    peerings = private_subnet.vpc_peerings_dataset
+    unless peerings.empty?
+      VpcPeering.incr_destroy(peerings.not_deleting.select(:id))
+      Clog.emit("Cannot destroy subnet with VPC peerings, waiting for them to be destroyed", private_subnet)
+      nap 5
+    end
+    register_deadline(nil, 10 * 60, message: "finish destroying")
     decr_destroy
     private_subnet.nics.each(&:incr_destroy)
     private_subnet.remove_all_firewalls
@@ -263,6 +283,7 @@ class Prog::Vnet::Aws::VpcNexus < Prog::Base
       client.delete_vpc({vpc_id: private_subnet_aws_resource.vpc_id})
     rescue Aws::EC2::Errors::DependencyViolation => e
       Clog.emit("VPC has dependencies, retrying subnet cleanup", {vpc_dependency: {vpc_id: private_subnet_aws_resource.vpc_id, error: e.message}})
+      nap 5 if reject_inbound_peering_requests
       raise e
     rescue Aws::EC2::Errors::InvalidVpcIDNotFound
       # VPC already deleted
@@ -328,5 +349,18 @@ class Prog::Vnet::Aws::VpcNexus < Prog::Base
       {name: "vpc-id", values: [private_subnet_aws_resource.vpc_id]},
       {name: "service-name", values: [guardduty_service_name]},
     ]}).vpc_endpoints.first
+  end
+
+  def reject_inbound_peering_requests
+    pending = client.describe_vpc_peering_connections({filters: [
+      {name: "accepter-vpc-info.vpc-id", values: [private_subnet_aws_resource.vpc_id]},
+      {name: "status-code", values: ["pending-acceptance"]},
+    ]}).flat_map(&:vpc_peering_connections)
+    pending.each do
+      client.reject_vpc_peering_connection({vpc_peering_connection_id: it.vpc_peering_connection_id})
+    rescue Aws::EC2::Errors::InvalidStateTransition
+      nil
+    end
+    !pending.empty?
   end
 end

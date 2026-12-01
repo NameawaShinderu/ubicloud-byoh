@@ -37,8 +37,8 @@ class Prog::Minio::MinioServerNexus < Prog::Base
       )
 
       id = ubid.to_uuid
-      MinioServer.create_with_id(id, minio_pool_id:, vm_id: vm_st.id, index:)
-      Strand.create_with_id(id, prog: "Minio::MinioServerNexus", label: "start")
+      minio_server = MinioServer.create_with_id(id, minio_pool_id:, vm_id: vm_st.id, index:)
+      Strand.create_with_id(minio_server, prog: "Minio::MinioServerNexus", label: "start")
     end
   end
 
@@ -54,7 +54,7 @@ class Prog::Minio::MinioServerNexus < Prog::Base
     minio_server.incr_initial_provisioning
     minio_server.incr_pin_net_threads
 
-    register_deadline("wait", 10 * 60)
+    register_deadline("wait", 10 * 60, message: "finish setup")
 
     minio_server.cluster.dns_zone&.insert_record(record_name: cluster.hostname, type: "A", ttl: 10, data: vm.ip4_string)
 
@@ -72,6 +72,7 @@ class Prog::Minio::MinioServerNexus < Prog::Base
       minio_server.hostname,
       cluster.dns_zone.id,
       waiting_strand_id: minio_server.id,
+      num_auto_restarts: 100,
     ).id
     hop_wait_certificates
   end
@@ -120,7 +121,7 @@ class Prog::Minio::MinioServerNexus < Prog::Base
     end
 
     when_switch_to_public_certs_set? do
-      register_deadline("wait", 30 * 60)
+      register_deadline("wait", 30 * 60, message: "finish switching to public certificates")
       hop_switch_to_public_certs
     end
 
@@ -148,8 +149,15 @@ class Prog::Minio::MinioServerNexus < Prog::Base
 
     refresh_after = cluster.uses_publicly_signed_certificates? ? 60 * 60 * 24 * 7 : 60 * 60 * 24 * 30
     if minio_server.certificate_last_checked_at < Time.now - refresh_after
-      register_deadline("wait", 30 * 60)
+      register_deadline("wait", 30 * 60, message: "finish refreshing certificates")
       hop_refresh_certificates
+    end
+
+    when_cert_renewed_set? do
+      wait_for_public_cert("refresh_cert_id")
+      incr_reconfigure
+      decr_cert_renewed
+      nap 0
     end
 
     nap 10
@@ -159,13 +167,14 @@ class Prog::Minio::MinioServerNexus < Prog::Base
     if cluster.uses_publicly_signed_certificates?
       minio_server.update(certificate_last_checked_at: Time.now)
 
-      if OpenSSL::X509::Certificate.new(minio_server.cert).not_after < Time.now + 60 * 60 * 24 * 21
+      if OpenSSL::X509::Certificate.new(minio_server.cert).not_after < Time.now + 60 * 60 * 24 * 21 && !refresh_cert_id
         self.current_cert_id = self.refresh_cert_id = Prog::Vnet::CertNexus.assemble(
           minio_server.hostname,
           cluster.dns_zone.id,
           waiting_strand_id: minio_server.id,
+          wakeup_semaphore: "cert_renewed",
+          num_auto_restarts: 100,
         ).id
-        hop_wait_refresh_public_cert
       end
 
       hop_wait
@@ -174,12 +183,6 @@ class Prog::Minio::MinioServerNexus < Prog::Base
     cert, cert_key = create_certificate
     minio_server.update(cert:, cert_key:, certificate_last_checked_at: Time.now)
 
-    incr_reconfigure
-    hop_wait
-  end
-
-  label def wait_refresh_public_cert
-    wait_for_public_cert("refresh_cert_id")
     incr_reconfigure
     hop_wait
   end
@@ -230,7 +233,7 @@ class Prog::Minio::MinioServerNexus < Prog::Base
   end
 
   label def unavailable
-    register_deadline("wait", 10 * 60)
+    register_deadline("wait", 10 * 60, message: "become available")
 
     reap(fallthrough: true)
     nap 5 unless strand.children_dataset.where(prog: "Minio::MinioServerNexus", label: "minio_restart").empty?
@@ -245,7 +248,7 @@ class Prog::Minio::MinioServerNexus < Prog::Base
   end
 
   label def destroy
-    register_deadline(nil, 10 * 60)
+    register_deadline(nil, 10 * 60, message: "finish destroying")
     decr_destroy
     minio_server.cluster.dns_zone&.delete_record(record_name: cluster.hostname, type: "A", data: vm.ip4_string)
     Cert.incr_destroy(current_cert_id) if current_cert_id
@@ -269,7 +272,20 @@ class Prog::Minio::MinioServerNexus < Prog::Base
 
   def wait_public_cert(cert_id)
     cert = Cert.with_pk!(cert_id)
-    nap(10 * 60) unless cert.cert
+    unless cert.cert
+      when_cert_renewed_set? do
+        Prog::PageNexus.assemble("Cert not available after cert_renewed semaphore set for #{minio_server.ubid}",
+          ["CertRenewal", minio_server.id],
+          minio_server.ubid,
+          resource_id: minio_server.id)
+        # Something is majorly wrong at this point. However, there isn't a point of
+        # continuing to retry this code, so after sending the page, decrement the semaphore.
+        decr_cert_renewed
+        nap(0)
+      end
+
+      nap(10 * 60)
+    end
 
     minio_server.update(cert: cert.cert, cert_key: OpenSSL::PKey::EC.new(cert.csr_key).to_pem)
   end

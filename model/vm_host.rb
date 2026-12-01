@@ -11,8 +11,8 @@ class VmHost < Sequel::Model
   one_to_one :provider, key: :id, class: :HostProvider, read_only: true
   one_to_one :inventory, key: :id, class: :VmHostInventory, read_only: true
   one_to_many :assigned_host_addresses, key: :host_id, read_only: true
-  one_to_many :spdk_installations, remover: nil, clearer: nil
-  one_to_many :vhost_block_backends, remover: nil, clearer: nil
+  one_to_many :spdk_installations, adder: nil, remover: nil, clearer: nil
+  one_to_many :vhost_block_backends, adder: nil, remover: nil, clearer: nil
   one_to_many :storage_devices, remover: nil, clearer: nil
   one_to_many :pci_devices, read_only: true
   one_to_many :boot_images, read_only: true
@@ -29,9 +29,13 @@ class VmHost < Sequel::Model
   # pvm_retry, pvm_uninstall and pvm_upgrade are bin/byoh-virt's
   # requests to a pvm host's HostNexus (docs/byoh/NO_KVM.md section 6.7);
   # it acts on them only on pvm hosts.
-  plugin SemaphoreMethods, :checkup, :reboot, :hardware_reset, :destroy, :graceful_reboot, :configure_metrics, :patch, :pvm_retry, :pvm_uninstall, :pvm_upgrade
+  plugin SemaphoreMethods, :checkup, :reboot, :hardware_reset, :destroy, :graceful_reboot, :configure_metrics, :patch,
+    :enable_csum_guard, :disable_csum_guard, :upgrade_ubiblk, :configure_storage_trim, :pvm_retry, :pvm_uninstall, :pvm_upgrade
   include HealthMonitorMethods
   include MetricsTargetMethods
+
+  # Vm::HostNexus labels in which the host may be down
+  DOWN_STRAND_LABELS = %w[unavailable prep_reboot reboot prep_hardware_reset hardware_reset].freeze
 
   def active_vms_dataset
     vms_dataset.exclude(display_state: "deleting")
@@ -51,6 +55,8 @@ class VmHost < Sequel::Model
   # location. A generic host still in a non-BYOH location keeps the
   # behaviour it had before locations carried a network profile.
   def byoh? = provider_name == HostProvider::GENERIC_PROVIDER_NAME && location.byoh?
+
+  def provider_api? = HostProvider::API_PROVIDER_NAMES.include?(provider_name)
 
   def sshable_host
     sshable.host
@@ -160,6 +166,14 @@ class VmHost < Sequel::Model
       .where(Sequel[:ipv4_address][:reserved] => false, Sequel[:address][:exposure] => IP4_EXPOSURE_POOLS.fetch(exposure))
       .exclude(assigned_vm_addresses_dataset.where(ip: Sequel[:ipv4_address][:ip]).select(1).exists)
       .order { random.function }
+      # Concurrent allocations on the host see the same free addresses until
+      # one of them commits. Lock the chosen address and skip the ones other
+      # allocations have locked, so allocations in progress pick different
+      # addresses instead of colliding on assigned_vm_address's unique key.
+      # Lock only the ipv4_address row: every pick on a subnet joins the same
+      # address row, and if that row were locked too, SKIP LOCKED would find
+      # no address while another pick is in progress.
+      .lock_style("FOR NO KEY UPDATE OF ipv4_address SKIP LOCKED")
       .first
 
     return [nil, nil, nil] unless res
@@ -204,6 +218,14 @@ class VmHost < Sequel::Model
 
   def sshable_address
     assigned_host_addresses_dataset.first { {family(ip) => 4} }
+  end
+
+  def self.available_to_project(project_id)
+    dedicated_location_ids = Location.where(dedicated: true).select(:id)
+    Sequel.|(
+      Sequel.&({Sequel[:vm_host][:project_id] => nil}, Sequel.~(Sequel[:vm_host][:location_id] => dedicated_location_ids)),
+      {Sequel[:vm_host][:project_id] => project_id},
+    )
   end
 
   def io_cpu_count
@@ -495,12 +517,14 @@ class VmHost < Sequel::Model
       check_byoh_storage_smart(probe, device_names) &&
         check_storage_read_write(ssh_session, device_names, test_file_suffix:) &&
         check_storage_kernel_logs(ssh_session, device_names) &&
-        check_byoh_clock_source(probe)
+        check_byoh_clock_source(probe) &&
+        check_systemd_responds(ssh_session)
     else
       check_storage_smart(ssh_session, device_names) &&
         check_storage_read_write(ssh_session, device_names, test_file_suffix:) &&
         check_storage_kernel_logs(ssh_session, device_names) &&
-        check_clock_source(ssh_session)
+        check_clock_source(ssh_session) &&
+        check_systemd_responds(ssh_session)
     end
   end
 
@@ -516,6 +540,12 @@ class VmHost < Sequel::Model
     clock_status = ByohHealthProbe.clock_ok?(probe, arch)
     Clog.emit("unexpected clock source", {unexpected_clock_source: {vm_host_ubid: ubid, clock_source: probe["clocksource"].strip, virt: probe["virt"].strip}}) unless clock_status
     clock_status
+  end
+
+  def check_systemd_responds(ssh_session)
+    responds = ssh_session.exec!("timeout 10 sudo systemctl show --property=SystemState --value").exitstatus == 0
+    Clog.emit("systemd does not respond", {systemd_not_responding: {vm_host_ubid: ubid}}) unless responds
+    responds
   end
 
   # The same upstream resolvers the per-VM dnsmasq forwards to (see
@@ -546,9 +576,36 @@ class VmHost < Sequel::Model
 
     pulse.merge!(dns_egress_pulse(session, previous_pulse, "4"))
     # A ULA-only BYOH host has no IPv6 path to the internet to probe.
-    pulse.merge!(dns_egress_pulse(session, previous_pulse, "6")) if net6 && ipv6_mode == "gua"
+    pulse.merge!(dns_egress_pulse(session, previous_pulse, "6")) if net6 && !ipv6_disabled && ipv6_mode == "gua"
+    pulse.merge!(kernel_taint_pulse(session, previous_pulse))
 
     pulse
+  end
+
+  KERNEL_TAINT_PAGE_FLAGS = {"machine check" => 1 << 4, "bad page" => 1 << 5, "oops" => 1 << 7, "soft lockup" => 1 << 14}.freeze
+
+  # The flags stay set until reboot, so act only when they change: paging
+  # on every pulse would cancel an operator's resolve of the page.
+  def kernel_taint_pulse(session, previous_pulse)
+    taint = begin
+      Integer(session[:ssh_session].exec!("cat /proc/sys/kernel/tainted").strip, 10)
+    rescue IOError, Errno::ECONNRESET
+      raise
+    rescue => e
+      Clog.emit("Kernel taint read exception on VmHost #{ubid}", Util.exception_to_hash(e))
+      return previous_pulse.slice(:kernel_taint_flags)
+    end
+
+    flags = KERNEL_TAINT_PAGE_FLAGS.filter_map { |name, bit| name if taint.anybits?(bit) }
+    unless flags == previous_pulse[:kernel_taint_flags]
+      if flags.empty?
+        Page.from_tag_parts("VmHostKernelTainted", id)&.incr_resolve
+      else
+        Prog::PageNexus.assemble("#{ubid} kernel tainted (#{flags.join(", ")}): investigate", ["VmHostKernelTainted", id], ubid, resource_id: id, severity: "warning", extra_data: {"taint" => taint})
+      end
+    end
+
+    {kernel_taint_flags: flags}
   end
 
   # DNS egress failures page (severity warning) instead of feeding the
@@ -594,6 +651,7 @@ class VmHost < Sequel::Model
       max_file_retention: 120,
       interval: "15s",
       additional_labels: {ubicloud_resource_id: ubid},
+      exclude_metrics: ["[{,]device=\"vetho"],
       metrics_dir: "/home/rhizome/host/metrics",
       project_id: Config.monitoring_service_project_id,
     }
@@ -607,7 +665,7 @@ class VmHost < Sequel::Model
     target_location = Location.with_pk!(target_location_id)
 
     target_image_names = %w[github-ubuntu-2404 github-ubuntu-2204].freeze
-    target_image_names += %w[ubuntu-noble ubuntu-jammy almalinux-9 debian-12 postgres-ubuntu-2204 postgres-ubuntu-2604].freeze unless target_location.id == Location::GITHUB_RUNNERS_ID
+    target_image_names += %w[ubuntu-resolute ubuntu-noble ubuntu-jammy almalinux-10 almalinux-9 debian-13 debian-12 postgres-ubuntu-2204 postgres-ubuntu-2604].freeze unless target_location.id == Location::GITHUB_RUNNERS_ID
 
     DB.ignore_duplicate_queries do
       target_image_names.each { |image_name| download_boot_image(image_name) }
@@ -645,10 +703,14 @@ end
 #  network_check      | jsonb                    |
 #  virt_probe         | jsonb                    |
 #  virt_tier          | text                     | NOT NULL DEFAULT 'kvm'::text
+#  project_id         | uuid                     |
+#  csum_guard_enabled | boolean                  | NOT NULL DEFAULT false
+#  ipv6_disabled      | boolean                  | NOT NULL DEFAULT false
 # Indexes:
-#  vm_host_pkey     | PRIMARY KEY btree (id)
-#  vm_host_ip6_key  | UNIQUE btree (ip6)
-#  vm_host_net6_key | UNIQUE btree (net6)
+#  vm_host_pkey             | PRIMARY KEY btree (id)
+#  vm_host_ip6_key          | UNIQUE btree (ip6)
+#  vm_host_net6_key         | UNIQUE btree (net6)
+#  vm_host_project_id_index | btree (project_id) WHERE project_id IS NOT NULL
 # Check constraints:
 #  core_allocation_limit          | (used_cores <= total_cores)
 #  hugepages_allocation_limit     | (used_hugepages_1g <= total_hugepages_1g)
@@ -660,12 +722,14 @@ end
 # Foreign key constraints:
 #  vm_host_id_fkey          | (id) REFERENCES sshable(id)
 #  vm_host_location_id_fkey | (location_id) REFERENCES location(id)
+#  vm_host_project_id_fkey  | (project_id) REFERENCES project(id)
 # Referenced By:
 #  address               | address_routed_to_host_id_fkey        | (routed_to_host_id) REFERENCES vm_host(id)
 #  assigned_host_address | assigned_host_address_host_id_fkey    | (host_id) REFERENCES vm_host(id)
 #  boot_image            | boot_image_vm_host_id_fkey            | (vm_host_id) REFERENCES vm_host(id)
 #  byoh_pvm_guest_kernel | byoh_pvm_guest_kernel_vm_host_id_fkey | (vm_host_id) REFERENCES vm_host(id) ON DELETE CASCADE
 #  byoh_pvm_host         | byoh_pvm_host_vm_host_id_fkey         | (vm_host_id) REFERENCES vm_host(id) ON DELETE CASCADE
+#  detachable_volume     | detachable_volume_vm_host_id_fkey     | (vm_host_id) REFERENCES vm_host(id)
 #  gpu_partition         | gpu_partition_vm_host_id_fkey         | (vm_host_id) REFERENCES vm_host(id)
 #  host_provider         | host_provider_id_fkey                 | (id) REFERENCES vm_host(id)
 #  pci_device            | pci_device_vm_host_id_fkey            | (vm_host_id) REFERENCES vm_host(id)

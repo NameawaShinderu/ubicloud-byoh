@@ -3,6 +3,7 @@
 require_relative "../../model/spec_helper"
 require "netaddr"
 require "octokit"
+require "open3"
 
 RSpec.describe Prog::Github::GithubRunnerNexus do
   subject(:nx) {
@@ -15,7 +16,7 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
     installation_id = GithubInstallation.create(installation_id: 123, project_id: customer_project.id, name: "ubicloud", type: "Organization", created_at: now - 8 * 24 * 60 * 60).id
     vm_id = create_vm(location_id: Location::GITHUB_RUNNERS_ID, project_id: runner_project.id, boot_image: "github-ubuntu-2204").id
     Sshable.create_with_id(vm_id)
-    runner = GithubRunner.create(installation_id:, vm_id:, location_id: Location::GITHUB_RUNNERS_ID, repository_name: "test-repo", label: "ubicloud-standard-4", actual_label: "ubicloud-standard-4", created_at: now, allocated_at: now + 10, ready_at: now + 20, runner_id: 123, workflow_job: {"id" => 123})
+    runner = GithubRunner.create(installation_id:, vm_id:, location_id: Location::GITHUB_RUNNERS_ID, repository_name: "test-repo", label: "ubicloud-standard-4", actual_label: "ubicloud-standard-4", created_at: now, allocated_at: now + 10, ready_at: now + 20, runner_id: 123, workflow_job: {"id" => 123, "started_at" => "2026-02-05T18:00:00Z"})
     Strand.create_with_id(runner, prog: "Github::GithubRunnerNexus", label: "start")
     runner
   end
@@ -24,11 +25,42 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
   let(:project) { installation.project }
   let(:client) { instance_double(Octokit::Client) }
   let(:now) { Time.utc(2026, 2, 5, 19, 0) }
+  let(:gcp_location) { Location.create(name: "gcp-europe-west3", provider: "gcp", project_id: vm.project_id, display_name: "gcp-europe-west3", ui_name: "GCP Frankfurt", visible: false) }
+  let(:boot_bug_grep) { "sudo grep -qszE EXT4-fs\\ error.\\*ext4_mb_generate_buddy.\\*block\\ bitmap\\ and\\ bg\\ descriptor\\ inconsistent\\|kernel\\ BUG\\ at\\ arch/x86/kernel/alternative.c:\\[0-9\\]+\\|GRUB_FORCE_PARTUUID\\ set,\\ attempting\\ initrdless\\ boot\\\\.\\\\s\\*\\$\\|EFI\\ stub:\\ WARNING:\\ Decompression\\ failed:\\ ZSTD-compressed\\ data\\ is\\ corrupt\\|EFI\\ stub:\\ ERROR:\\ Failed\\ to\\ decompress\\ kernel /vm/#{vm.inhost_name}/serial.log && echo match || true" }
+
+  let(:gcp_runner_subnet) {
+    PrivateSubnet.create(name: PrivateSubnet::GCP_GITHUB_RUNNER_SUBNET_NAME, location_id: gcp_location.id, net4: "10.20.0.0/16", net6: "fd30:1:2:3::/64", state: "waiting", project_id: vm.project_id)
+  }
+
+  def enable_gcp_spill
+    project.set_ff_gcp_alien_runners_ratio(0.05)
+    allow(Config).to receive_messages(
+      github_runner_gcp_location_id: gcp_location.id,
+      github_runner_gcp_private_subnet_id: gcp_runner_subnet.id,
+    )
+  end
 
   before do
     allow(Config).to receive(:github_runner_service_project_id).and_return(vm.project_id)
     allow(Github).to receive(:installation_client).and_return(client)
     allow(Time).to receive(:now).and_return(now)
+  end
+
+  def runner_duration(stage, concurrency_limited: "false")
+    control_plane_metric(:github_runner_duration_seconds, stage:, vm_size: "standard-4", arch: "x64", concurrency_limited:)
+  end
+
+  def add_aws_vpc(installation)
+    location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
+    expect(Config).to receive(:github_runner_aws_location_id).at_least(:once).and_return(location.id)
+    ps = PrivateSubnet.create(name: "installation-subnet-#{installation.installation_id}", location_id: location.id, net4: "10.0.0.0/17", net6: "fd10::/64", project_id: vm.project_id)
+    installation.add_private_subnet(ps)
+  end
+
+  def create_aws_vm(**)
+    location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
+    expect(Config).to receive(:github_runner_aws_location_id).at_least(:once).and_return(location.id)
+    create_vm(name: "aws-vm", location_id: location.id, project_id: vm.project_id, **)
   end
 
   describe ".assemble" do
@@ -46,6 +78,12 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       expect(runner).not_to be_nil
       expect(runner.repository_name).to eq("test-repo")
       expect(runner.label).to eq("ubicloud-standard-8")
+    end
+
+    it "schedules the runner strand at the given time" do
+      runner = described_class.assemble(installation, repository_name: "test-repo", label: "ubicloud", schedule: now + 30).subject
+
+      expect(runner.strand.schedule).to eq(now + 30)
     end
 
     it "fails if label is not valid" do
@@ -160,7 +198,7 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       expect(picked_vm.family).to eq("m8a")
       expect(picked_vm.location.aws?).to be(true)
       expect(picked_vm.boot_image).to eq(Config.github_ubuntu_2404_x64_aws_ami_version)
-      expect(picked_vm.strand.stack.first["alternative_families"]).to eq(["m8i", "m7a", "m7i", "m6a"])
+      expect(picked_vm.strand.stack.first["alternative_families"]).to eq(["m7a"])
       expect(picked_vm.user_nic.strand.stack.first["use_eip"]).to be(false)
     end
 
@@ -172,16 +210,39 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       expect(picked_vm.location.aws?).to be(false)
     end
 
-    it "uses alien x64 vms if spilled over" do
-      runner.incr_spill_over
-      location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
-      LocationCredentialAws.create(access_key: "test-access-key", secret_key: "test-secret-key") { it.id = location.id }
-      LocationAz.create(location_id: location.id, az: "b", zone_id: "euc1-az1")
-      expect(Config).to receive(:github_runner_aws_location_id).and_return(location.id)
-      picked_vm = nx.pick_vm
-      expect(picked_vm.family).to eq("m8a")
-      expect(picked_vm.location.aws?).to be(true)
-      expect(picked_vm.boot_image).to eq(Config.github_ubuntu_2404_x64_aws_ami_version)
+    describe "for a spilled over x64 runner" do
+      before do
+        runner.incr_spill_over
+        location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
+        LocationCredentialAws.create(access_key: "test-access-key", secret_key: "test-secret-key") { it.id = location.id }
+        LocationAz.create(location_id: location.id, az: "b", zone_id: "euc1-az1")
+        expect(Config).to receive(:github_runner_aws_location_id).and_return(location.id)
+      end
+
+      it "uses an Intel alien vm for a standard label" do
+        installation.update(allocator_preferences: {})
+        picked_vm = nx.pick_vm
+        expect(picked_vm.family).to eq("m8i")
+        expect(picked_vm.location.aws?).to be(true)
+        expect(picked_vm.boot_image).to eq(Config.github_ubuntu_2404_x64_aws_ami_version)
+        expect(picked_vm.strand.stack.first["alternative_families"]).to eq(["m7i"])
+        expect(picked_vm.strand.stack.first["nested_virtualization"]).to be(false)
+      end
+
+      it "uses an AMD alien vm for a premium label" do
+        installation.update(allocator_preferences: {})
+        runner.update(label: "ubicloud-premium-4")
+        picked_vm = nx.pick_vm
+        expect(picked_vm.family).to eq("m8a")
+        expect(picked_vm.strand.stack.first["alternative_families"]).to eq(["m7a"])
+      end
+
+      it "uses an AMD alien vm for a standard label if the installation prefers premium runners" do
+        installation.update(allocator_preferences: {"family_filter" => ["premium", "standard"]})
+        picked_vm = nx.pick_vm
+        expect(picked_vm.family).to eq("m8a")
+        expect(picked_vm.strand.stack.first["alternative_families"]).to eq(["m7a"])
+      end
     end
 
     it "uses a 32 vCPU alien vm for 30 vCPU runners if spilled over" do
@@ -197,6 +258,34 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       expect(picked_vm.location.aws?).to be(true)
     end
 
+    it "uses an Intel alien vm with nested virtualization for KVM repositories if spilled over, ignoring the case of their names" do
+      runner.update(label: "ubicloud-standard-30")
+      runner.incr_spill_over
+      project.set_ff_kvm_alien_runner_repositories([runner.repository_name.upcase])
+      location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
+      LocationCredentialAws.create(access_key: "test-access-key", secret_key: "test-secret-key") { it.id = location.id }
+      LocationAz.create(location_id: location.id, az: "b", zone_id: "euc1-az1")
+      expect(Config).to receive(:github_runner_aws_location_id).and_return(location.id)
+      picked_vm = nx.pick_vm
+      expect(picked_vm.family).to eq("m8i")
+      expect(picked_vm.vcpus).to eq(32)
+      expect(picked_vm.location.aws?).to be(true)
+      expect(picked_vm.strand.stack.first["alternative_families"]).to eq(["m7i"])
+      expect(picked_vm.strand.stack.first["nested_virtualization"]).to be(true)
+    end
+
+    it "uses an AMD alien vm without nested virtualization if KVM is enabled only for other repositories" do
+      runner.incr_spill_over
+      project.set_ff_kvm_alien_runner_repositories(["other-repo"])
+      location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
+      LocationCredentialAws.create(access_key: "test-access-key", secret_key: "test-secret-key") { it.id = location.id }
+      LocationAz.create(location_id: location.id, az: "b", zone_id: "euc1-az1")
+      expect(Config).to receive(:github_runner_aws_location_id).and_return(location.id)
+      picked_vm = nx.pick_vm
+      expect(picked_vm.family).to eq("m8a")
+      expect(picked_vm.strand.stack.first["nested_virtualization"]).to be(false)
+    end
+
     it "uses alien arm64 vms if spilled over" do
       runner.update(label: "ubicloud-arm")
       runner.incr_spill_over
@@ -210,20 +299,122 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       expect(picked_vm.boot_image).to eq(Config.github_ubuntu_2404_arm64_aws_ami_version)
     end
 
-    it "creates a private subnet for each alien vm unless the project shares a VPC between them" do
+    describe "for a spilled over premium runner whose GCP draw misses" do
+      before do
+        runner.update(label: "ubicloud-premium-8")
+        runner.incr_spill_over
+        enable_gcp_spill
+        location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
+        LocationCredentialAws.create(access_key: "test-access-key", secret_key: "test-secret-key") { it.id = location.id }
+        LocationAz.create(location_id: location.id, az: "b", zone_id: "euc1-az1")
+        expect(Config).to receive(:github_runner_aws_location_id).and_return(location.id)
+      end
+
+      it "places it on AWS" do
+        expect(nx).to receive(:rand).and_return(0.05)
+        expect(nx.pick_vm.location.aws?).to be(true)
+      end
+    end
+
+    describe "for a spilled over runner drawn for gcp" do
+      before do
+        runner.update(label: "ubicloud-premium-8")
+        runner.incr_spill_over
+        enable_gcp_spill
+        project.set_ff_gcp_alien_runners_ratio(1.0)
+        LocationCredentialGcp.create_with_id(gcp_location, project_id: "runner-gcp", service_account_email: "runner@runner-gcp.iam.gserviceaccount.com", credentials_json: "{}")
+      end
+
+      it "places it on n4d in the shared GCP runner subnet" do
+        expect(Clog).to receive(:emit).with("spilled runner to gcp", {gcp_spilled_runner: {label: "ubicloud-premium-8", repository_name: "test-repo"}}).and_call_original
+        picked_vm = nx.pick_vm
+        expect(picked_vm.location_id).to eq(gcp_location.id)
+        expect(picked_vm.family).to eq("n4d-standard")
+        expect(picked_vm.vcpus).to eq(8)
+        expect(picked_vm.boot_image).to eq(Config.github_ubuntu_2404_x64_gce_image)
+        expect(picked_vm.strand.stack.first["alternative_families"]).to eq(["c4-standard-lssd"])
+        expect(picked_vm.nics.map(&:private_subnet_id)).to eq([gcp_runner_subnet.id])
+        expect(picked_vm.user_nic.private_ipv4).to be_nil
+        expect(picked_vm.user_nic.strand.stack.first["use_eip"]).to be(false)
+        expect(installation.private_subnets).to be_empty
+      end
+
+      it "places a 30 vCPU runner on a 32 vCPU n4d with the image of its Ubuntu version" do
+        runner.update(label: "ubicloud-premium-30-ubuntu-2204")
+        picked_vm = nx.pick_vm
+        expect(picked_vm.family).to eq("n4d-standard")
+        expect(picked_vm.vcpus).to eq(32)
+        expect(picked_vm.boot_image).to eq(Config.github_ubuntu_2204_x64_gce_image)
+      end
+
+      it "keeps it on metal when alien runners are disabled for the project" do
+        project.set_ff_no_alien_runners(true)
+        picked_vm = nx.pick_vm
+        expect(picked_vm.location_id).to eq(Location::GITHUB_RUNNERS_ID)
+        expect(picked_vm.nics.map(&:private_subnet_id)).not_to include(gcp_runner_subnet.id)
+      end
+    end
+
+    it "draws GCP for a runner the ratio flag sends to alien clouds" do
+      runner.update(label: "ubicloud-premium-8")
+      project.set_ff_aws_alien_runners_ratio(1.0)
+      enable_gcp_spill
+      project.set_ff_gcp_alien_runners_ratio(1.0)
+      LocationCredentialGcp.create_with_id(gcp_location, project_id: "runner-gcp", service_account_email: "runner@runner-gcp.iam.gserviceaccount.com", credentials_json: "{}")
+      expect(runner.spill_over_set?).to be(false)
+      expect(nx.pick_vm.location_id).to eq(gcp_location.id)
+    end
+
+    it "uses metal vms if alien runners are disabled for the project" do
+      project.set_ff_no_alien_runners(true)
+      project.set_ff_aws_alien_runners_ratio(1.0)
+      runner.incr_spill_over
+      picked_vm = nx.pick_vm
+      expect(picked_vm.family).to eq("standard")
+      expect(picked_vm.location_id).to eq(Location::GITHUB_RUNNERS_ID)
+    end
+
+    it "uses metal vms if alien runners are disabled for the repository, ignoring the case of its name" do
+      project.set_ff_no_alien_runner_repositories([runner.repository_name.upcase])
+      project.set_ff_aws_alien_runners_ratio(1.0)
+      runner.incr_spill_over
+      picked_vm = nx.pick_vm
+      expect(picked_vm.family).to eq("standard")
+      expect(picked_vm.location_id).to eq(Location::GITHUB_RUNNERS_ID)
+    end
+
+    it "uses alien vms if alien runners are disabled only for other repositories" do
+      project.set_ff_no_alien_runner_repositories(["other-repo"])
       runner.incr_spill_over
       location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
       LocationCredentialAws.create(access_key: "test-access-key", secret_key: "test-secret-key") { it.id = location.id }
       LocationAz.create(location_id: location.id, az: "b", zone_id: "euc1-az1")
       expect(Config).to receive(:github_runner_aws_location_id).and_return(location.id)
+      picked_vm = nx.pick_vm
+      expect(picked_vm.family).to eq("m8a")
+      expect(picked_vm.location_id).to eq(location.id)
+    end
 
-      ps = nx.pick_vm.private_subnets.first
-      expect(installation.private_subnets_dataset.all).to eq []
-      expect(ps.net4.netmask.prefix_len).to eq(28)
+    it "uses metal vms if the installation is US only" do
+      installation.update(allocator_preferences: {"location_filter" => [Location::LEASEWEB_WDC02_ID]})
+      project.set_ff_aws_alien_runners_ratio(1.0)
+      runner.incr_spill_over
+      picked_vm = nx.pick_vm
+      expect(picked_vm.family).to eq("standard")
+      expect(picked_vm.location_id).to eq(Location::GITHUB_RUNNERS_ID)
+    end
+
+    it "uses the pool vm if spilled over by hand and alien runners are disabled for the project" do
+      installation.update(allocator_preferences: {})
+      pool = VmPool.create(size: 2, vm_size: "standard-4", boot_image: "github-ubuntu-2404", location_id: Location::GITHUB_RUNNERS_ID, storage_size_gib: 150, arch: "x64")
+      vm = create_vm(pool_id: pool.id, display_state: "running")
+      project.set_ff_no_alien_runners(true)
+      runner.incr_spill_over
+      picked_vm = nx.pick_vm
+      expect(picked_vm.id).to eq(vm.id)
     end
 
     it "creates a private subnet for the alien vms of the installation" do
-      project.set_ff_aws_alien_runners_shared_vpc(true)
       runner.incr_spill_over
       location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
       LocationCredentialAws.create(access_key: "test-access-key", secret_key: "test-secret-key") { it.id = location.id }
@@ -244,7 +435,6 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
     end
 
     it "places alien vms in the private subnet of the installation in the location" do
-      project.set_ff_aws_alien_runners_shared_vpc(true)
       runner.incr_spill_over
       location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
       LocationCredentialAws.create(access_key: "test-access-key", secret_key: "test-secret-key") { it.id = location.id }
@@ -263,7 +453,6 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
     end
 
     it "places alien vms in the private subnet another runner of the installation created while waiting for the lock" do
-      project.set_ff_aws_alien_runners_shared_vpc(true)
       runner.incr_spill_over
       location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
       LocationCredentialAws.create(access_key: "test-access-key", secret_key: "test-secret-key") { it.id = location.id }
@@ -289,7 +478,6 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       end
 
       before do
-        project.set_ff_aws_alien_runners_shared_vpc(true)
         runner.incr_spill_over
         installation.add_private_subnet(installation_ps)
         expect(Config).to receive(:github_runner_aws_location_id).and_return(installation_ps.location_id)
@@ -313,11 +501,52 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
     end
   end
 
+  describe "#draw_gcp_spill?" do
+    before do
+      runner.update(label: "ubicloud-premium-8")
+      enable_gcp_spill
+    end
+
+    it "draws GCP for a premium label runner when the random number hits the ratio" do
+      expect(nx).to receive(:rand).and_return(0.049)
+      expect(nx.draw_gcp_spill?).to be(true)
+    end
+
+    it "draws AWS when the random number misses the ratio" do
+      expect(nx).to receive(:rand).and_return(0.05)
+      expect(nx.draw_gcp_spill?).to be(false)
+    end
+
+    it "draws for a standard label runner of an installation without premium" do
+      installation.update(allocator_preferences: {})
+      runner.update(label: "ubicloud-standard-16-ubuntu-2604")
+      expect(installation.premium_runner_enabled?).to be(false)
+      expect(nx).to receive(:rand).and_return(0)
+      expect(nx.draw_gcp_spill?).to be(true)
+    end
+
+    {
+      "an arm64 runner" => -> { runner.update(label: "ubicloud-standard-8-arm") },
+      "a runner below 8 vCPUs" => -> { runner.update(label: "ubicloud-premium-4") },
+      "a repository that needs KVM" => -> { project.set_ff_kvm_alien_runner_repositories([runner.repository_name]) },
+      "a project without a GCP ratio" => -> { project.set_ff_gcp_alien_runners_ratio(nil) },
+      "a missing GCP runner location" => -> { allow(Config).to receive(:github_runner_gcp_location_id).and_return(nil) },
+      "a missing GCP runner subnet" => -> { allow(Config).to receive(:github_runner_gcp_private_subnet_id).and_return(nil) },
+    }.each do |label, setup|
+      it "does not draw for #{label}" do
+        instance_exec(&setup)
+        expect(nx).not_to receive(:rand)
+        expect(nx).not_to be_draw_gcp_spill
+      end
+    end
+  end
+
   describe ".update_billing_record" do
     it "not updates billing record if the runner is destroyed before it's ready" do
       runner.update(ready_at: nil)
       expect(nx.update_billing_record).to be_nil
       expect(BillingRecord.count).to eq(0)
+      expect(runner.reload.completed_at).to be_nil
     end
 
     it "not updates billing record if the runner does not pick a job" do
@@ -334,6 +563,35 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       br = BillingRecord[resource_id: installation.id]
       expect(br.amount).to eq(5)
       expect(br.duration(now, now)).to eq(1)
+      expect(runner.reload.completed_at).to eq(now)
+    end
+
+    it "bills from the job start when the runner waited for a job" do
+      runner.update(created_at: now - 12 * 60, ready_at: now - 10 * 60, workflow_job: {"id" => 123, "started_at" => "2026-02-05T18:55:00Z"})
+      expect { nx.update_billing_record }
+        .to change { runner_duration("pickup").fetch("sum") }.by(a_value_within(0.001).of(5 * 60))
+        .and change { runner_duration("wait").fetch("sum") }.by(a_value_within(0.001).of(7 * 60))
+        .and change { runner_duration("job").fetch("sum") }.by(a_value_within(0.001).of(5 * 60))
+
+      expect(BillingRecord[resource_id: installation.id].amount).to eq(5)
+    end
+
+    it "records a zero pickup when the job started before the runner was ready" do
+      runner.update(created_at: now - 12 * 60, ready_at: now - 10 * 60, workflow_job: {"id" => 123, "started_at" => "2026-02-05T18:49:00Z"})
+      expect { nx.update_billing_record }
+        .to change { runner_duration("pickup").fetch("+Inf") }.by(1)
+        .and change { runner_duration("pickup").fetch("sum") }.by(0)
+        .and change { runner_duration("wait").fetch("sum") }.by(a_value_within(0.001).of(60))
+        .and change { runner_duration("job").fetch("sum") }.by(a_value_within(0.001).of(10 * 60))
+
+      expect(BillingRecord[resource_id: installation.id].amount).to eq(10)
+    end
+
+    it "bills from ready_at when the job has no started_at" do
+      runner.update(ready_at: now - 10 * 60, workflow_job: {"id" => 123})
+      nx.update_billing_record
+
+      expect(BillingRecord[resource_id: installation.id].amount).to eq(10)
     end
 
     it "uses separate billing rate for arm64 runners" do
@@ -376,7 +634,8 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       expect(runner.billed_vm_size).to eq("standard-2")
     end
 
-    it "uses standard billing rate for alien runners" do
+    it "uses standard billing rate and records the AWS minutes for alien runners of installations without premium runners" do
+      installation.update(allocator_preferences: {})
       runner.update(label: "ubicloud-standard-2", ready_at: now - 5 * 60)
       location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
       vm.update(location_id: location.id, family: "m7a")
@@ -388,7 +647,43 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       expect(br.amount).to eq(5)
       expect(br.duration(now, now)).to eq(1)
       expect(br.billing_rate["resource_family"]).to eq("standard-2")
+      expect(br.resource_tags).to eq({"aws_standard_minutes" => 5})
       expect(runner.billed_vm_size).to eq("standard-2")
+    end
+
+    it "uses standard billing rate and records the AWS minutes under the premium label family for alien premium runners" do
+      runner.update(label: "ubicloud-premium-2", ready_at: now - 5 * 60)
+      location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
+      vm.update(location_id: location.id, family: "m7a")
+      nx.update_billing_record
+
+      br = BillingRecord[resource_id: installation.id]
+      expect(br.billing_rate["resource_family"]).to eq("standard-2")
+      expect(br.resource_tags).to eq({"aws_premium_minutes" => 5})
+    end
+
+    it "records the AWS minutes under premium for x64 alien runners of installations with premium runners enabled" do
+      installation.update(allocator_preferences: {"family_filter" => ["premium", "standard"]})
+      runner.update(label: "ubicloud-standard-2", ready_at: now - 5 * 60)
+      location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
+      vm.update(location_id: location.id, family: "m7a")
+      nx.update_billing_record
+
+      br = BillingRecord[resource_id: installation.id]
+      expect(br.billing_rate["resource_family"]).to eq("standard-2")
+      expect(br.resource_tags).to eq({"aws_premium_minutes" => 5})
+    end
+
+    it "records the AWS minutes under standard for arm64 alien runners of installations with premium runners enabled" do
+      installation.update(allocator_preferences: {"family_filter" => ["premium", "standard"]})
+      runner.update(label: "ubicloud-arm", ready_at: now - 5 * 60)
+      location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
+      vm.update(location_id: location.id, family: "m8g")
+      nx.update_billing_record
+
+      br = BillingRecord[resource_id: installation.id]
+      expect(br.billing_rate["resource_family"]).to eq("standard-2-arm")
+      expect(br.resource_tags).to eq({"aws_standard_minutes" => 5})
     end
 
     it "bills 30 vCPUs for alien runners running on 32 vCPU instances" do
@@ -406,6 +701,54 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       expect(runner.billed_vm_size).to eq("standard-30")
     end
 
+    it "uses standard billing rate for runners on gcp" do
+      runner.update(label: "ubicloud-standard-4", ready_at: now - 5 * 60)
+      vm.update(location_id: gcp_location.id, family: "c4d-standard", vcpus: 4)
+      expect(BillingRecord).to receive(:create).and_call_original
+      nx.update_billing_record
+
+      br = BillingRecord[resource_id: installation.id]
+      expect(br.amount).to eq(5)
+      expect(br.duration(now, now)).to eq(1)
+      expect(br.billing_rate["resource_family"]).to eq("standard-4")
+      expect(br.resource_tags).to eq({"gcp_premium_minutes" => 5})
+      expect(runner.billed_vm_size).to eq("standard-4")
+    end
+
+    it "uses separate billing rate for arm64 runners on gcp" do
+      runner.update(label: "ubicloud-standard-4-arm", ready_at: now - 5 * 60)
+      vm.update(location_id: gcp_location.id, family: "c4a-standard", vcpus: 4, arch: "arm64")
+      expect(BillingRecord).to receive(:create).and_call_original
+      nx.update_billing_record
+
+      br = BillingRecord[resource_id: installation.id]
+      expect(br.amount).to eq(5)
+      expect(br.billing_rate["resource_family"]).to eq("standard-4-arm")
+      expect(br.resource_tags).to eq({"gcp_standard_minutes" => 5})
+      expect(runner.billed_vm_size).to eq("standard-4-arm")
+    end
+
+    it "uses the label's vm size for runners on gcp during a free upgrade" do
+      runner.update(label: "ubicloud-premium-4", ready_at: now - 5 * 60, created_at: now - 100)
+      project.set_ff_free_runner_upgrade_until(now - 50).reload
+      vm.update(location_id: gcp_location.id, family: "c4d-standard", vcpus: 4)
+      expect(BillingRecord).to receive(:create).and_call_original
+      nx.update_billing_record
+
+      expect(BillingRecord[resource_id: installation.id].billing_rate["resource_family"]).to eq("premium-4")
+      expect(runner.billed_vm_size).to eq("premium-4")
+    end
+
+    it "uses standard billing rate for premium labels on gcp" do
+      runner.update(label: "ubicloud-premium-4", ready_at: now - 5 * 60)
+      vm.update(location_id: gcp_location.id, family: "c4d-standard", vcpus: 4)
+      expect(BillingRecord).to receive(:create).and_call_original
+      nx.update_billing_record
+
+      expect(BillingRecord[resource_id: installation.id].billing_rate["resource_family"]).to eq("standard-4")
+      expect(runner.billed_vm_size).to eq("standard-4")
+    end
+
     it "updates the amount of existing billing record" do
       runner.update(ready_at: now - 5 * 60)
 
@@ -415,6 +758,20 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
 
       expect { nx.update_billing_record }
         .to change { BillingRecord[resource_id: installation.id].amount }.from(5).to(10)
+    end
+
+    it "adds the AWS minutes of alien runners to the existing billing record" do
+      runner.update(label: "ubicloud-standard-2", ready_at: now - 5 * 60)
+      nx.update_billing_record
+
+      location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
+      vm.update(location_id: location.id, family: "m7a")
+      expect { nx.update_billing_record }
+        .to change { BillingRecord[resource_id: installation.id].amount }.from(5).to(10)
+        .and change { BillingRecord[resource_id: installation.id].resource_tags }.from({}).to({"aws_premium_minutes" => 5})
+
+      nx.update_billing_record
+      expect(BillingRecord[resource_id: installation.id].resource_tags).to eq({"aws_premium_minutes" => 10})
     end
 
     it "aggregates billing records by repository when the feature flag is enabled" do
@@ -487,11 +844,11 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       expect { nx.start }.to hop("wait_concurrency_limit")
     end
 
-    it "hops to allocate_vm if there is capacity" do
+    it "hops to wait_allocation_slot if there is capacity" do
       expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(true)
       expect(project).to receive(:active?).and_return(true)
 
-      expect { nx.start }.to hop("allocate_vm")
+      expect { nx.start }.to hop("wait_allocation_slot")
     end
 
     it "hops to apply_custom_label_quota if there is capacity and the label is a custom label" do
@@ -508,10 +865,15 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
 
       expect { nx.start }.to exit({"msg" => "Could not provision a runner for inactive project"})
       expect(GithubRunner[runner.id]).to be_nil
+      expect(DeletedRecord.where(model_name: "GithubRunner", record_id: runner.id).count).to eq(1)
     end
   end
 
   describe "#wait_concurrency_limit" do
+    def admissions(decision)
+      control_plane_metric(:runner_admissions_total, decision:)
+    end
+
     before do
       [
         [Location::HETZNER_FSN1_ID, "x64", "standard"],
@@ -529,9 +891,25 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       expect { nx.wait_concurrency_limit }.to hop("allocate_vm")
     end
 
-    it "hops to allocate_vm when customer concurrency limit frees up" do
+    it "waits if the spill over semaphore is set manually and alien runners are disabled for the project" do
+      runner.incr_spill_over
+      project.set_ff_no_alien_runners(true)
+      expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
+      expect { nx.wait_concurrency_limit }.to nap
+    end
+
+    it "hops to wait_allocation_slot when customer concurrency limit frees up" do
       expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(true)
-      expect { nx.wait_concurrency_limit }.to hop("allocate_vm")
+      expect { nx.wait_concurrency_limit }.to hop("wait_allocation_slot")
+      expect(nx.concurrency_limited).to be_nil
+    end
+
+    it "marks a runner over its installation's concurrency limit as concurrency limited" do
+      expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false).twice
+      expect { nx.wait_concurrency_limit }.to nap
+      expect(nx.concurrency_limited).to be(true)
+      expect { nx.wait_concurrency_limit }.to nap
+      expect(nx.concurrency_limited).to be(true)
     end
 
     it "hops to apply_custom_label_quota when the label is a custom label" do
@@ -545,14 +923,21 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
     context "when standard runner" do
       it "waits if standard utilization is high" do
         expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
-        expect { nx.wait_concurrency_limit }.to nap
+        expect { nx.wait_concurrency_limit }.to nap.and change { admissions("high_utilization") }.by(1)
       end
 
       it "waits if reputation is limited" do
         expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
         VmHost[arch: "x64", family: "standard"].update(used_cores: 8)
         project.update(reputation: "limited")
-        expect { nx.wait_concurrency_limit }.to nap
+        expect { nx.wait_concurrency_limit }.to nap.and change { admissions("limited_reputation") }.by(1)
+      end
+
+      it "waits if the project has a hard concurrency limit" do
+        expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
+        VmHost[arch: "x64", family: "standard"].update(used_cores: 8)
+        project.set_ff_hard_runner_concurrency_limit(true)
+        expect { nx.wait_concurrency_limit }.to nap.and change { admissions("hard_concurrency_limit") }.by(1)
       end
 
       it "waits if utilization is high and spill over enabled but not waited enough" do
@@ -569,22 +954,34 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         project.set_ff_spill_to_alien_runners(true)
         runner.update(created_at: now - 40)
         expect(Config).to receive(:github_runner_aws_spill_vcpu_capacity).and_return(10)
-        create_vm(vcpus: 16, boot_image: Config.github_ubuntu_2204_x64_aws_ami_version)
+        create_aws_vm(vcpus: 16)
+
+        expect { nx.wait_concurrency_limit }.to nap.and change { admissions("spill_capacity_exceeded") }.by(1)
+        expect(runner.spill_over_set?).to be(false)
+      end
+
+      it "waits if utilization is high, spill over enabled, and waited enough but spill installation limit exceeded" do
+        expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
+        expect(project).to receive(:quota_available?).with("GithubRunnerVCpuAws", 0).and_return(true)
+        project.set_ff_spill_to_alien_runners(true)
+        runner.update(created_at: now - 40)
+        expect(Config).to receive(:github_runner_aws_spill_installation_capacity).and_return(1)
+        add_aws_vpc(GithubInstallation.create(installation_id: 456, project_id: project.id, name: "other", type: "Organization"))
 
         expect { nx.wait_concurrency_limit }.to nap
         expect(runner.spill_over_set?).to be(false)
       end
 
-      it "waits if utilization is high, spill over enabled, and waited enough but spill runner limit exceeded" do
+      it "allocates without counting installations if utilization is high, spill over enabled, waited enough, and the installation already has an AWS VPC" do
         expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
         expect(project).to receive(:quota_available?).with("GithubRunnerVCpuAws", 0).and_return(true)
         project.set_ff_spill_to_alien_runners(true)
         runner.update(created_at: now - 40)
-        expect(Config).to receive(:github_runner_aws_spill_runner_capacity).and_return(1)
-        create_vm(vcpus: 2, boot_image: Config.github_ubuntu_2204_x64_aws_ami_version)
+        expect(Config).not_to receive(:github_runner_aws_spill_installation_capacity)
+        add_aws_vpc(installation)
 
-        expect { nx.wait_concurrency_limit }.to nap
-        expect(runner.spill_over_set?).to be(false)
+        expect { nx.wait_concurrency_limit }.to hop("allocate_vm")
+        expect(runner.spill_over_set?).to be(true)
       end
 
       it "waits if utilization is high, spill over enabled, and waited enough but customer's own alien quota is exceeded" do
@@ -603,7 +1000,7 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         project.set_ff_spill_to_alien_runners(true)
         runner.update(created_at: now - 40)
 
-        expect { nx.wait_concurrency_limit }.to hop("allocate_vm")
+        expect { nx.wait_concurrency_limit }.to hop("allocate_vm").and change { admissions("spilled_over") }.by(1)
         expect(runner.spill_over_set?).to be(true)
       end
 
@@ -626,10 +1023,27 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         expect(runner.spill_over_set?).to be(false)
       end
 
+      it "waits if utilization is high and alien runners are disabled for the project" do
+        expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
+        project.set_ff_spill_to_alien_runners(true)
+        project.set_ff_no_alien_runners(true)
+        runner.update(created_at: now - 40)
+
+        expect { nx.wait_concurrency_limit }.to nap
+        expect(runner.spill_over_set?).to be(false)
+      end
+
       it "allocates if standard utilization is low" do
         expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
         VmHost[arch: "x64", family: "standard"].update(used_cores: 8)
-        expect { nx.wait_concurrency_limit }.to hop("allocate_vm")
+        expect { nx.wait_concurrency_limit }.to hop("wait_allocation_slot").and change { admissions("low_utilization") }.by(1)
+      end
+
+      it "allocates if standard utilization is low in the installation's locations" do
+        installation.update(allocator_preferences: {"location_filter" => [Location::LEASEWEB_WDC02_ID]})
+        create_vm_host(location_id: Location::LEASEWEB_WDC02_ID, arch: "x64", family: "standard", total_cores: 16, used_cores: 8)
+        expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
+        expect { nx.wait_concurrency_limit }.to hop("wait_allocation_slot")
       end
 
       it "waits if hugepage utilization is high although core utilization is low" do
@@ -642,7 +1056,7 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
         VmHost.where(arch: "x64", family: "standard").update(used_cores: 8)
         create_vm_host(location_id: Location::GITHUB_RUNNERS_ID, arch: "x64", family: "standard", total_cores: 0, used_cores: 0, total_hugepages_1g: 0, used_hugepages_1g: 0)
-        expect { nx.wait_concurrency_limit }.to hop("allocate_vm")
+        expect { nx.wait_concurrency_limit }.to hop("wait_allocation_slot")
       end
 
       it "hops to apply_custom_label_quota if standard utilization is low and the label is a custom label" do
@@ -665,14 +1079,21 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       it "allocates if standard utilization is high but premium utilization is low" do
         expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
         VmHost[arch: "x64", family: "premium"].update(used_cores: 8)
-        expect { nx.wait_concurrency_limit }.to hop("allocate_vm")
+        expect { nx.wait_concurrency_limit }.to hop("wait_allocation_slot")
+        expect(runner.not_upgrade_premium_set?).to be(false)
+      end
+
+      it "allocates with upgrade if premium utilization is below 90" do
+        expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
+        VmHost[arch: "x64", family: "premium"].update(used_cores: 14)
+        expect { nx.wait_concurrency_limit }.to hop("wait_allocation_slot")
         expect(runner.not_upgrade_premium_set?).to be(false)
       end
 
       it "allocates without upgrade if premium utilization is high but standard utilization is low" do
         expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
         VmHost[arch: "x64", family: "standard"].update(used_cores: 8)
-        expect { nx.wait_concurrency_limit }.to hop("allocate_vm")
+        expect { nx.wait_concurrency_limit }.to hop("wait_allocation_slot")
         expect(runner.not_upgrade_premium_set?).to be(true)
       end
 
@@ -680,7 +1101,7 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         expect(project).to receive(:quota_available?).with("GithubRunnerVCpuArm", 0).and_return(false)
         runner.update(label: "ubicloud-standard-4-arm")
         VmHost[arch: "arm64"].update(used_cores: 8)
-        expect { nx.wait_concurrency_limit }.to hop("allocate_vm")
+        expect { nx.wait_concurrency_limit }.to hop("wait_allocation_slot")
       end
 
       it "checks the arm alien quota when spilling over an arm64 runner" do
@@ -705,7 +1126,16 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       it "allocates if premium utilization is low" do
         expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
         VmHost[arch: "x64", family: "premium"].update(used_cores: 8)
-        expect { nx.wait_concurrency_limit }.to hop("allocate_vm")
+        expect { nx.wait_concurrency_limit }.to hop("wait_allocation_slot")
+      end
+
+      it "allocates without spilling over if premium utilization is below 90" do
+        expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
+        runner.update(created_at: now - 40)
+        project.set_ff_spill_to_alien_runners(true)
+        VmHost[arch: "x64", family: "premium"].update(used_cores: 14)
+        expect { nx.wait_concurrency_limit }.to hop("wait_allocation_slot")
+        expect(runner.spill_over_set?).to be(false)
       end
 
       it "waits if premium utilization is high but standard utilization is low" do
@@ -726,32 +1156,32 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       it "allocates if premium utilization is low than 50" do
         expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
         VmHost.where(arch: "x64").update(used_cores: 4)
-        expect { nx.wait_concurrency_limit }.to hop("allocate_vm")
+        expect { nx.wait_concurrency_limit }.to hop("wait_allocation_slot")
         expect(runner.not_upgrade_premium_set?).to be(false)
       end
 
       it "allocates without upgrade if premium utilization is higher than 50" do
         expect(project).to receive(:quota_available?).with("GithubRunnerVCpu", 0).and_return(false)
         VmHost.where(arch: "x64").update(used_cores: 10)
-        expect { nx.wait_concurrency_limit }.to hop("allocate_vm")
+        expect { nx.wait_concurrency_limit }.to hop("wait_allocation_slot")
         expect(runner.not_upgrade_premium_set?).to be(true)
       end
     end
   end
 
   describe "#apply_custom_label_quota" do
-    it "hops to allocate_vm if custom label exists and has concurrency limit available" do
+    it "hops to wait_allocation_slot if custom label exists and has concurrency limit available" do
       GithubCustomLabel.create(installation_id: installation.id, name: "custom-label-1", alias_for: "ubicloud-standard-4", concurrent_runner_count_limit: 10, allocated_runner_count: 0)
       expect(runner).to receive(:actual_label).and_return("custom-label-1").twice
       expect(runner).to receive(:installation_id).and_return(installation.id).twice
-      expect { nx.apply_custom_label_quota }.to hop("allocate_vm")
+      expect { nx.apply_custom_label_quota }.to hop("wait_allocation_slot")
     end
 
-    it "hops to allocate_vm if custom label exists and concurrency limit is not set" do
+    it "hops to wait_allocation_slot if custom label exists and concurrency limit is not set" do
       GithubCustomLabel.create(installation_id: installation.id, name: "custom-label-1", alias_for: "ubicloud-standard-4")
       expect(runner).to receive(:actual_label).and_return("custom-label-1")
       expect(runner).to receive(:installation_id).and_return(installation.id)
-      expect { nx.apply_custom_label_quota }.to hop("allocate_vm")
+      expect { nx.apply_custom_label_quota }.to hop("wait_allocation_slot")
     end
 
     it "naps if custom label exists and concurrency limit is not available" do
@@ -763,28 +1193,78 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
     end
   end
 
+  describe "#wait_allocation_slot" do
+    before do
+      allow(Config).to receive(:github_runner_allocation_slots).and_return(4)
+    end
+
+    it "hops to allocate_vm without counting vms if the limit is disabled" do
+      allow(Config).to receive(:github_runner_allocation_slots).and_return(0)
+      expect(Vm).not_to receive(:where)
+      expect { nx.wait_allocation_slot }.to hop("allocate_vm")
+    end
+
+    it "hops to allocate_vm if a new runner fits into half of the slots" do
+      expect { nx.wait_allocation_slot }.to hop("allocate_vm")
+    end
+
+    it "only counts unallocated vms of the same arch in the runner location" do
+      create_vm(location_id: Location::GITHUB_RUNNERS_ID, arch: "arm64", name: "arm-vm")
+      create_vm(location_id: Location::HETZNER_FSN1_ID, name: "other-location-vm")
+      create_vm(location_id: Location::GITHUB_RUNNERS_ID, vm_host_id: create_vm_host.id, name: "allocated-vm")
+      expect { nx.wait_allocation_slot }.to hop("allocate_vm")
+    end
+
+    it "lets runners use more slots the longer they wait" do
+      2.times { create_vm(location_id: Location::GITHUB_RUNNERS_ID, name: "queued-vm-#{it}") }
+      expect { nx.wait_allocation_slot }.to nap
+      runner.update(created_at: now - 1800)
+      expect { nx.wait_allocation_slot }.to nap
+      runner.update(created_at: now - 3600)
+      expect { nx.wait_allocation_slot }.to hop("allocate_vm")
+    end
+
+    it "naps for a fixed interval regardless of waiting time" do
+      runner.update(created_at: now - 3600)
+      4.times { create_vm(location_id: Location::GITHUB_RUNNERS_ID, name: "queued-vm-#{it}") }
+      expect(nx).to receive(:rand).with(10..20).and_return(15)
+      expect { nx.wait_allocation_slot }.to nap(15)
+    end
+  end
+
   describe "#allocate_vm" do
     it "picks vm and hops" do
       picked_vm = create_vm(name: "picked-vm")
       expect(nx).to receive(:pick_vm).and_return(picked_vm)
       expect(Clog).to receive(:emit).with("runner_allocated", instance_of(Hash)).and_call_original
-      expect { nx.allocate_vm }.to hop("wait_vm")
+      expect { nx.allocate_vm }.to hop("wait_vm").and change { runner_duration("allocation").fetch("+Inf") }.by(1)
       expect(runner.vm_id).to eq(picked_vm.id)
       expect(runner.location_id).to eq(picked_vm.location_id)
       expect(runner.allocated_at).to eq(now)
       expect(picked_vm.name).to eq(runner.ubid)
+    end
+
+    it "records the allocation of a concurrency limited runner as concurrency limited" do
+      nx.concurrency_limited = true
+      expect(nx).to receive(:pick_vm).and_return(create_vm(name: "picked-vm"))
+      expect { nx.allocate_vm }.to hop("wait_vm").and change { runner_duration("allocation", concurrency_limited: "true").fetch("+Inf") }.by(1)
+    end
+
+    it "destroys the runner without allocating a vm if the project has hit spending cutoff" do
+      project.update(cutoff_at: now)
+      expect { nx.allocate_vm }.to nap(0)
+      expect(runner.reload.destroy_set?).to be(true)
     end
   end
 
   describe "#wait_vm" do
     before { project.set_ff_early_jit_registration(true) }
 
-    context "when a large runner waits for metal capacity" do
+    context "when a runner waits for metal capacity" do
       before do
         project.set_ff_early_jit_registration(false)
-        project.set_ff_spill_to_alien_runners(true)
         runner.update(label: "ubicloud-standard-16")
-        vm.update(allocated_at: nil, provisioned_at: nil, created_at: now - 61)
+        vm.update(allocated_at: nil, provisioned_at: nil, created_at: now - 46)
         Strand.create_with_id(vm, prog: "Vm::Metal::Nexus", label: "start")
         vm.incr_waiting_for_capacity
       end
@@ -813,8 +1293,20 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         expect(runner.reload.spill_over_set?).to be(true)
       end
 
-      it "does not spill over smaller runners" do
-        runner.update(label: "ubicloud-standard-8")
+      it "spills over small runners" do
+        runner.update(label: "ubicloud-standard-2")
+        expect { nx.wait_vm }.to hop("allocate_vm")
+        expect(runner.reload.spill_over_set?).to be(true)
+      end
+
+      it "spills over small arm64 runners" do
+        runner.update(label: "ubicloud-standard-2-arm")
+        expect { nx.wait_vm }.to hop("allocate_vm")
+        expect(runner.reload.spill_over_set?).to be(true)
+      end
+
+      it "does not spill over 60 vCPU runners" do
+        runner.update(label: "ubicloud-standard-60")
         expect { nx.wait_vm }.to nap(10)
         expect(runner.spill_over_set?).to be(false)
       end
@@ -832,19 +1324,19 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       end
 
       it "does not spill over if the metal allocator has not run out of capacity" do
-        vm.semaphores_dataset.destroy
+        vm.semaphores_dataset.delete
         expect { nx.wait_vm }.to nap(10)
         expect(runner.spill_over_set?).to be(false)
       end
 
       it "does not spill over if the vm has not waited enough" do
-        vm.update(created_at: now - 59)
+        vm.update(created_at: now - 45)
         expect { nx.wait_vm }.to nap(10)
         expect(runner.spill_over_set?).to be(false)
       end
 
-      it "does not spill over if the feature flag is disabled" do
-        project.set_ff_spill_to_alien_runners(false)
+      it "keeps waiting for metal capacity if alien runners are disabled for the project" do
+        project.set_ff_no_alien_runners(true)
         expect { nx.wait_vm }.to nap(10)
         expect(runner.spill_over_set?).to be(false)
       end
@@ -852,9 +1344,9 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       it "does not spill over if the customer's alien quota is exceeded" do
         project.update(reputation: "limited")
         location = Location.create(name: "eu-central-1", provider: "aws", project_id: vm.project_id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
-        allow(Config).to receive(:github_runner_aws_location_id).and_return(location.id)
+        expect(Config).to receive(:github_runner_aws_location_id).at_least(:once).and_return(location.id)
         aws_vm = create_vm(location_id: location.id)
-        aws_runner = GithubRunner.create(installation_id: installation.id, vm_id: aws_vm.id, location_id: location.id, repository_name: "test-repo", label: "ubicloud-standard-2")
+        aws_runner = GithubRunner.create(installation_id: installation.id, vm_id: aws_vm.id, location_id: location.id, repository_name: "test-repo", label: "ubicloud-standard-30")
         Strand.create_with_id(aws_runner, prog: "Github::GithubRunnerNexus", label: "wait")
 
         expect { nx.wait_vm }.to nap(10)
@@ -863,16 +1355,23 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
 
       it "does not spill over if the spill vcpus limit is exceeded" do
         expect(Config).to receive(:github_runner_aws_spill_vcpu_capacity).and_return(10)
-        create_vm(vcpus: 16, boot_image: Config.github_ubuntu_2204_x64_aws_ami_version)
+        create_aws_vm(vcpus: 16)
         expect { nx.wait_vm }.to nap(10)
         expect(runner.spill_over_set?).to be(false)
       end
 
-      it "does not spill over if the spill runner limit is exceeded" do
-        expect(Config).to receive(:github_runner_aws_spill_runner_capacity).and_return(1)
-        create_vm(vcpus: 2, boot_image: Config.github_ubuntu_2204_x64_aws_ami_version)
+      it "does not spill over if the spill installation limit is exceeded" do
+        expect(Config).to receive(:github_runner_aws_spill_installation_capacity).and_return(1)
+        add_aws_vpc(GithubInstallation.create(installation_id: 456, project_id: project.id, name: "other", type: "Organization"))
         expect { nx.wait_vm }.to nap(10)
         expect(runner.spill_over_set?).to be(false)
+      end
+
+      it "spills over without counting installations if the installation already has an AWS VPC" do
+        expect(Config).not_to receive(:github_runner_aws_spill_installation_capacity)
+        add_aws_vpc(installation)
+        expect { nx.wait_vm }.to hop("allocate_vm")
+        expect(runner.reload.spill_over_set?).to be(true)
       end
     end
 
@@ -923,18 +1422,18 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         vm.update(vm_host_id: create_vm_host.id, allocated_at: now - 6 * 60, provisioned_at: nil)
       end
 
-      it "replaces the runner when the host serial log shows the kernel boot race" do
-        expect(vm.vm_host.sshable).to receive(:_cmd).with("sudo grep -qsE EXT4-fs\\ error.\\*ext4_mb_generate_buddy.\\*block\\ bitmap\\ and\\ bg\\ descriptor\\ inconsistent /vm/#{vm.inhost_name}/serial.log && echo match || true").and_return("match\n")
+      it "replaces the runner when the host serial log shows a known kernel boot bug" do
+        expect(vm.vm_host.sshable).to receive(:_cmd).with(boot_bug_grep).and_return("match\n")
         expect { nx.wait_vm }.to nap(0)
-        expect(nx.boot_race_checked).to be true
+        expect(nx.boot_bug_checked).to be true
         expect(runner.spare_runner_provisioned_set?(cached: false)).to be true
         expect(runner.destroy_set?(cached: false)).to be true
       end
 
-      it "checks the host serial log only once and keeps waiting when it is not the boot race" do
-        expect(vm.vm_host.sshable).to receive(:_cmd).with("sudo grep -qsE EXT4-fs\\ error.\\*ext4_mb_generate_buddy.\\*block\\ bitmap\\ and\\ bg\\ descriptor\\ inconsistent /vm/#{vm.inhost_name}/serial.log && echo match || true").once.and_return("")
+      it "checks the host serial log only once and keeps waiting when it is not a known kernel boot bug" do
+        expect(vm.vm_host.sshable).to receive(:_cmd).with(boot_bug_grep).once.and_return("")
         expect { nx.wait_vm }.to nap(10)
-        expect(nx.boot_race_checked).to be true
+        expect(nx.boot_bug_checked).to be true
         expect(runner.destroy_set?(cached: false)).to be false
         expect { nx.wait_vm }.to nap(10)
       end
@@ -943,13 +1442,13 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         vm.update(allocated_at: now - 4 * 60)
         expect(vm.vm_host.sshable).not_to receive(:_cmd)
         expect { nx.wait_vm }.to nap(10)
-        expect(nx.boot_race_checked).to be_nil
+        expect(nx.boot_bug_checked).to be_nil
       end
 
       it "does not check the host for a vm that is not on a metal host" do
         vm.update(vm_host_id: nil)
         expect { nx.wait_vm }.to nap(10)
-        expect(nx.boot_race_checked).to be_nil
+        expect(nx.boot_bug_checked).to be_nil
       end
     end
 
@@ -1022,6 +1521,7 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         jq '. += ['\\{\\"group\\":\\"Ubicloud\\ Managed\\ Runner\\",\\"detail\\":\\"Name:\\ #{runner.ubid}\\\\nLabel:\\ ubicloud-standard-4\\\\nVM\\ Family:\\ standard\\\\nArch:\\ x64\\\\nImage:\\ github-ubuntu-2204\\\\nVM\\ Host:\\ #{vm.vm_host.ubid}\\\\nVM\\ Pool:\\ \\\\nLocation:\\ hetzner-fsn1\\\\nDatacenter:\\ FSN1-DC8\\\\nProject:\\ #{project.ubid}\\\\nConsole\\ URL:\\ http://localhost:9292/project/#{project.ubid}/github\\"\\}']' /imagegeneration/imagedata.json | sudo -u runner tee /home/runner/actions-runner/.setup_info > /dev/null
         echo "UBICLOUD_RUNTIME_TOKEN="#{vm.runtime_token}"
         UBICLOUD_CACHE_URL="http://localhost:9292"/runtime/github/" | sudo tee -a /etc/environment > /dev/null
+        echo "ACTIONS_CACHE_SERVICE_V2=true" | sudo tee -a /etc/environment > /dev/null
       COMMAND
 
       expect { nx.setup_environment }.to hop("register_runner")
@@ -1059,6 +1559,24 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         jq '. += ['\\{\\"group\\":\\"Ubicloud\\ Managed\\ Runner\\",\\"detail\\":\\"Name:\\ #{runner.ubid}\\\\nLabel:\\ ubicloud-standard-4\\\\nVM\\ Family:\\ standard\\\\nArch:\\ x64\\\\nImage:\\ github-ubuntu-2204\\\\nVM\\ Host:\\ \\\\nVM\\ Pool:\\ \\\\nLocation:\\ \\\\nDatacenter:\\ \\\\nProject:\\ #{project.ubid}\\\\nConsole\\ URL:\\ http://localhost:9292/project/#{project.ubid}/github\\"\\}']' /imagegeneration/imagedata.json | sudo -u runner tee /home/runner/actions-runner/.setup_info > /dev/null
         echo "UBICLOUD_RUNTIME_TOKEN="#{vm.runtime_token}"
         UBICLOUD_CACHE_URL="http://localhost:9292"/runtime/github/" | sudo tee -a /etc/environment > /dev/null
+        echo "ACTIONS_CACHE_SERVICE_V2=true" | sudo tee -a /etc/environment > /dev/null
+        echo 10.0.0.5" ubicloudhostplaceholder.blob.core.windows.net" | sudo tee -a /etc/hosts > /dev/null
+      COMMAND
+
+      expect { nx.setup_environment }.to hop("register_runner")
+    end
+
+    it "resolves the transparent cache domain to the vm on gcp" do
+      installation.update(use_docker_mirror: false, cache_enabled: false)
+      ps = PrivateSubnet.create(name: "runner-subnet", location_id: gcp_location.id, net4: "10.0.0.0/26", net6: "fd10:9b0b:6b4b:8fbb::/64", state: "waiting", project_id: vm.project_id)
+      Nic.create(private_subnet_id: ps.id, private_ipv4: "10.0.0.5/32", private_ipv6: "fd10:9b0b:6b4b:8fbb::/79", name: "runner-nic", state: "active", vm_id: vm.id)
+      vm.update(location_id: gcp_location.id, vm_host_id: nil)
+      expect(vm.sshable).to receive(:_cmd).with("bash", stdin: <<~COMMAND, log: :on_error)
+        set -ueo pipefail
+        jq '. += ['\\{\\"group\\":\\"Ubicloud\\ Managed\\ Runner\\",\\"detail\\":\\"Name:\\ #{runner.ubid}\\\\nLabel:\\ ubicloud-standard-4\\\\nVM\\ Family:\\ standard\\\\nArch:\\ x64\\\\nImage:\\ github-ubuntu-2204\\\\nVM\\ Host:\\ \\\\nVM\\ Pool:\\ \\\\nLocation:\\ \\\\nDatacenter:\\ \\\\nProject:\\ #{project.ubid}\\\\nConsole\\ URL:\\ http://localhost:9292/project/#{project.ubid}/github\\"\\}']' /imagegeneration/imagedata.json | sudo -u runner tee /home/runner/actions-runner/.setup_info > /dev/null
+        echo "UBICLOUD_RUNTIME_TOKEN="#{vm.runtime_token}"
+        UBICLOUD_CACHE_URL="http://localhost:9292"/runtime/github/" | sudo tee -a /etc/environment > /dev/null
+        echo "ACTIONS_CACHE_SERVICE_V2=true" | sudo tee -a /etc/environment > /dev/null
         echo 10.0.0.5" ubicloudhostplaceholder.blob.core.windows.net" | sudo tee -a /etc/hosts > /dev/null
       COMMAND
 
@@ -1073,6 +1591,7 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         jq '. += ['\\{\\"group\\":\\"Ubicloud\\ Managed\\ Runner\\",\\"detail\\":\\"Name:\\ #{runner.ubid}\\\\nLabel:\\ ubicloud-standard-4\\\\nVM\\ Family:\\ standard\\\\nArch:\\ x64\\\\nImage:\\ github-ubuntu-2204\\\\nVM\\ Host:\\ #{vm.vm_host.ubid}\\\\nVM\\ Pool:\\ \\\\nLocation:\\ hetzner-fsn1\\\\nDatacenter:\\ FSN1-DC8\\\\nProject:\\ #{project.ubid}\\\\nConsole\\ URL:\\ http://localhost:9292/project/#{project.ubid}/github\\"\\}']' /imagegeneration/imagedata.json | sudo -u runner tee /home/runner/actions-runner/.setup_info > /dev/null
         echo "UBICLOUD_RUNTIME_TOKEN="#{vm.runtime_token}"
         UBICLOUD_CACHE_URL="http://localhost:9292"/runtime/github/" | sudo tee -a /etc/environment > /dev/null
+        echo "ACTIONS_CACHE_SERVICE_V2=true" | sudo tee -a /etc/environment > /dev/null
         sudo systemctl stop cache-proxy.service
         curl -fsSL -o /tmp/cache-proxy.tar.gz https://example.com/cache-proxy-x64.tar.gz
         sudo tar xzf /tmp/cache-proxy.tar.gz -C /usr/local/share/cache-proxy
@@ -1090,6 +1609,7 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         jq '. += ['\\{\\"group\\":\\"Ubicloud\\ Managed\\ Runner\\",\\"detail\\":\\"Name:\\ #{runner.ubid}\\\\nLabel:\\ ubicloud-standard-4\\\\nVM\\ Family:\\ standard\\\\nArch:\\ x64\\\\nImage:\\ github-ubuntu-2204\\\\nVM\\ Host:\\ #{vm.vm_host.ubid}\\\\nVM\\ Pool:\\ \\\\nLocation:\\ hetzner-fsn1\\\\nDatacenter:\\ FSN1-DC8\\\\nProject:\\ #{project.ubid}\\\\nConsole\\ URL:\\ http://localhost:9292/project/#{project.ubid}/github\\"\\}']' /imagegeneration/imagedata.json | sudo -u runner tee /home/runner/actions-runner/.setup_info > /dev/null
         echo "UBICLOUD_RUNTIME_TOKEN="#{vm.runtime_token}"
         UBICLOUD_CACHE_URL="http://localhost:9292"/runtime/github/" | sudo tee -a /etc/environment > /dev/null
+        echo "ACTIONS_CACHE_SERVICE_V2=true" | sudo tee -a /etc/environment > /dev/null
       COMMAND
 
       expect { nx.setup_environment }.to hop("register_runner")
@@ -1103,46 +1623,63 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         jq '. += ['\\{\\"group\\":\\"Ubicloud\\ Managed\\ Runner\\",\\"detail\\":\\"Name:\\ #{runner.ubid}\\\\nLabel:\\ ubicloud-standard-4\\\\nVM\\ Family:\\ standard\\\\nArch:\\ x64\\\\nImage:\\ github-ubuntu-2204\\\\nVM\\ Host:\\ \\\\nVM\\ Pool:\\ \\\\nLocation:\\ \\\\nDatacenter:\\ \\\\nProject:\\ #{project.ubid}\\\\nConsole\\ URL:\\ http://localhost:9292/project/#{project.ubid}/github\\"\\}']' /imagegeneration/imagedata.json | sudo -u runner tee /home/runner/actions-runner/.setup_info > /dev/null
         echo "UBICLOUD_RUNTIME_TOKEN="#{vm.runtime_token}"
         UBICLOUD_CACHE_URL="http://localhost:9292"/runtime/github/" | sudo tee -a /etc/environment > /dev/null
+        echo "ACTIONS_CACHE_SERVICE_V2=true" | sudo tee -a /etc/environment > /dev/null
       COMMAND
 
       expect { nx.setup_environment }.to hop("register_runner")
     end
 
-    it "provisions a spare runner and destroys the runner on a known kernel boot race" do
+    it "provisions a spare runner and destroys the runner on a known kernel boot bug" do
       installation.update(use_docker_mirror: false, cache_enabled: false)
       expect(vm.sshable).to receive(:_cmd).with("bash", any_args).and_raise(Errno::EHOSTUNREACH)
-      expect(vm.vm_host.sshable).to receive(:_cmd).with("sudo grep -qsE EXT4-fs\\ error.\\*ext4_mb_generate_buddy.\\*block\\ bitmap\\ and\\ bg\\ descriptor\\ inconsistent /vm/#{vm.inhost_name}/serial.log && echo match || true").and_return("match\n")
+      expect(vm.vm_host.sshable).to receive(:_cmd).with(boot_bug_grep).and_return("match\n")
       expect { nx.setup_environment }.to nap(0)
       expect(runner.spare_runner_provisioned_set?(cached: false)).to be true
       expect(runner.destroy_set?(cached: false)).to be true
       expect(GithubRunner.exclude(id: runner.id).where(installation_id: installation.id, label: runner.label).count).to eq 1
     end
 
-    it "reraises a connection error that is not a known kernel boot race" do
+    it "reraises a connection error that is not a known kernel boot bug" do
       installation.update(use_docker_mirror: false, cache_enabled: false)
       expect(vm.sshable).to receive(:_cmd).with("bash", any_args).and_raise(Errno::ECONNREFUSED)
-      expect(vm.vm_host.sshable).to receive(:_cmd).with("sudo grep -qsE EXT4-fs\\ error.\\*ext4_mb_generate_buddy.\\*block\\ bitmap\\ and\\ bg\\ descriptor\\ inconsistent /vm/#{vm.inhost_name}/serial.log && echo match || true").and_return("")
+      expect(vm.vm_host.sshable).to receive(:_cmd).with(boot_bug_grep).and_return("")
       expect { nx.setup_environment }.to raise_error(Errno::ECONNREFUSED)
       expect(runner.destroy_set?(cached: false)).to be false
     end
   end
 
-  describe "#known_kernel_boot_race?" do
+  describe "#known_kernel_boot_bug?" do
     before { vm.update(vm_host_id: create_vm_host.id) }
 
     it "is false when the vm has no host" do
       vm.update(vm_host_id: nil)
-      expect(nx.known_kernel_boot_race?).to be false
+      expect(nx.known_kernel_boot_bug?).to be false
     end
 
-    it "is true when the serial log shows the race" do
-      expect(vm.vm_host.sshable).to receive(:_cmd).with("sudo grep -qsE EXT4-fs\\ error.\\*ext4_mb_generate_buddy.\\*block\\ bitmap\\ and\\ bg\\ descriptor\\ inconsistent /vm/#{vm.inhost_name}/serial.log && echo match || true").and_return("match\n")
-      expect(nx.known_kernel_boot_race?).to be true
+    it "is true when the serial log shows a known bug" do
+      expect(vm.vm_host.sshable).to receive(:_cmd).with(boot_bug_grep).and_return("match\n")
+      expect(nx.known_kernel_boot_bug?).to be true
     end
 
-    it "is false when the serial log does not show the race" do
-      expect(vm.vm_host.sshable).to receive(:_cmd).with("sudo grep -qsE EXT4-fs\\ error.\\*ext4_mb_generate_buddy.\\*block\\ bitmap\\ and\\ bg\\ descriptor\\ inconsistent /vm/#{vm.inhost_name}/serial.log && echo match || true").and_return("")
-      expect(nx.known_kernel_boot_race?).to be false
+    it "is false when the serial log does not show a known bug" do
+      expect(vm.vm_host.sshable).to receive(:_cmd).with(boot_bug_grep).and_return("")
+      expect(nx.known_kernel_boot_bug?).to be false
+    end
+
+    it "has signatures matching the known serial log lines" do
+      re = Regexp.new(described_class::KNOWN_KERNEL_BOOT_BUG_SIGNATURES.join("|"))
+      expect(re).to match("[    3.912345] EXT4-fs error (device vda1): ext4_mb_generate_buddy:1217: group 729, block bitmap and bg descriptor inconsistent: 32510 vs 32511 free clusters")
+      expect(re).to match("[    4.070436] kernel BUG at arch/x86/kernel/alternative.c:2564!")
+      expect(re).to match("EFI stub: WARNING: Decompression failed: ZSTD-compressed data is corrupt")
+      expect(re).to match("EFI stub: ERROR: Failed to decompress kernel")
+    end
+
+    it "matches the GRUB initrdless boot line only when it is the last line of the serial log" do
+      grub_lines = "Loading Linux 6.14.0-1017-azure ...\r\nGRUB_FORCE_PARTUUID set, attempting initrdless boot.\r\n"
+      # Run grep -z, since its "$" anchors at end of file, unlike Ruby's
+      grep = ->(serial_log) { Open3.capture2("grep", "-qszE", described_class::KNOWN_KERNEL_BOOT_BUG_SIGNATURES.join("|"), stdin_data: serial_log)[1].success? }
+      expect(grep.call(grub_lines)).to be true
+      expect(grep.call(grub_lines + "[    0.000000] Linux version 6.14.0-1017-azure\r\n")).to be false
     end
   end
 
@@ -1153,7 +1690,7 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         sudo -u runner tee /home/runner/actions-runner/.jit_token > /dev/null
         sudo systemctl start runner-script.service
       COMMAND
-      expect { nx.register_runner }.to hop("wait")
+      expect { nx.register_runner }.to hop("wait").and change { runner_duration("registration").fetch("+Inf") }.by(1)
       expect(runner.runner_id).to eq(123)
       expect(runner.ready_at).to eq(now)
     end
@@ -1198,6 +1735,13 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         .with(/.*generate-jitconfig/, hash_including(name: runner.ubid.to_s, labels: [runner.label]))
         .and_raise(Octokit::Conflict.new({body: "409 - Another issue"}))
       expect { nx.register_runner }.to raise_error Octokit::Conflict
+    end
+
+    it "destroys the runner if the generate request fails due to 'Octokit::NotFound'" do
+      expect(client).to receive(:post).with(/.*generate-jitconfig/, hash_including(name: runner.ubid.to_s)).and_raise(Octokit::NotFound)
+      expect(Clog).to receive(:emit).with("Repository not found", {repository_not_found: {installation_ubid: runner.installation.ubid, label: runner.label, repository_name: runner.repository_name}}).and_call_original
+      expect { nx.register_runner }.to nap(0)
+      expect(runner.destroy_set?).to be(true)
     end
 
     it "fails without a log if the ssh error doesn't match" do
@@ -1444,7 +1988,7 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       runner.update(ready_at: now - 6 * 60, workflow_job: nil)
       expect(client).to receive(:get).and_return({busy: true})
       expect(vm.sshable).to receive(:_cmd).with(described_class::RUNNER_SCRIPT_SUBSTATE_COMMAND).and_return("running")
-      expect(nx).not_to receive(:register_deadline).with(nil, 7200)
+      expect(nx).not_to receive(:register_deadline).with(nil, 7200, message: "finish destroying after not picking a job")
 
       expect { nx.wait }.to nap(60)
       expect(runner.destroy_set?).to be(false)
@@ -1495,7 +2039,14 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       expect(runner.destroy_set?).to be(true)
     end
 
-    it "naps if the runner-script is running" do
+    it "naps for five minutes if the runner-script is running a job" do
+      expect(vm.sshable).to receive(:_cmd).with(described_class::RUNNER_SCRIPT_SUBSTATE_COMMAND).and_return("running")
+
+      expect { nx.wait }.to nap(300)
+    end
+
+    it "naps for a minute if the runner-script is running but has not picked a job" do
+      runner.update(workflow_job: nil)
       expect(vm.sshable).to receive(:_cmd).with(described_class::RUNNER_SCRIPT_SUBSTATE_COMMAND).and_return("running")
 
       expect { nx.wait }.to nap(60)
@@ -1505,6 +2056,34 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       expect(vm.sshable).to receive(:_cmd).and_raise(Errno::ECONNRESET.new("connection failed"))
 
       expect { nx.wait }.to raise_error(Errno::ECONNRESET)
+    end
+
+    it "destroys runner on ssh exception if it does not pick a job in five minutes and not busy" do
+      runner.update(ready_at: now - 6 * 60, workflow_job: nil)
+      expect(client).to receive(:get).and_return({busy: false})
+      expect(vm.sshable).to receive(:_cmd).and_raise(Errno::ECONNRESET.new("connection failed"))
+      expect(nx).to receive(:register_deadline).twice
+      expect(Clog).to receive(:emit).with("The runner did not pick a job", instance_of(GithubRunner)).and_call_original
+
+      expect { nx.wait }.to nap(0)
+      expect(runner.destroy_set?).to be(true)
+    end
+
+    it "raises ssh exception again if it does not pick a job in five minutes but busy" do
+      runner.update(ready_at: now - 6 * 60, workflow_job: nil)
+      expect(client).to receive(:get).and_return({busy: true})
+      expect(vm.sshable).to receive(:_cmd).and_raise(Errno::ECONNRESET.new("connection failed"))
+
+      expect { nx.wait }.to raise_error(Errno::ECONNRESET)
+      expect(runner.destroy_set?).to be(false)
+    end
+
+    it "raises ssh exception again if it does not pick a job but five minutes not pass yet" do
+      runner.update(ready_at: now - 60, workflow_job: nil)
+      expect(vm.sshable).to receive(:_cmd).and_raise(Errno::ECONNRESET.new("connection failed"))
+
+      expect { nx.wait }.to raise_error(Errno::ECONNRESET)
+      expect(runner.destroy_set?).to be(false)
     end
 
     it "raises ssh exception again if aws instance not terminated due to interruption" do
@@ -1554,8 +2133,8 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         TOKEN=$(curl -m 10 -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:ratelimitpreview/test:pull" | jq -r .token)
         curl -m 10 -s --head -H "Authorization: Bearer $TOKEN" https://registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest | grep ratelimit
       COMMAND
-      expect(vm.sshable).to receive(:_cmd).with("sudo cat /var/log/cacheproxy.log", log: false).and_return("Received request - method: GET urlPath: foo\nReserveCache request failed with status code: 409\n")
-      expect(Clog).to receive(:emit).with("Cache proxy error", {cache_proxy_error: {message: "ReserveCache request failed with status code: 409", label: "ubicloud-standard-4", repository_name: "test-repo", conclusion: nil, vm_host_ubid: nil, data_center: nil}})
+      expect(vm.sshable).to receive(:_cmd).with(%q(sudo test -f /var/log/cacheproxy.log && sudo grep -vE -e '"level":"INFO"' -e '"error_type":"backend".*"status_code":(204|409)[,}]' /var/log/cacheproxy.log | tail -n 200), log: false).and_return(%({"level":"ERROR","msg":"Request failed","error_type":"r2","function_name":"UploadChunk","status_code":500}\n))
+      expect(Clog).to receive(:emit).with("Cache proxy error", {cache_proxy_error: {message: {"level" => "ERROR", "msg" => "Request failed", "error_type" => "r2", "function_name" => "UploadChunk", "status_code" => 500}, label: "ubicloud-standard-4", repository_name: "test-repo", conclusion: nil, vm_host_ubid: nil, data_center: nil}})
 
       nx.collect_final_telemetry
     end
@@ -1568,8 +2147,8 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         TOKEN=$(curl -m 10 -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:ratelimitpreview/test:pull" | jq -r .token)
         curl -m 10 -s --head -H "Authorization: Bearer $TOKEN" https://registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest | grep ratelimit
       COMMAND
-      expect(vm.sshable).to receive(:_cmd).with("sudo cat /var/log/cacheproxy.log", log: false).and_return("Received request - method: GET urlPath: foo\nReserveCache request failed with status code: 409\n")
-      expect(Clog).to receive(:emit).with("Cache proxy error", {cache_proxy_error: {message: "ReserveCache request failed with status code: 409", label: "ubicloud-standard-4", repository_name: "test-repo", conclusion: "failure", vm_host_ubid: vm.vm_host.ubid, data_center: "FSN1-DC8"}})
+      expect(vm.sshable).to receive(:_cmd).with(%q(sudo test -f /var/log/cacheproxy.log && sudo grep -vE -e '"level":"INFO"' -e '"error_type":"backend".*"status_code":(204|409)[,}]' /var/log/cacheproxy.log | tail -n 200), log: false).and_return(%({"level":"ERROR","msg":"Request failed","error_type":"r2","function_name":"UploadChunk","status_code":500}\n))
+      expect(Clog).to receive(:emit).with("Cache proxy error", {cache_proxy_error: {message: {"level" => "ERROR", "msg" => "Request failed", "error_type" => "r2", "function_name" => "UploadChunk", "status_code" => 500}, label: "ubicloud-standard-4", repository_name: "test-repo", conclusion: "failure", vm_host_ubid: vm.vm_host.ubid, data_center: "FSN1-DC8"}})
 
       nx.collect_final_telemetry
     end
@@ -1582,37 +2161,9 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         TOKEN=$(curl -m 10 -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:ratelimitpreview/test:pull" | jq -r .token)
         curl -m 10 -s --head -H "Authorization: Bearer $TOKEN" https://registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest | grep ratelimit
       COMMAND
-      expect(vm.sshable).to receive(:_cmd).with("sudo cat /var/log/cacheproxy.log", log: false).and_return("Received request - method: GET urlPath: foo\nReserveCache request failed with status code: 409\n")
+      expect(vm.sshable).to receive(:_cmd).with(%q(sudo test -f /var/log/cacheproxy.log && sudo grep -vE -e '"level":"INFO"' -e '"error_type":"backend".*"status_code":(204|409)[,}]' /var/log/cacheproxy.log | tail -n 200), log: false).and_return(%({"level":"ERROR","msg":"Request failed","error_type":"r2","function_name":"UploadChunk","status_code":500}\n))
 
-      expect(Clog).to receive(:emit).with("Cache proxy error", {cache_proxy_error: {message: "ReserveCache request failed with status code: 409", label: "ubicloud-standard-4", repository_name: "test-repo", conclusion: nil, vm_host_ubid: vm.vm_host.ubid, data_center: "FSN1-DC8"}})
-
-      nx.collect_final_telemetry
-    end
-
-    it "Logs docker limits and cache proxy log if workflow_job is successful" do
-      runner.update(workflow_job: {"conclusion" => "success"})
-      expect(vm.sshable).to receive(:_cmd).with(<<~COMMAND, log: false).and_return("docker-ratelimit-source: 192.168.1.1\nx-ratelimit-limit: 100;w=21600\nratelimit-limit: 100;w=21600\nx-ratelimit-remaining: 98;w=21600\nratelimit-remaining: 98;w=21600\n")
-        TOKEN=$(curl -m 10 -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:ratelimitpreview/test:pull" | jq -r .token)
-        curl -m 10 -s --head -H "Authorization: Bearer $TOKEN" https://registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest | grep ratelimit
-      COMMAND
-      expect(Clog).to receive(:emit).with("Remaining DockerHub rate limits", {dockerhub_rate_limits: {limit: 100, limit_window: 21600, remaining: 98, remaining_window: 21600, source: "192.168.1.1"}})
-      expect(vm.sshable).to receive(:_cmd).with("sudo cat /var/log/cacheproxy.log", log: false).and_return(<<~LOG)
-        Received request - method: GET urlPath: /random_token/_apis/artifactcache/cache host: 172_27_211_181:51123
-        Received request - method: GET urlPath: /random_token/_apis/artifactcache/cache host: 172.27.211.182:51123
-        Received request - method: POST urlPath: /random_token/_apis/artifactcache/caches host: 10_0_0_1:51123
-        ReserveCache request failed with status code: 409
-        ReserveCache request failed with status code: 409
-        Error copying response: readfrom tcp 10_163_176_47:51123->10_163_176_47:46162: context canceled
-        PUT request failed with status code: 500
-
-        GetCacheEntry request failed with status code: 204
-        Starting cache proxy server
-
-      LOG
-
-      expect(Clog).to receive(:emit).with("Cache proxy error", {cache_proxy_error: {message: "ReserveCache request failed with status code: 409", label: "ubicloud-standard-4", repository_name: "test-repo", conclusion: "success", vm_host_ubid: vm.vm_host.ubid, data_center: "FSN1-DC8"}}).twice
-      expect(Clog).to receive(:emit).with("Cache proxy error", {cache_proxy_error: {message: "Error copying response: readfrom tcp 10_163_176_47:51123->10_163_176_47:46162: context canceled", label: "ubicloud-standard-4", repository_name: "test-repo", conclusion: "success", vm_host_ubid: vm.vm_host.ubid, data_center: "FSN1-DC8"}})
-      expect(Clog).to receive(:emit).with("Cache proxy error", {cache_proxy_error: {message: "PUT request failed with status code: 500", label: "ubicloud-standard-4", repository_name: "test-repo", conclusion: "success", vm_host_ubid: vm.vm_host.ubid, data_center: "FSN1-DC8"}})
+      expect(Clog).to receive(:emit).with("Cache proxy error", {cache_proxy_error: {message: {"level" => "ERROR", "msg" => "Request failed", "error_type" => "r2", "function_name" => "UploadChunk", "status_code" => 500}, label: "ubicloud-standard-4", repository_name: "test-repo", conclusion: nil, vm_host_ubid: vm.vm_host.ubid, data_center: "FSN1-DC8"}})
 
       nx.collect_final_telemetry
     end
@@ -1623,13 +2174,10 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         TOKEN=$(curl -m 10 -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:ratelimitpreview/test:pull" | jq -r .token)
         curl -m 10 -s --head -H "Authorization: Bearer $TOKEN" https://registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest | grep ratelimit
       COMMAND
-      expect(vm.sshable).to receive(:_cmd).with("sudo cat /var/log/cacheproxy.log", log: false).and_return(<<~LOG)
-        {"time":"2026-02-16T16:20:55.11602513Z","level":"INFO","msg":"Received request","version":"0.7.0","http_method":"GET","url_path":"/random_token/_apis/artifactcache/cache","host":"10.67.229.168:51123"}
-        {"time":"2026-02-16T16:20:55.146469774Z","level":"ERROR","msg":"Request failed with unexpected status code","version":"0.7.0","error_type":"backend","function_name":"GetCacheEntry","status_code":204}
+      expect(vm.sshable).to receive(:_cmd).with(%q(sudo test -f /var/log/cacheproxy.log && sudo grep -vE -e '"level":"INFO"' -e '"error_type":"backend".*"status_code":(204|409)[,}]' /var/log/cacheproxy.log | tail -n 200), log: false).and_return(<<~LOG)
         {"time":"2026-02-16T16:20:55.146469774Z","level":"ERROR","msg":"Request failed with unexpected status code","version":"0.7.0","error_type":"backend","function_name":"GetCacheEntry","status_code":500}
-        {"time":"2026-02-16T16:20:55.146956456Z","level":"INFO","msg":"Received request","version":"0.7.0","http_method":"POST","url_path":"/random_token/_apis/artifactcache/caches","host":"10.67.229.168:51123"}
         {"time":"2026-02-16T16:20:55.730648373Z","level":"WARN","msg":"Retrying request","version":"0.7.0","error_type":"r2","retry_count":1,"max_retries":3,"error":"write tcp: connection reset by peer","status_code":0}
-        {"time":"2026-02-16T16:20:55.730648373Z","level":"ERROR","msg":"Request failed","version":"0.7.0","error_type":"backend","function_name":"ReserveCache","status_code":409}
+
         invalid json line
       LOG
 
@@ -1651,7 +2199,7 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         curl -m 10 -s --head -H "Authorization: Bearer $TOKEN" https://registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest | grep ratelimit
       COMMAND
       expect(Clog).to receive(:emit).with("Remaining DockerHub rate limits", {dockerhub_rate_limits: {limit: 100, limit_window: 21600, remaining: 98, remaining_window: 21600, source: "192.168.1.1"}})
-      expect(vm.sshable).to receive(:_cmd).with("sudo cat /var/log/cacheproxy.log", log: false).and_return("")
+      expect(vm.sshable).to receive(:_cmd).with(%q(sudo test -f /var/log/cacheproxy.log && sudo grep -vE -e '"level":"INFO"' -e '"error_type":"backend".*"status_code":(204|409)[,}]' /var/log/cacheproxy.log | tail -n 200), log: false).and_return("")
 
       nx.collect_final_telemetry
     end
@@ -1663,7 +2211,7 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         curl -m 10 -s --head -H "Authorization: Bearer $TOKEN" https://registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest | grep ratelimit
       COMMAND
       expect(Clog).to receive(:emit).with("Remaining DockerHub rate limits", {dockerhub_rate_limits: {limit: 100, limit_window: 21600, remaining: 98, remaining_window: 21600, source: "192.168.1.1"}})
-      expect(vm.sshable).to receive(:_cmd).with("sudo cat /var/log/cacheproxy.log", log: false).and_return(nil)
+      expect(vm.sshable).to receive(:_cmd).with(%q(sudo test -f /var/log/cacheproxy.log && sudo grep -vE -e '"level":"INFO"' -e '"error_type":"backend".*"status_code":(204|409)[,}]' /var/log/cacheproxy.log | tail -n 200), log: false).and_return(nil)
 
       nx.collect_final_telemetry
     end
@@ -1675,7 +2223,20 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
         curl -m 10 -s --head -H "Authorization: Bearer $TOKEN" https://registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest | grep ratelimit
       COMMAND
       expect(Clog).to receive(:emit).with("Remaining DockerHub rate limits", {dockerhub_rate_limits: {limit: 100, limit_window: 21600, remaining: 98, remaining_window: 21600, source: nil}})
-      expect(vm.sshable).to receive(:_cmd).with("sudo cat /var/log/cacheproxy.log", log: false).and_return(nil)
+      expect(vm.sshable).to receive(:_cmd).with(%q(sudo test -f /var/log/cacheproxy.log && sudo grep -vE -e '"level":"INFO"' -e '"error_type":"backend".*"status_code":(204|409)[,}]' /var/log/cacheproxy.log | tail -n 200), log: false).and_return(nil)
+
+      nx.collect_final_telemetry
+    end
+
+    it "logs a failure when the cache proxy log does not exist" do
+      runner.update(workflow_job: {"conclusion" => "success"})
+      expect(vm.sshable).to receive(:_cmd).with(<<~COMMAND, log: false)
+        TOKEN=$(curl -m 10 -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:ratelimitpreview/test:pull" | jq -r .token)
+        curl -m 10 -s --head -H "Authorization: Bearer $TOKEN" https://registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest | grep ratelimit
+      COMMAND
+      expect(vm.sshable).to receive(:_cmd).with(%q(sudo test -f /var/log/cacheproxy.log && sudo grep -vE -e '"level":"INFO"' -e '"error_type":"backend".*"status_code":(204|409)[,}]' /var/log/cacheproxy.log | tail -n 200), log: false)
+        .and_raise(Sshable::SshError.new("test -f", "", "", 1, nil))
+      expect(Clog).to receive(:emit).with("Failed to collect final telemetry", instance_of(GithubRunner)).and_call_original
 
       nx.collect_final_telemetry
     end
@@ -1726,6 +2287,8 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       expect { nx.destroy }.to hop("wait_vm_destroy")
       expect(ps.destroy_set?).to be(true)
       expect(firewall).not_to exist
+      expect(nx.vm_family).to eq("standard")
+      expect(nx.strand.stack[0]["vm_family"]).to eq("standard")
     end
 
     it "keeps the private subnet the installation shares between its runners" do
@@ -1739,6 +2302,17 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       expect { nx.destroy }.to hop("wait_vm_destroy")
       expect(ps.destroy_set?).to be(false)
       expect(firewall).to exist
+      expect(vm.destroy_set?(cached: false)).to be(true)
+    end
+
+    it "keeps the GCP runner subnet all GCP runners share" do
+      runner.incr_skip_deregistration
+      Strand.create_with_id(vm, prog: "Vm::Nexus", label: "wait")
+      Strand.create_with_id(gcp_runner_subnet, prog: "Vnet::Gcp::SubnetNexus", label: "wait")
+      Nic.create(private_subnet_id: gcp_runner_subnet.id, private_ipv4: "10.20.0.5/32", private_ipv6: "fd30:1:2:3::5/128", name: "runner-nic", state: "active", vm_id: vm.id)
+
+      expect { nx.destroy }.to hop("wait_vm_destroy")
+      expect(gcp_runner_subnet.destroy_set?).to be(false)
       expect(vm.destroy_set?(cached: false)).to be(true)
     end
 
@@ -1817,7 +2391,7 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
 
     it "extends deadline if vm prevents destroy" do
       expect(runner.vm).to receive(:prevent_destroy_set?).and_return(true)
-      expect(nx).to receive(:register_deadline).with(nil, 15 * 60, allow_extension: true)
+      expect(nx).to receive(:register_deadline).with(nil, 15 * 60, allow_extension: true, message: "finish destroying")
       expect { nx.wait_vm_destroy }.to nap(10)
     end
 
@@ -1826,6 +2400,161 @@ RSpec.describe Prog::Github::GithubRunnerNexus do
       expect(runner).to receive(:destroy)
 
       expect { nx.wait_vm_destroy }.to exit({"msg" => "github runner deleted"})
+    end
+
+    describe "recording the completed workflow job" do
+      let(:workflow_run_create_date) { Date.new(2026, 2, 4) }
+
+      let(:workflow_run) do
+        repository = GithubRepository.create(installation_id: installation.id, name: "test-repo")
+        GithubActiveWorkflowRun.create(installation_id: installation.id, repository_id: repository.id, create_date: workflow_run_create_date, repository_name: "test-repo", run_id: 456, run_attempt: 2, head_branch: "main", head_repository_full_name: "test-repo", event: "push", status: "in_progress", display_title: "CI", commit_message: "cm", actor_login: "al", cache_scope: "main")
+      end
+
+      before do
+        GithubCompletedWorkflowJob.create_partition(workflow_run_create_date)
+        runner.update(repository_id: workflow_run.repository_id, job_id: 789, run_id: 456, run_attempt: 2, head_branch: "main", workflow_name: "CI", job_name: "test", job_created_at: now + 5, job_started_at: now + 25, job_completed_at: now + 95, status: "completed", conclusion: "success", ready_at: now + 30, completed_at: now + 100.25, billed_vm_size: "standard-4")
+        expect(nx).to receive(:vm).and_return(nil).twice
+      end
+
+      def completed_jobs
+        GithubCompletedWorkflowJob.where(repository_id: workflow_run.repository_id)
+      end
+
+      it "inserts a completed workflow job before destroying the runner" do
+        runner.update(actual_label: "custom-label")
+
+        expect { nx.wait_vm_destroy }.to exit({"msg" => "github runner deleted"})
+        expect(runner).not_to exist
+        expect(DeletedRecord.where(model_name: "GithubRunner", record_id: runner.id).count).to eq(0)
+        expect(completed_jobs.all.map(&:values)).to eq([{
+          repository_id: workflow_run.repository_id,
+          job_id: 789,
+          workflow_run_create_date:,
+          installation_id: installation.id,
+          runner_id: runner.id,
+          runner_vm_id: runner.vm_id,
+          created_at: now,
+          completed_at: now + 100.25,
+          run_id: 456,
+          run_attempt: 2,
+          head_branch: "main",
+          workflow_name: "CI",
+          job_name: "test",
+          job_created_at: now + 5,
+          job_started_at: now + 25,
+          job_completed_at: now + 95,
+          ready_at: now + 30,
+          status: "completed",
+          conclusion: "success",
+          label: "ubicloud-standard-4",
+          actual_label: "custom-label",
+          billed_vm_size: "standard-4",
+          vm_family: "standard",
+          duration: 71, # (completed_at - ready_at).ceil
+        }])
+      end
+
+      it "uses the runner label if there is no actual label" do
+        runner.update(actual_label: nil)
+
+        expect { nx.wait_vm_destroy }.to exit({"msg" => "github runner deleted"})
+        expect(completed_jobs.select_map(:actual_label)).to eq(["ubicloud-standard-4"])
+      end
+
+      it "uses the vm family stored in the frame if present" do
+        nx.vm_family = "premium"
+
+        expect { nx.wait_vm_destroy }.to exit({"msg" => "github runner deleted"})
+        expect(completed_jobs.select_map(:vm_family)).to eq(["premium"])
+      end
+
+      it "uses the vm family from the billed vm size if the frame does not have a vm family" do
+        runner.update(billed_vm_size: "premium-8-arm")
+
+        expect { nx.wait_vm_destroy }.to exit({"msg" => "github runner deleted"})
+        expect(completed_jobs.select_map(:vm_family)).to eq(["premium"])
+      end
+
+      it "does not insert a completed workflow job if the runner job_id column is not set, even if workflow_job has it" do
+        runner.update(job_id: nil)
+        expect(runner.workflow_job["id"]).to eq(123)
+
+        expect { nx.wait_vm_destroy }.to exit({"msg" => "github runner deleted"})
+        expect(completed_jobs.count).to eq(0)
+      end
+
+      it "does not insert a completed workflow job if the runner was not registered" do
+        runner.update(runner_id: nil)
+
+        expect { nx.wait_vm_destroy }.to exit({"msg" => "github runner deleted"})
+        expect(completed_jobs.count).to eq(0)
+      end
+
+      it "does not insert a completed workflow job if the runner did not complete" do
+        runner.update(completed_at: nil)
+
+        expect { nx.wait_vm_destroy }.to exit({"msg" => "github runner deleted"})
+        expect(completed_jobs.count).to eq(0)
+      end
+
+      it "inserts a completed workflow job if the workflow run has already completed" do
+        workflow_run.destroy
+        GithubCompletedWorkflowRun.create_partition(workflow_run_create_date)
+        GithubCompletedWorkflowRun.insert(repository_id: workflow_run.repository_id, run_id: 456, run_attempt: 2, create_date: workflow_run_create_date, installation_id: installation.id, created_at: now, run_started_at: now, completed_at: now, event: "push", status: "completed", conclusion: "success", display_title: "CI", actor_login: "al", duration: 90)
+
+        expect { nx.wait_vm_destroy }.to exit({"msg" => "github runner deleted"})
+        expect(completed_jobs.select_map([:job_id, :workflow_run_create_date])).to eq([[789, workflow_run_create_date]])
+        expect(DeletedRecord.where(model_name: "GithubRunner", record_id: runner.id).count).to eq(0)
+      end
+
+      it "uses the workflow run attempt start date from GitHub if there is no active or recently completed workflow run" do
+        runner.update(run_attempt: 1)
+        expect(client).to receive(:get).with("repos/test-repo/actions/runs/456/attempts/1").and_return({created_at: Time.utc(2026, 2, 3, 23, 30), run_started_at: Time.utc(2026, 2, 4, 0, 30)})
+
+        expect { nx.wait_vm_destroy }.to exit({"msg" => "github runner deleted"})
+        expect(completed_jobs.select_map([:job_id, :run_attempt, :workflow_run_create_date])).to eq([[789, 1, workflow_run_create_date]])
+        expect(DeletedRecord.where(model_name: "GithubRunner", record_id: runner.id).count).to eq(0)
+      end
+
+      it "logs and does not insert a completed workflow job if the workflow run attempt from GitHub has no run_started_at" do
+        runner.update(run_attempt: 1)
+        expect(client).to receive(:get).with("repos/test-repo/actions/runs/456/attempts/1").and_return({created_at: Time.utc(2026, 2, 3, 23, 30), run_started_at: nil})
+        expect(Clog).to receive(:emit).with("no run_started_at for github workflow job, skipping completed workflow job insertion", {github_completed_workflow_job_skipped: {github_runner: runner}}).and_call_original
+        allow(Clog).to receive(:emit).and_call_original
+
+        expect { nx.wait_vm_destroy }.to exit({"msg" => "github runner deleted"})
+        expect(completed_jobs.count).to eq(0)
+        expect(DeletedRecord.where(model_name: "GithubRunner", record_id: runner.id).count).to eq(1)
+      end
+
+      it "logs and does not insert a completed workflow job if fetching the workflow run attempt from GitHub fails" do
+        runner.update(run_attempt: 1)
+        expect(client).to receive(:get).with("repos/test-repo/actions/runs/456/attempts/1").and_raise(Octokit::NotFound)
+        expect(Clog).to receive(:emit).with("error contacting GitHub to get run_started_at for runner, skipping completed workflow job insertion", hash_including(github_completed_workflow_job_skipped: {github_runner: runner}, exception: hash_including(class: "Octokit::NotFound"))).and_call_original
+        allow(Clog).to receive(:emit).and_call_original
+
+        expect { nx.wait_vm_destroy }.to exit({"msg" => "github runner deleted"})
+        expect(completed_jobs.count).to eq(0)
+        expect(DeletedRecord.where(model_name: "GithubRunner", record_id: runner.id).count).to eq(1)
+      end
+
+      it "does not insert a completed workflow job if the runner run_id column is not set" do
+        runner.update(run_id: nil)
+
+        expect { nx.wait_vm_destroy }.to exit({"msg" => "github runner deleted"})
+        expect(completed_jobs.count).to eq(0)
+        expect(DeletedRecord.where(model_name: "GithubRunner", record_id: runner.id).count).to eq(1)
+      end
+
+      it "logs and still destroys the runner if inserting the completed workflow job fails" do
+        workflow_run.update(create_date: Date.today + 3)
+        expect(Clog).to receive(:emit).with("failed to insert completed github workflow job", instance_of(Hash)).and_call_original
+
+        expect { nx.wait_vm_destroy }.to exit({"msg" => "github runner deleted"})
+        expect(runner).not_to exist
+        expect(completed_jobs.count).to eq(0)
+        expect(DeletedRecord.where(model_name: "GithubRunner", record_id: runner.id).count).to eq(1)
+      end
     end
   end
 

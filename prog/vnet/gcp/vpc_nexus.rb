@@ -11,11 +11,14 @@ class Prog::Vnet::Gcp::VpcNexus < Prog::Base
   RFC1918_RANGES = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"].freeze
   GCE_INTERNAL_IPV6_RANGES = ["fd20::/20"].freeze
   DENY_RULE_BASE_PRIORITY = 65534
+  MANAGEMENT_SSH_ALLOW_PRIORITY = 1000
+  MANAGEMENT_EGRESS_DENY_PRIORITY = 1002
+  IAP_TCP_FORWARDING_RANGES = ["35.235.240.0/20", "2600:2d00:1:7::/64"].freeze
   DENY_RULE_DIRECTIONS = {"INGRESS" => :src_ip_ranges, "EGRESS" => :dest_ip_ranges}.freeze
   VERIFY_ASSOC_MAX_TRIES = 5
   DELETE_TAG_VALUE_MAX_TRIES = 30
 
-  def self.assemble(project_id, location_id, dedicated_for_subnet_id: nil)
+  def self.assemble(project_id, location_id, dedicated_for_subnet_id: nil, is_management: false)
     unless (project = Project[project_id])
       fail "No existing project"
     end
@@ -40,13 +43,14 @@ class Prog::Vnet::Gcp::VpcNexus < Prog::Base
         location_id: location.id,
         name:,
         dedicated_for_subnet_id:,
+        is_management:,
       )
       Strand.create_with_id(vpc, prog: "Vnet::Gcp::VpcNexus", label: "start")
     end
   end
 
   label def start
-    register_deadline("wait", 5 * 60)
+    register_deadline("wait", 5 * 60, message: "finish setup")
     hop_create_vpc
   end
 
@@ -173,6 +177,8 @@ class Prog::Vnet::Gcp::VpcNexus < Prog::Base
   end
 
   label def create_vpc_deny_rules
+    hop_create_management_rules if gcp_vpc.is_management
+
     # 2 address families x 2 directions = 4 rules. Priorities walk down
     # from DENY_RULE_BASE_PRIORITY in the order emitted (IPv4 ingress,
     # IPv4 egress, IPv6 ingress, IPv6 egress).
@@ -184,6 +190,37 @@ class Prog::Vnet::Gcp::VpcNexus < Prog::Base
       end
     end
 
+    hop_wait
+  end
+
+  label def create_management_rules
+    cidrs = Config.control_plane_outbound_cidrs
+    cidrs += IAP_TCP_FORWARDING_RANGES if Config.gcp_postgres_mgmt_iap
+    ipv6_cidrs, ipv4_cidrs = cidrs.partition { it.include?(":") }
+    [ipv4_cidrs, ipv6_cidrs].each_with_index do |cidrs, i|
+      priority = MANAGEMENT_SSH_ALLOW_PRIORITY + i
+      if cidrs.empty?
+        remove_firewall_policy_rule(priority)
+      else
+        ensure_firewall_policy_rule(priority:, direction: "INGRESS", action: "allow", src_ip_ranges: cidrs, layer4_configs: [{ip_protocol: "tcp", ports: ["22"]}])
+      end
+    end
+
+    [["0.0.0.0/0"], ["::/0"]].each_with_index do |ranges, i|
+      ensure_firewall_policy_rule(priority: MANAGEMENT_EGRESS_DENY_PRIORITY + i, direction: "EGRESS", action: "deny", dest_ip_ranges: ranges, layer4_configs: [{ip_protocol: "all"}])
+    end
+
+    hop_create_iap_dest_group if Config.gcp_postgres_mgmt_iap
+    hop_wait
+  end
+
+  label def create_iap_dest_group
+    begin
+      credential.iap_client.create_project_iap_tunnel_location_dest_group(iap_dest_group_parent,
+        Google::Apis::IapV1::TunnelDestGroup.new(cidrs: [gcp_vpc.dedicated_for_private_subnet.net4.to_s]), tunnel_dest_group_id: gcp_vpc.name)
+    rescue Google::Apis::ClientError => e
+      raise unless e.status_code == 409
+    end
     hop_wait
   end
 
@@ -202,12 +239,9 @@ class Prog::Vnet::Gcp::VpcNexus < Prog::Base
   label def update_firewall_rules
     # Pop returns to wait; firewall-rule sync owns its own frame for
     # CRM LRO pending-op bookkeeping (pending_tag_key_crm_op, etc.).
-    if retval&.dig("msg") == "firewall rules updated"
-      hop_wait
-    end
-
     decr_update_firewall_rules
-    push Prog::Vnet::Gcp::VpcUpdateFirewallRules, {}, "update_firewall_rules"
+    hop_create_management_rules if gcp_vpc.is_management
+    hop_push :wait, Prog::Vnet::Gcp::VpcUpdateFirewallRules, label: "update_firewall_rules"
   end
 
   label def destroy
@@ -222,7 +256,17 @@ class Prog::Vnet::Gcp::VpcNexus < Prog::Base
       hop_wait
     end
 
-    register_deadline("destroy", 10 * 60)
+    register_deadline("destroy", 10 * 60, message: "finish destroying")
+    hop_delete_iap_dest_group if gcp_vpc.is_management && Config.gcp_postgres_mgmt_iap
+    hop_enumerate_destroy_state
+  end
+
+  label def delete_iap_dest_group
+    begin
+      credential.iap_client.delete_project_iap_tunnel_location_dest_group("#{iap_dest_group_parent}/destGroups/#{gcp_vpc.name}")
+    rescue Google::Apis::ClientError => e
+      raise unless e.status_code == 404
+    end
     hop_enumerate_destroy_state
   end
 
@@ -603,5 +647,9 @@ class Prog::Vnet::Gcp::VpcNexus < Prog::Base
 
   def gcp_project_id
     @gcp_project_id ||= credential.project_id
+  end
+
+  def iap_dest_group_parent
+    "projects/#{gcp_project_id}/iap_tunnel/locations/#{gcp_vpc.location.name.delete_prefix("gcp-")}"
   end
 end

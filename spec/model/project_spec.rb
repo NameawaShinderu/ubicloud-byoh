@@ -6,6 +6,20 @@ require "octokit"
 RSpec.describe Project do
   subject(:project) { described_class.create(name: "test") }
 
+  let(:gcp_runner_location) {
+    Location.create(name: "gcp-europe-west3", provider: "gcp", display_name: "gcp-runners-europe-west3", ui_name: "gcp-runners-europe-west3", visible: false, project_id: described_class.create(name: "runner-service").id)
+  }
+
+  it "#visible_location_names returns feature flagged locations and locations of hosts owned by the project" do
+    expect(project.visible_location_names).to eq []
+    project.set_ff_visible_locations(["latitude-ai"])
+    other_project_id = described_class.create(name: "other").id
+    [["latitude-fra", project.id], ["latitude-ai", project.id], ["us-west-u1-ps", other_project_id], ["tr-ist-u1", nil]].each do |location_name, project_id|
+      create_vm_host(location_id: Location[name: location_name].id, project_id:)
+    end
+    expect(project.visible_location_names).to contain_exactly("latitude-ai", "latitude-fra")
+  end
+
   it "#project_id_match? should return whether the given project_id matches the project's id" do
     expect(project.project_id_match?(project.id)).to be true
     expect(project.project_id_match?(described_class.generate_uuid)).to be false
@@ -106,6 +120,7 @@ RSpec.describe Project do
         .and change(SubjectTag, :count).from(1).to(0)
         .and change(AccessControlEntry, :count).from(1).to(0)
         .and change { project.reload.visible }.from(true).to(false)
+        .and change { GithubInstallation.with_github_installation_id(123) }.from(github_installation).to(nil)
     end
   end
 
@@ -148,6 +163,23 @@ RSpec.describe Project do
     end
   end
 
+  describe "#cutoff?" do
+    it "returns false if cutoff_at is not set" do
+      expect(project.cutoff?).to be false
+    end
+
+    it "returns false if cutoff_at is before the start of the current month" do
+      now = Time.now.utc
+      project.update(cutoff_at: Time.utc(now.year, now.month) - 1)
+      expect(project.cutoff?).to be false
+    end
+
+    it "returns true if cutoff_at is in the current month" do
+      project.update(cutoff_at: Time.now)
+      expect(project.cutoff?).to be true
+    end
+  end
+
   describe "#current_invoice" do
     it "works even if most recent invoice end date is in the future" do
       project = described_class.create(name: "dummy-name")
@@ -173,6 +205,23 @@ RSpec.describe Project do
     expect(project.get_ff_dummy_flag1).to eq("new-value")
     expect(project.get_ff_dummy_flag2).to eq("val2")
     expect(project.feature_flags).not_to have_key("not_exists_flag")
+  end
+
+  it "does not count vms in dedicated locations with hosts owned by the project against the vcpu quota" do
+    dedicated_location_id = Location[name: "us-west-u1-dedicated"].id
+    Prog::Vm::Nexus.assemble("a a", project.id, location_id: dedicated_location_id, size: "standard-4")
+    create_vm_host(location_id: dedicated_location_id, project_id: described_class.create(name: "other").id)
+    create_vm_host(location_id: dedicated_location_id)
+    expect(project.dedicated_location_ids_dataset.select_map(:id)).to eq []
+    expect(project.current_resource_usage("VmVCpu")).to eq 4
+
+    create_vm_host(location_id: dedicated_location_id, project_id: project.id)
+    expect(project.dedicated_location_ids_dataset.select_map(:id)).to eq [dedicated_location_id]
+    expect(project.current_resource_usage("VmVCpu")).to eq 0
+
+    Location.where(id: dedicated_location_id).update(dedicated: false)
+    expect(project.dedicated_location_ids_dataset.select_map(:id)).to eq []
+    expect(project.current_resource_usage("VmVCpu")).to eq 4
   end
 
   it "calculates current resource usage" do
@@ -230,8 +279,9 @@ RSpec.describe Project do
     expect { project.current_resource_usage("UnknownResource") }.to raise_error(RuntimeError)
   end
 
-  it "calculates github runner vcpu usage separately for metal and alien (aws) placements" do
+  it "calculates github runner vcpu usage separately for metal and alien placements" do
     expect(Config).to receive(:github_runner_aws_location_id).and_return(Location::HETZNER_HEL1_ID).at_least(:once)
+    expect(Config).to receive(:github_runner_gcp_location_id).and_return(gcp_runner_location.id).exactly(5).times
     gi = GithubInstallation.create(installation_id: 2, name: "b", project_id: project.id, type: "a")
 
     metal_vm = create_vm(location_id: Location::HETZNER_FSN1_ID, vcpus: 2, project_id: project.id)
@@ -256,6 +306,48 @@ RSpec.describe Project do
     Strand.create(id: gr_alien_arm.id, label: "wait_vm", prog: "Prog::Github::GithubRunnerNexus")
 
     expect(project.current_resource_usage("GithubRunnerVCpuArmAws")).to eq 16
+
+    gcp_vm = create_vm(location_id: gcp_runner_location.id, family: "c4d-standard", vcpus: 4, project_id: project.id, name: "gcp-vm")
+    gr_gcp = gi.add_runner(label: "ubicloud-standard-4", repository_name: "a/a")
+    gr_gcp.update(vm_id: gcp_vm.id, location_id: gcp_vm.location_id)
+    Strand.create_with_id(gr_gcp, label: "wait_vm", prog: "Prog::Github::GithubRunnerNexus")
+
+    gcp_arm_vm = create_vm(location_id: gcp_runner_location.id, family: "c4a-standard", arch: "arm64", vcpus: 4, project_id: project.id, name: "gcp-arm-vm")
+    gr_gcp_arm = gi.add_runner(label: "ubicloud-standard-4-arm", repository_name: "a/a")
+    gr_gcp_arm.update(vm_id: gcp_arm_vm.id, location_id: gcp_arm_vm.location_id)
+    Strand.create_with_id(gr_gcp_arm, label: "wait_vm", prog: "Prog::Github::GithubRunnerNexus")
+
+    expect(project.current_resource_usage("GithubRunnerVCpu")).to eq 2
+    expect(project.current_resource_usage("GithubRunnerVCpuAws")).to eq 4
+    expect(project.current_resource_usage("GithubRunnerVCpuArm")).to eq 0
+    expect(project.current_resource_usage("GithubRunnerVCpuArmAws")).to eq 16
+
+    gr_unplaced = gi.add_runner(label: "ubicloud-standard-8", repository_name: "a/a")
+    Strand.create(id: gr_unplaced.id, label: "allocate_vm", prog: "Prog::Github::GithubRunnerNexus")
+
+    expect(project.current_resource_usage("GithubRunnerVCpu")).to eq 10
+    expect(project.current_resource_usage("GithubRunnerVCpuAws")).to eq 4
+  end
+
+  it "keeps gcp runners out of the metal vcpu usage when only the gcp alien location is configured" do
+    expect(Config).to receive(:github_runner_gcp_location_id).and_return(gcp_runner_location.id)
+    gi = GithubInstallation.create(installation_id: 4, name: "d", project_id: project.id, type: "a")
+
+    metal_vm = create_vm(vcpus: 2, project_id: project.id)
+    gr_metal = gi.add_runner(label: "ubicloud", repository_name: "a/a")
+    gr_metal.update(vm_id: metal_vm.id, location_id: metal_vm.location_id)
+    Strand.create_with_id(gr_metal, label: "wait_vm", prog: "Prog::Github::GithubRunnerNexus")
+
+    gcp_vm = create_vm(location_id: gcp_runner_location.id, family: "c4d-standard", vcpus: 4, project_id: project.id, name: "gcp-vm")
+    gr_gcp = gi.add_runner(label: "ubicloud-standard-4", repository_name: "a/a")
+    gr_gcp.update(vm_id: gcp_vm.id, location_id: gcp_vm.location_id)
+    Strand.create_with_id(gr_gcp, label: "wait_vm", prog: "Prog::Github::GithubRunnerNexus")
+
+    gr_unplaced = gi.add_runner(label: "ubicloud-standard-8", repository_name: "a/a")
+    Strand.create_with_id(gr_unplaced, label: "allocate_vm", prog: "Prog::Github::GithubRunnerNexus")
+
+    expect(project.current_resource_usage("GithubRunnerVCpu")).to eq 10
+    expect(project.current_resource_usage("GithubRunnerVCpuAws")).to eq 0
   end
 
   it "counts no alien vcpu usage when the aws alien location isn't configured" do
@@ -275,6 +367,8 @@ RSpec.describe Project do
     expect(project.effective_quota_value("VmVCpu")).to eq 32
     expect(project.effective_quota_value("GithubRunnerVCpu")).to eq 1000
     expect(project.effective_quota_value("GithubRunnerVCpuArm")).to eq 100
+    expect(project.effective_quota_value("GithubRunnerVCpuAws")).to eq 128
+    expect(project.effective_quota_value("GithubRunnerVCpuArmAws")).to eq 128
     expect(project.effective_quota_value("PostgresVCpu")).to eq 128
 
     project.reputation = "verified"
@@ -288,13 +382,21 @@ RSpec.describe Project do
     expect(project.effective_quota_value("VmVCpu")).to eq 16
     expect(project.effective_quota_value("GithubRunnerVCpu")).to eq 128
     expect(project.effective_quota_value("GithubRunnerVCpuArm")).to eq 50
-    expect(project.effective_quota_value("GithubRunnerVCpuAws")).to eq 0
-    expect(project.effective_quota_value("GithubRunnerVCpuArmAws")).to eq 0
+    expect(project.effective_quota_value("GithubRunnerVCpuAws")).to eq 16
+    expect(project.effective_quota_value("GithubRunnerVCpuArmAws")).to eq 16
     expect(project.effective_quota_value("PostgresVCpu")).to eq 16
 
     project.reputation = "verified"
-    expect(project.effective_quota_value("GithubRunnerVCpuAws")).to eq 500
-    expect(project.effective_quota_value("GithubRunnerVCpuArmAws")).to eq 500
+    expect(project.effective_quota_value("GithubRunnerVCpuAws")).to eq 1000
+    expect(project.effective_quota_value("GithubRunnerVCpuArmAws")).to eq 1000
+  end
+
+  it "verifies the project only if the payment is more than 5" do
+    project.verify_by_payment(5)
+    expect(project.reload.reputation).to eq "new"
+
+    project.verify_by_payment(5.01)
+    expect(project.reload.reputation).to eq "verified"
   end
 
   it "checks if quota is available" do

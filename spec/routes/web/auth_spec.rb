@@ -89,6 +89,19 @@ RSpec.describe Clover, "auth" do
     expect(audit_log_hash).to eq({"create_account" => ip_hash})
   end
 
+  it "tracks valid source provided to create account route and stores in database" do
+    visit "/create-account?source=foo-bar&source_detail=Baz-quux"
+    fill_in "Email Address", with: TEST_USER_EMAIL
+    fill_in "Full Name", with: "John Doe"
+    fill_in "Password", with: TEST_USER_PASSWORD
+    fill_in "Password Confirmation", with: TEST_USER_PASSWORD
+    click_button "Create Account"
+
+    expect(Mail::TestMailer.deliveries.length).to eq 1
+    expect(DB[:account_source].all).to eq [{account_id: Account.get(:id), source: "foo-bar", detail: "Baz-quux"}]
+    expect(audit_log_hash).to eq({"create_account" => ip_hash})
+  end
+
   it "ignores source that doesn't meet requirements" do
     visit "/?source=f,"
     visit "/create-account"
@@ -237,7 +250,10 @@ RSpec.describe Clover, "auth" do
 
     visit verify_link
     expect(page.title).to eq("Ubicloud - Verify Account")
-    expect(Account.first(email: TEST_USER_EMAIL).default_project.name).to eq "Default"
+    account = Account.first(email: TEST_USER_EMAIL)
+    project = account.default_project
+    expect(project.name).to eq "Default"
+    expect(UsageAlert.where(project_id: project.id).order(:name).all.map { [it.user_id, it.name, it.cutoff, it.limit] }).to eq [[account.id, "-", true, 1000], [account.id, "New Account Default", false, 250]]
 
     click_button "Verify Account"
     expect(page.title).to eq("Ubicloud - Projects")
@@ -525,6 +541,32 @@ RSpec.describe Clover, "auth" do
           "login" => ip_hash("via" => "password"),
           "logout" => ip_hash,
           "verify_login_change" => ip_hash("new_login" => "new@example.com", "previous_login" => "user@example.com"),
+          "verify_login_change_email" => ip_hash,
+        })
+      end
+    end
+
+    [
+      ["new@example.com", "new", "changes limited project reputation to new"],
+      ["new@gmail.com", "limited", "does not change project reputation"],
+    ].each do |new_email, reputation, description|
+      it "#{description} after changing email to #{new_email}" do
+        project = Account[email: TEST_USER_EMAIL].projects.first
+        project.update(reputation: "limited")
+        visit "/clear-last-password-entry"
+        visit "/account/change-login"
+        fill_in "New Email Address", with: new_email
+        fill_in "Password", with: TEST_USER_PASSWORD
+        click_button "Change Email"
+
+        visit Mail::TestMailer.deliveries.first.html_part.body.match(/(\/verify-login-change.+?)"/)[1]
+        click_button "Click to Verify New Email"
+
+        expect(page).to have_flash_notice "Your login change has been verified"
+        expect(project.reload.reputation).to eq(reputation)
+        expect(audit_log_hash).to eq({
+          "change_login" => ip_hash,
+          "verify_login_change" => ip_hash("new_login" => new_email, "previous_login" => TEST_USER_EMAIL),
           "verify_login_change_email" => ip_hash,
         })
       end
@@ -853,7 +895,7 @@ RSpec.describe Clover, "auth" do
           challenge = JSON.parse(page.find_by_id("webauthn-setup-form")["data-credential-options"])["challenge"]
           fill_in "Key Name", with: "My Key #{i}"
           fill_in "Password", with: TEST_USER_PASSWORD if clear_last_password_entry
-          fill_in "webauthn-setup", with: webauthn_client.create(challenge:).to_json, visible: false
+          fill_in "webauthn-setup", with: webauthn_client.create(challenge:).to_json, visible: :all
           click_button "Setup Security Key"
           expect(page).to have_flash_notice "Security key is now setup, please make note of your recovery codes"
           expect(page.title).to eq("Ubicloud - Recovery Codes")
@@ -868,7 +910,7 @@ RSpec.describe Clover, "auth" do
           click_button "Sign in"
           expect(page.title).to eq("Ubicloud - 2FA - Security Keys")
           challenge = JSON.parse(page.find_by_id("webauthn-auth-form")["data-credential-options"])["challenge"]
-          fill_in "webauthn_auth", with: webauthn_client.get(challenge:).to_json, visible: false
+          fill_in "webauthn_auth", with: webauthn_client.get(challenge:).to_json, visible: :all
           click_button "Authenticate Using Security Keys"
           expect(page).to have_flash_notice "You have been logged in"
         end
@@ -950,7 +992,7 @@ RSpec.describe Clover, "auth" do
       webauthn_client = WebAuthn::FakeClient.new("http://localhost:9292")
       challenge = JSON.parse(page.find_by_id("webauthn-setup-form")["data-credential-options"])["challenge"]
       fill_in "Key Name", with: "My Key"
-      fill_in "webauthn-setup", with: webauthn_client.create(challenge:).to_json, visible: false
+      fill_in "webauthn-setup", with: webauthn_client.create(challenge:).to_json, visible: :all
       click_button "Setup Security Key"
 
       visit "/account/multifactor-manage"
@@ -1342,7 +1384,9 @@ RSpec.describe Clover, "auth" do
 
       expect(page).to have_content("Step 2 of 4")
 
-      account.default_project.destroy
+      project = account.default_project
+      project.usage_alerts_dataset.destroy
+      project.destroy
       visit "/?setup=github_actions"
       expect(page).to have_current_path "/project", ignore_query: true
     end
@@ -1402,6 +1446,17 @@ RSpec.describe Clover, "auth" do
       expect(page.status_code).to eq(200)
       expect(page.title).to eq("Ubicloud - Default Dashboard")
       expect(DB[:account_source].all).to eq [{account_id: account.id, source: "foobar", detail: "f" * 36}]
+      expect(audit_log_hash).to eq({"create_account" => ip_hash("provider" => "GitHub"), "login" => ip_hash("via" => "GitHub")})
+    end
+
+    it "can track source for account created via social login from create account page" do
+      mock_provider(:github)
+      visit "/create-account?source=foobar&source_detail=baz"
+      click_button "GitHub"
+      account = Account[email: TEST_USER_EMAIL]
+      expect(account).not_to be_nil
+      expect(page.title).to eq("Ubicloud - Default Dashboard")
+      expect(DB[:account_source].all).to eq [{account_id: account.id, source: "foobar", detail: "baz"}]
       expect(audit_log_hash).to eq({"create_account" => ip_hash("provider" => "GitHub"), "login" => ip_hash("via" => "GitHub")})
     end
 

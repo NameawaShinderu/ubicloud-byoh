@@ -82,6 +82,7 @@ class CloverAdmin < Roda
   plugin :public
   plugin :flash
   plugin :h
+  plugin :disallow_multipart_parsing
 
   plugin :content_security_policy do |csp|
     csp.default_src :none
@@ -145,8 +146,12 @@ class CloverAdmin < Roda
 
     raise e if Config.test? && !ENV["DONT_RAISE_ADMIN_ERRORS"]
 
-    @page_title = if e.is_a?(CloverError)
+    @page_title = case e
+    when CloverError
       "#{e.type}: #{e.message}"
+    when Roda::RodaPlugins::DisallowMultipartParsing::Error
+      response.status = 400
+      "Invalid Request: #{e.message}"
     else
       Clog.emit("admin route exception", Util.exception_to_hash(e, into: {request: request.inspect}))
       "Internal Server Error"
@@ -298,6 +303,19 @@ class CloverAdmin < Roda
   # email, when present.
   def project_label(name, email)
     email ? "#{name} (#{email})" : name
+  end
+
+  # SQL for a project's quota override, falling back to the default for its reputation.
+  def effective_quota_expr(quota_default, override_value, reputation)
+    Sequel.function(
+      :coalesce,
+      override_value,
+      Sequel.case(
+        {"new" => quota_default["new_value"], "verified" => quota_default["verified_value"], "limited" => quota_default["limited_value"]},
+        nil,
+        reputation,
+      ),
+    )
   end
 
   ROLLOUT_SEMAPHORE_OPTIONS = Prog::RolloutSemaphore::ALLOWED_SEMAPHORES_PER_RESOURCE_TYPE.flat_map do |klass, semaphores|
@@ -470,7 +488,11 @@ class CloverAdmin < Roda
 
   MAX_PAGE_SNOOZE_MINUTES = 2 * 24 * 60
 
+  INVOICE_STATUSES = %w[unpaid paid fraud doubtful waiting_transfer below_minimum_threshold].freeze
+
   BILLING_COUNTRY_OPTIONS = ISO3166::Country.all.reject { Config.sanctioned_countries.include?(it.alpha2) }.sort_by!(&:common_name).map! { [it.common_name, it.alpha2].freeze }.freeze
+
+  PREPAYMENT_PAYMENT_LINK_ID = "plink_1T1jl7KqCBxw0BKSFG3glmJG"
 
   Object.new.instance_exec do
     def model(...)
@@ -525,6 +547,14 @@ class CloverAdmin < Roda
       end
     end
 
+    model Cert do
+      action "restart", "Restart ACME Order" do
+        flash "Restart scheduled for Cert"
+        allow_if { Prog::Vnet::CertNexus::ACME_ORDER_LABELS.include?(it.strand&.label) }
+        run(&:incr_restarted)
+      end
+    end
+
     model DnsZone do
       action "add_record", "Add DNS Record" do
         flash "Added DNS Record"
@@ -557,13 +587,30 @@ class CloverAdmin < Roda
         run(&github_page_run)
       end
 
-      action "force_stop_runners", "Force Stop All Runners" do
-        flash "Force stop scheduled for all runners of GitHub installation"
-        run do |obj|
-          runner_ids = obj.runners_dataset.select(:id)
+      action "force_stop_resources", "Force Stop Resources" do
+        resources = %w[runners repositories active_workflow_runs private_subnets].freeze
+        flash "Force stop scheduled for selected resources of GitHub installation"
+        param :resources, typecast: [:array!, :nonempty_str], type: :checkboxset, options: resources, value: resources, tag_wrapper: :div, required: nil
+        run do |obj, selected|
           DB.transaction do
-            GithubRunner.incr_skip_deregistration(runner_ids)
-            GithubRunner.incr_destroy(runner_ids)
+            if selected.include?("runners")
+              runner_ids = obj.runners_dataset.select(:id)
+              GithubRunner.incr_skip_deregistration(runner_ids)
+              GithubRunner.incr_destroy(runner_ids)
+            end
+            GithubRepository.incr_destroy(obj.repositories_dataset.select(:id)) if selected.include?("repositories")
+            GithubActiveWorkflowRun.incr_destroy(obj.active_workflow_runs_dataset.select(:id)) if selected.include?("active_workflow_runs")
+            obj.destroy_private_subnets if selected.include?("private_subnets")
+          end
+        end
+      end
+
+      action "move_to_us", "Move to US" do
+        flash "Moved GitHub installation to US and scheduled cache resets for its repositories"
+        run do |obj|
+          DB.transaction do
+            obj.update(allocator_preferences: obj.allocator_preferences.merge("location_filter" => [Location::LEASEWEB_WDC02_ID]))
+            GithubRepository.incr_reset_blob_storage(obj.repositories_dataset.select(:id))
           end
         end
       end
@@ -573,6 +620,21 @@ class CloverAdmin < Roda
       action "github_page", "GitHub Page" do
         type :direct
         run(&github_page_run)
+      end
+
+      action "set_extra_cache_storage", "Set Extra Cache Storage" do
+        flash "Set extra cache storage"
+        param :extra_cache_storage_gib,
+          typecast: :pos_int,
+          type: "number",
+          label: "Extra cache storage (GiB), billed in full",
+          placeholder: ->(obj) { "GiB on top of the #{obj.installation.cache_storage_gib} GiB default, blank for none" },
+          required: nil,
+          value: :extra_cache_storage_gib.to_proc,
+          attr: {min: 1}
+        run do |obj, extra_cache_storage_gib|
+          obj.update_extra_cache_storage_gib(extra_cache_storage_gib)
+        end
       end
 
       action "show_job_log", "Show Job Log" do
@@ -615,6 +677,34 @@ class CloverAdmin < Roda
           obj.generate_download_link
         end
       end
+
+      action "regenerate_pdf", "Regenerate PDF" do
+        flash "Invoice PDF regenerated"
+        run do |obj|
+          obj.delete_pdf
+          obj.persist(obj.generate_pdf)
+        end
+      end
+
+      action "charge", "Charge" do
+        flash "Invoice charged"
+        pass_request!
+        allow_if { it.status == "unpaid" }
+        run do |obj, request:|
+          unless obj.charge
+            request.scope.flash["error"] = "Invoice couldn't be charged"
+            request.redirect("/model/Invoice/#{obj.ubid}")
+          end
+        end
+      end
+
+      action "update_status", "Update Status" do
+        flash "Invoice status updated"
+        param :status, typecast: :nonempty_str!, type: "select", options: INVOICE_STATUSES, value: :status.to_proc
+        run do |obj, status|
+          obj.update(status:)
+        end
+      end
     end
 
     model OidcProvider do
@@ -626,6 +716,14 @@ class CloverAdmin < Roda
         end
       end
 
+      action "add_locked_domain", "Add Locked Domain" do
+        flash "Added locked domain"
+        param :domain, typecast: :nonempty_str!
+        run do |obj, domain|
+          obj.add_locked_domain(domain:)
+        end
+      end
+
       action "remove_allowed_domain", "Remove Allowed Domain" do
         flash "Removed allowed domain"
         param :domain, typecast: :nonempty_str!, type: "select", add_blank: true, required: true, options: ->(obj) { obj.allowed_domains }
@@ -633,12 +731,23 @@ class CloverAdmin < Roda
           obj.remove_allowed_domain(domain)
         end
       end
+
+      action "remove_locked_domain", "Remove Locked Domain" do
+        flash "Removed locked domain"
+        param :domain, typecast: :nonempty_str!, type: "select", add_blank: true, required: true, options: ->(obj) { obj.locked_domains_dataset.select_order_map(:domain) }
+        run do |obj, domain|
+          obj.remove_locked_domain(domain)
+        end
+      end
     end
 
     model Page do
       action "resolve", "Resolve" do
         flash "Resolve scheduled for Page"
-        run(&:incr_resolve)
+        run do
+          it.unsnooze
+          it.incr_resolve
+        end
       end
 
       action "retrigger", "Retrigger" do
@@ -815,7 +924,7 @@ class CloverAdmin < Roda
           now = Time.now.utc
           DB.transaction do
             obj.add_active_resource_credit(name: "Prepaid Credit", amount:, active_from: Time.utc(now.year, now.month))
-            obj.update(reputation: "verified")
+            obj.verify_by_payment(amount)
           end
         end
       end
@@ -971,7 +1080,7 @@ class CloverAdmin < Roda
 
       action "reset", "Hardware Reset" do
         flash "Hardware reset scheduled for VmHost"
-        allow_if { it.provider }
+        allow_if { it.provider_api? }
         run(&:incr_hardware_reset)
       end
 
@@ -982,13 +1091,13 @@ class CloverAdmin < Roda
 
       action "power_on", "Power On" do
         flash "Power on requested for VmHost"
-        allow_if { it.provider }
+        allow_if { it.provider_api? }
         run(&:power_on)
       end
 
       action "power_status", "Power Status" do
         type :content
-        allow_if { it.provider }
+        allow_if { it.provider_api? }
         run do |obj|
           "Power status: #{Erubi.h(obj.power_status)}"
         end
@@ -999,7 +1108,7 @@ class CloverAdmin < Roda
         flash "Spare runners provisioned for GitHub runners on this host"
         run do |obj|
           DB.ignore_duplicate_queries do
-            GithubRunner.where(vm_id: obj.vms_dataset.select(:id)).eager(:semaphores, :installation).all(&:provision_spare_runner)
+            GithubRunner.where(vm_id: obj.vms_dataset.select(:id)).eager(:semaphores, installation: :project).all(&:provision_spare_runner)
           end
         end
       end
@@ -1132,7 +1241,8 @@ class CloverAdmin < Roda
     metal
   ].freeze
 
-  SETUP_VM_HOST_PROVIDERS = [HostProvider::HETZNER_PROVIDER_NAME, *HostProvider::LEASEWEB_PROVIDER_NAMES].freeze
+  SETUP_VM_HOST_PROVIDERS = HostProvider::API_PROVIDER_NAMES
+  SETUP_VM_HOST_CUSTOM_KERNELS = Prog::Vm::HostNexus::CUSTOM_KERNELS.keys.map(&:last).uniq.freeze
 
   plugin :autoforme do
     # simplecov:disable
@@ -1342,7 +1452,7 @@ class CloverAdmin < Roda
           [:invoice_number, :project, :status, :subtotal, :cost]
         end
       end
-      column_options status: {type: "select", options: %w[unpaid paid fraud waiting_transfer below_minimum_threshold].freeze, add_blank: true},
+      column_options status: {type: "select", options: INVOICE_STATUSES, add_blank: true},
         project: ubid_input.call("Project")
 
       column_search_filter do |ds, column, value|
@@ -1397,10 +1507,9 @@ class CloverAdmin < Roda
       eager do |type, _request|
         [:location, :parent, :project] unless type == :association
       end
-      columns [:name, :project, :location, :flavor, :target_vm_size, :target_storage_size_gib, :ha_type, :target_version, :parent, :created_at]
-      column_options flavor: {type: "select", options: %w[standard].freeze, add_blank: true},
-        ha_type: {type: "select", options: %w[none async sync].freeze, add_blank: true},
-        target_version: {type: "select", options: Option::POSTGRES_VERSION_OPTIONS[PostgresResource::Flavor::STANDARD], add_blank: true},
+      columns [:name, :project, :location, :target_vm_size, :target_storage_size_gib, :ha_type, :target_version, :parent, :created_at]
+      column_options ha_type: {type: "select", options: %w[none async sync].freeze, add_blank: true},
+        target_version: {type: "select", options: Option::POSTGRES_VERSION_OPTIONS, add_blank: true},
         target_storage_size_gib: {type: "number"},
         project: ubid_input.call("Project"),
         parent: ubid_input.call("Parent"),
@@ -1430,7 +1539,7 @@ class CloverAdmin < Roda
       column_options resource: ubid_input.call("Resource"),
         timeline_access: {type: "select", options: %w[push fetch].freeze, add_blank: true},
         synchronization_status: {type: "select", options: %w[ready catching_up].freeze, add_blank: true},
-        version: {type: "select", options: Option::POSTGRES_VERSION_OPTIONS[PostgresResource::Flavor::STANDARD], add_blank: true},
+        version: {type: "select", options: Option::POSTGRES_VERSION_OPTIONS, add_blank: true},
         created_at: {type: "text"}
 
       column_search_filter do |ds, column, value|
@@ -1445,7 +1554,7 @@ class CloverAdmin < Roda
 
     model Project do
       order [Sequel.desc(:created_at), Sequel.desc(:id)]
-      columns [:name, :reputation, :billing_info_id, :credit, :created_at]
+      columns [:name, :reputation, :billing_info_id, :created_at]
       column_options reputation: {type: "select", options: %w[new verified limited].freeze, add_blank: true},
         created_at: {type: "text"}
     end
@@ -1649,7 +1758,7 @@ class CloverAdmin < Roda
 
             r.post(action_type != :direct) do
               begin
-                params = @params.map { |k, v| typecast_params.send(v[:typecast], k.to_s) }
+                params = @params.map { |k, v| typecast_params.send(*v[:typecast], k.to_s) }
               rescue Roda::RodaPlugins::TypecastParams::Error => e
                 flash.now["error"] = "Invalid parameter submitted: #{e.param_name}"
                 next view("object_action")
@@ -1848,7 +1957,8 @@ class CloverAdmin < Roda
           Prog.const_get(prog).assemble(image_name:, version:, arch:, concurrency:,
             exclude_minio_hosts:, exclude_vm_host_ids:, pause_stages:, started_by:)
         else
-          Prog.const_get(prog).assemble(started_by:, auto_exit: typecast_params.bool("auto_exit", false))
+          gap = typecast_params.pos_int!("gap")
+          Prog.const_get(prog).assemble(gap:, started_by:, auto_exit: typecast_params.bool("auto_exit", false))
         end
 
         flash["notice"] = "Started rollout strand: #{st.ubid}"
@@ -1990,6 +2100,7 @@ class CloverAdmin < Roda
         location_id = typecast_params.ubid_uuid!("location_id")
         default_boot_images = typecast_params.array(:nonempty_str, "default_boot_images") || []
         install_os = typecast_params.bool("install_os") || false
+        custom_kernel_version = typecast_params.nonempty_str("custom_kernel_version")
 
         hosts = hosts_input.lines.map(&:strip).reject(&:empty?).map do |line|
           unless /\A(?<server_identifier>[^,\s]+)\s*,\s*(?<host>[^,\s]+)\z/ =~ line
@@ -2002,14 +2113,23 @@ class CloverAdmin < Roda
             fail CloverError.new(400, "InvalidRequest", "invalid IPv4 address: #{host}")
           end
 
-          [server_identifier, host]
+          [server_identifier, host, VmHost.generate_uuid]
+        end
+
+        hosts.each do |server_identifier, _, id|
+          HostProvider.new do |hp|
+            hp.id = id
+            hp.provider_name = provider_name
+            hp.server_identifier = server_identifier
+          end.api.set_server_name(UBID.to_ubid(id))
         end
 
         started = DB.ignore_duplicate_queries do
           DB.transaction do
-            hosts.map do |server_identifier, host|
+            hosts.map do |server_identifier, host, id|
               st = Prog::Vm::HostNexus.assemble(host, location_id:, family:, provider_name:,
-                server_identifier:, vhost_block_backend_version:, default_boot_images:, install_os:)
+                server_identifier:, vhost_block_backend_version:, default_boot_images:, install_os:,
+                id:, set_server_name: false, custom_kernel_version:)
               "#{st.ubid} (#{provider_name} #{server_identifier})"
             end
           end
@@ -2050,7 +2170,7 @@ class CloverAdmin < Roda
       )
 
       runners = DB[:github_runner]
-        .select(Sequel[:github_runner][:id], :installation_id, :vm_id, :allocated_at, vcpus_expr.as(:vcpus))
+        .select(Sequel[:github_runner][:id], :installation_id, :vm_id, :location_id, :allocated_at, vcpus_expr.as(:vcpus))
         .send((@arch == "arm64") ? :where : :exclude, Sequel[:label].like("%-arm%"))
 
       r_vcpus = Sequel[:r][:vcpus]
@@ -2062,28 +2182,26 @@ class CloverAdmin < Roda
       alien_sizes = [2, 4, 8, 16, 32]
 
       quota_default = ProjectQuota.default_quotas[(@arch == "arm64") ? "GithubRunnerVCpuArm" : "GithubRunnerVCpu"]
-      quota_expr = Sequel.function(
-        :coalesce,
-        Sequel[:pq][:value],
-        Sequel.case(
-          {"new" => quota_default["new_value"], "verified" => quota_default["verified_value"], "limited" => quota_default["limited_value"]},
-          nil,
-          Sequel[:p][:reputation],
-        ),
-      )
+      quota_expr = effective_quota_expr(quota_default, Sequel[:pq][:value], Sequel[:p][:reputation])
 
       aws_quota_default = ProjectQuota.default_quotas[(@arch == "arm64") ? "GithubRunnerVCpuArmAws" : "GithubRunnerVCpuAws"]
-      aws_quota_expr = Sequel.function(
-        :coalesce,
-        Sequel[:pq_aws][:value],
-        Sequel.case(
-          {"new" => aws_quota_default["new_value"], "verified" => aws_quota_default["verified_value"], "limited" => aws_quota_default["limited_value"]},
-          nil,
-          Sequel[:p][:reputation],
-        ),
-      )
+      aws_quota_expr = effective_quota_expr(aws_quota_default, Sequel[:pq_aws][:value], Sequel[:p][:reputation])
       spill_expr = Sequel.cast(Sequel.pg_jsonb_op(Sequel[:p][:feature_flags]).get_text("spill_to_alien_runners"), :boolean)
-      aws_quota_display_expr = Sequel.case({spill_expr => aws_quota_expr}, nil)
+      aws_quota_display_expr = Sequel.case({spill_expr => aws_quota_expr}, 0)
+      family_expr = Sequel.case({Sequel.pg_jsonb(Sequel[:i][:allocator_preferences]).get("family_filter").contains(["premium"]) => "premium"}, "standard")
+      aws_location_id = Config.github_runner_aws_location_id
+      aws_vcpus_expr = aws_location_id ? Sequel.function(:coalesce, Sequel.function(:sum, r_vcpus).filter(Sequel[:r][:location_id] => aws_location_id), 0) : Sequel.cast(0, Integer)
+      no_alien_expr = Sequel.cast(Sequel.pg_jsonb_op(Sequel[:p][:feature_flags]).get_text("no_alien_runners"), :boolean)
+
+      gcp_size_exprs = []
+      if @arch == "x64"
+        gcp_location_id = Config.github_runner_gcp_location_id
+        gcp_size_exprs.concat([8, 16, 32].map { count_f.call(Sequel[:v][:location_id] => gcp_location_id, v_vcpus => it).as(:"g#{it}") })
+        @gcp_vcpus, @gcp_runners = Vm.where(location_id: gcp_location_id).get([
+          Sequel.function(:coalesce, Sequel.function(:sum, :vcpus), 0).as(:vcpus),
+          Sequel.function(:count).*.as(:runners),
+        ])
+      end
 
       @data = DB.from(runners.as(:r))
         .left_join(Sequel[:github_installation].as(:i), id: Sequel[:r][:installation_id])
@@ -2094,9 +2212,10 @@ class CloverAdmin < Roda
         .select(
           Sequel[:i][:id],
           Sequel[:i][:name],
-          Sequel.pg_jsonb(Sequel[:i][:allocator_preferences]).get("family_filter").contains(["premium"]).as(:prem),
+          family_expr.as(:family),
           quota_expr.as(:quota),
           aws_quota_display_expr.as(:aws_quota),
+          no_alien_expr.as(:no_alien),
         )
         .select_append(
           *standard_sizes.map { count_f.call(r_vcpus => it).as(:"r#{it}") },
@@ -2106,11 +2225,13 @@ class CloverAdmin < Roda
               Sequel.function(:coalesce, Sequel.function(:sum, Sequel[k][:vcpus]), 0).as(:"#{prefix}_vcpus"),
             ]
           },
+          aws_vcpus_expr.as(:aws_vcpus),
           *standard_sizes.map { count_f.call(v_family => "standard", v_vcpus => it).as(:"s#{it}") },
           *premium_sizes.map { count_f.call(v_family => "premium", v_vcpus => it).as(:"p#{it}") },
           *alien_sizes.map { count_f.call(v_family.like("m%") & Sequel.expr(v_vcpus => it)).as(:"a#{it}") },
+          *gcp_size_exprs,
         )
-        .group(Sequel[:i][:id], Sequel[:i][:name], :prem, :quota, :aws_quota)
+        .group(Sequel[:i][:id], Sequel[:i][:name], family_expr, :quota, :aws_quota, :no_alien)
         .reverse(:runner_vcpus, :vm_vcpus)
         .all
 
@@ -2121,8 +2242,173 @@ class CloverAdmin < Roda
         .to_hash(:family, [:vcpu_util, :hugepage_util])
 
       @spilled_vcpus, @spilled_runners = GithubRunner.aws_vm_usage(arch: @arch)
+      @aws_vpcs = DB[:github_installation_private_subnet].where(location_id: Config.github_runner_aws_location_id).count
 
       view("github_runner_usage")
+    end
+
+    r.get "github-runner-revenue" do
+      if typecast_params.str("period") == "day"
+        @period = "day"
+        period_days = 1
+      else
+        @period = "week"
+        period_days = 7
+      end
+      runner_rates = BillingRate.from_resource_type("GitHubRunnerMinutes").to_h { [it["id"], it] }
+      @first_day = Date.new(2026, 11, 24)
+      end_date = Date.today
+      billed_since = runner_rates.each_value.map { it["active_from"] }.min.to_date
+      max_count = (end_date - billed_since).to_i / period_days
+      @count = [typecast_params.pos_int("count") || 8, max_count].min
+      begin_date = end_date - period_days * @count
+      day = Sequel.function(:lower, :span)
+      tags = Sequel.pg_jsonb_op(:resource_tags)
+      tag_minutes = ->(key) { Sequel.function(:coalesce, tags.get_text(key).cast(:integer), 0) }
+      sum_spilled_minutes = ->(family) { Sequel.function(:sum, tag_minutes.call("aws_#{family}_minutes") + tag_minutes.call("gcp_#{family}_minutes")) }
+
+      records = DB[:billing_record]
+        .where(billing_rate_id: runner_rates.keys)
+        .where { Sequel.pg_range(it.span).overlaps(Sequel.pg_range(begin_date.to_time...end_date.to_time)) }
+        .select_group(day.as(:day), :billing_rate_id)
+        .select_append { sum(:amount).as(:minutes) }
+        .select_append(sum_spilled_minutes.call("standard").as(:spilled_standard_minutes), sum_spilled_minutes.call("premium").as(:spilled_premium_minutes))
+        .all
+
+      buckets = Array.new(@count) do |i|
+        bucket_begin = end_date - period_days * (i + 1)
+        {begin_date: bucket_begin, split_recorded: bucket_begin >= @first_day, metal_standard: 0, spilled_standard: 0, metal_premium: 0, spilled_premium: 0}
+      end
+      records.each do |row|
+        bucket = buckets[(end_date - row[:day].to_date - 1).to_i / period_days]
+        rate = runner_rates[row[:billing_rate_id]]
+        price = rate["unit_price"]
+        bucket[:spilled_standard] += row[:spilled_standard_minutes] * price
+        bucket[:spilled_premium] += row[:spilled_premium_minutes] * price
+        metal_revenue = (row[:minutes] - row[:spilled_standard_minutes] - row[:spilled_premium_minutes]) * price
+        if rate["resource_family"].start_with?("premium")
+          bucket[:metal_premium] += metal_revenue
+        else
+          bucket[:metal_standard] += metal_revenue
+        end
+      end
+
+      split_cost = ->(bucket, key) { bucket[:split_recorded] ? table_cost(bucket[key]) : "-" }
+      @data = buckets.map do |bucket|
+        spilled = bucket[:spilled_standard] + bucket[:spilled_premium]
+        total = bucket[:metal_standard] + bucket[:metal_premium] + spilled
+        spilled_share = (bucket[:split_recorded] && !total.zero?) ? format("%.1f%%", spilled * 100 / total) : "-"
+        {
+          @period.capitalize => bucket[:begin_date].to_s,
+          "Metal Standard" => split_cost.call(bucket, :metal_standard),
+          "Spilled Standard" => split_cost.call(bucket, :spilled_standard),
+          "Metal Premium" => split_cost.call(bucket, :metal_premium),
+          "Spilled Premium" => split_cost.call(bucket, :spilled_premium),
+          "Total" => table_cost(total),
+          "Spilled Share" => spilled_share,
+        }
+      end
+
+      view("github_runner_revenue")
+    end
+
+    r.get "us-fleet" do
+      us_location_ids = [Location::LEASEWEB_WDC02_ID]
+      quota_default = ProjectQuota.default_quotas["GithubRunnerVCpu"]
+      gi = Sequel[:github_installation]
+      prefs = Sequel.pg_jsonb_op(gi[:allocator_preferences])
+
+      installations = DB[:github_installation]
+        .join(Sequel[:project].as(:p), id: gi[:project_id])
+        .left_join(Sequel[:project_quota].as(:pq), project_id: Sequel[:p][:id], quota_id: quota_default["id"])
+        .where(prefs["location_filter"].contains(us_location_ids) | prefs["location_preference"].contains(us_location_ids))
+        .select(
+          gi[:id],
+          gi[:name],
+          gi[:project_id],
+          gi[:allocator_preferences],
+          Sequel[:p][:name].as(:project_name),
+          Sequel[:p][:reputation],
+          effective_quota_expr(quota_default, Sequel[:pq][:value], Sequel[:p][:reputation]).as(:quota),
+        )
+        .order(Sequel.desc(:quota), gi[:name])
+        .all
+
+      us_total_quota = installations.uniq { it[:project_id] }.sum { it[:quota] }
+      @installations = installations.map do |row|
+        {
+          "Installation" => table_link(row[:name], "/model/GithubInstallation/#{UBID.to_ubid(row[:id])}"),
+          "Project" => table_link(row[:project_name], "/model/Project/#{UBID.to_ubid(row[:project_id])}"),
+          "Reputation" => row[:reputation],
+          "US Only" => row[:allocator_preferences]["location_filter"] == us_location_ids,
+          "GithubRunnerVCpu Quota" => row[:quota],
+        }
+      end
+
+      vmh = Sequel[:vm_host]
+      hosts = DB[:vm_host]
+        .where(vmh[:location_id] => us_location_ids)
+        .select(
+          vmh[:id],
+          vmh[:allocation_state],
+          vmh[:arch],
+          vmh[:family],
+          vmh[:data_center],
+          (vmh[:total_cpus] * vmh[:used_cores] / Sequel.function(:nullif, vmh[:total_cores], 0)).as(:used_vcpus),
+          vmh[:total_cpus].as(:total_vcpus),
+          vmh[:used_hugepages_1g],
+          vmh[:total_hugepages_1g],
+        )
+
+      @hosts = hosts.order(vmh[:arch], vmh[:allocation_state], vmh[:data_center], vmh[:id]).map do |row|
+        {
+          "Host" => UBID.to_ubid(row[:id]),
+          "State" => row[:allocation_state],
+          "Arch" => row[:arch],
+          "Family" => row[:family],
+          "Data Center" => row[:data_center],
+          "vCPUs" => "#{row[:used_vcpus]} / #{row[:total_vcpus]}",
+          "Hugepages" => "#{row[:used_hugepages_1g]} / #{row[:total_hugepages_1g]}",
+        }
+      end
+
+      sum = ->(column) { Sequel.function(:coalesce, Sequel.function(:sum, column), 0) }
+      runner_host_ids = DB[:boot_image]
+        .where(Sequel.like(:name, "github-%"))
+        .exclude(activated_at: nil)
+        .select(:vm_host_id)
+      runner_capacity = hosts
+        .where(vmh[:id] => runner_host_ids)
+        .where(vmh[:allocation_state] => "accepting")
+        .from_self
+        .select_group(:arch)
+        .select_append(
+          Sequel.function(:count).*.as(:host_count),
+          sum.call(:used_vcpus).as(:used_vcpus),
+          sum.call(:total_vcpus).as(:total_vcpus),
+          sum.call(:used_hugepages_1g).as(:used_hugepages_1g),
+          sum.call(:total_hugepages_1g).as(:total_hugepages_1g),
+        )
+        .order(:arch)
+        .to_hash(:arch)
+
+      fleet_vcpus = runner_capacity.dig("x64", :total_vcpus) || 0
+      @quota_vs_fleet = [{
+        "GithubRunnerVCpu Quota" => us_total_quota,
+        "x64 Runner vCPUs" => fleet_vcpus,
+        "Quota / Fleet" => fleet_vcpus.positive? ? format("%.2fx", us_total_quota.fdiv(fleet_vcpus)) : "-",
+      }]
+
+      @runner_capacity = runner_capacity.values.map do |row|
+        {
+          "Arch" => row[:arch],
+          "Hosts" => row[:host_count],
+          "vCPUs" => "#{row[:used_vcpus]} / #{row[:total_vcpus]}",
+          "Hugepages" => "#{row[:used_hugepages_1g]} / #{row[:total_hugepages_1g]}",
+        }
+      end
+
+      view("us_fleet")
     end
 
     r.get "cogs" do
@@ -2186,6 +2472,45 @@ class CloverAdmin < Roda
       view("cogs")
     end
 
+    r.get "unallocated-vms" do
+      now = Time.now
+      vms = Vm
+        .where(vm_host_id: nil, location_id: Location.exclude(provider: %w[aws gcp]).select(:id))
+        .where(id: Semaphore.where(name: "waiting_for_capacity").select(:strand_id))
+        .where { created_at < Sequel::CURRENT_TIMESTAMP - Sequel.cast("1 minute", :interval) }
+        .order(:created_at, :id)
+        .limit(100)
+      runner_vm_ids = GithubRunner.exclude(vm_id: nil).select(:vm_id)
+
+      @runner_vms = vms.where(id: runner_vm_ids).eager(github_runner: :installation).all.map do |vm|
+        runner = vm.github_runner
+        installation = runner.installation
+        {
+          "Runner" => table_link(runner.ubid, "/model/GithubRunner/#{runner.ubid}"),
+          "VM" => table_link(vm.ubid, "/model/Vm/#{vm.ubid}"),
+          "Installation" => table_link(installation.name, "/model/GithubInstallation/#{installation.ubid}"),
+          "Label" => runner.label,
+          "Waited" => format_seconds((now - vm.created_at).to_i),
+          "Created At" => vm.created_at,
+        }
+      end
+
+      @other_vms = vms.exclude(id: runner_vm_ids).eager(:location, :project).all.map do |vm|
+        {
+          "VM" => table_link(vm.name, "/model/Vm/#{vm.ubid}"),
+          "Location" => vm.location.name,
+          "Arch" => vm.arch,
+          "Family" => vm.family,
+          "vCPUs" => vm.vcpus,
+          "Created At" => vm.created_at,
+          "Waited" => format_seconds((now - vm.created_at).to_i),
+          "Project" => table_link(vm.project.name, "/model/Project/#{vm.project.ubid}"),
+        }
+      end
+
+      view("unallocated_vms")
+    end
+
     r.get "vm-host-usage" do
       @locations = Location.where(id: VmHost.select(:location_id)).select_order_map([:name, :id]).map { |name, id| [name, UBID.to_ubid(id)] }
       @archs = %w[x64 arm64].freeze
@@ -2235,6 +2560,7 @@ class CloverAdmin < Roda
           .left_join(ip4_agg.as(:ip), routed_to_host_id: vmh[:id])
           .left_join(vm_agg.as(:vm), vm_host_id:)
           .left_join(Sequel[:host_provider].as(:hp), id: vmh[:id])
+          .left_join(Sequel[:vm_host_inventory].as(:inv), id: vmh[:id])
           .select(
             vmh[:id],
             Sequel[:location][:name].as(:location),
@@ -2242,6 +2568,9 @@ class CloverAdmin < Roda
             vmh[:data_center],
             Sequel[:hp][:provider_name],
             vmh[:family],
+            vmh[:os_version],
+            Sequel[:inv][:server_model],
+            Sequel[:inv][:uplink],
             Sequel.function(:coalesce, Sequel[:vm][:vm_count], 0).as(:vm_count),
             vmh[:used_cores],
             vmh[:total_cores],
@@ -2274,6 +2603,9 @@ class CloverAdmin < Roda
             datacenter: row[:data_center],
             provider: row[:provider_name],
             family: row[:family],
+            os_version: row[:os_version],
+            server_model: row[:server_model],
+            uplink: row[:uplink],
             vms: row[:vm_count],
             cores: "#{row[:used_cores]} / #{row[:total_cores]}",
             hugepages: "#{row[:used_hugepages_1g]} / #{row[:total_hugepages_1g]}",
@@ -2348,6 +2680,92 @@ class CloverAdmin < Roda
         end
 
       view("customer_usage")
+    end
+
+    r.get "prepayments" do
+      @payment_link = typecast_params.nonempty_str("payment_link") || PREPAYMENT_PAYMENT_LINK_ID
+      @data = []
+
+      unless Config.stripe_secret_key
+        flash.now["error"] = "Stripe is not configured"
+        next view("prepayments")
+      end
+
+      begin
+        sessions = StripeClient.checkout.sessions.list(
+          {payment_link: @payment_link, status: "complete", limit: 100},
+        ).auto_paging_each.to_a
+      rescue Stripe::StripeError => e
+        flash.now["error"] = "Failed to fetch Stripe checkout sessions: #{e.message}"
+        next view("prepayments")
+      end
+
+      @data = sessions.map do |session|
+        {
+          "Created" => Time.at(session.created).utc.strftime("%Y-%m-%d %H:%M"),
+          "Payment Intent" => session.payment_intent.to_s,
+          "Customer" => session.customer.to_s,
+          "Email" => session.customer_details&.email.to_s,
+          "Amount" => format("%.2f", session.amount_total.to_i / 100.0),
+          "Currency" => session.currency.to_s.upcase,
+          "Status" => session.payment_status,
+        }
+      end
+
+      view("prepayments")
+    end
+
+    r.get "unpaid-invoices" do
+      unpaid = DB[:invoice].where(status: "unpaid")
+      month = Sequel.function(:to_char, Sequel.function(:timezone, "UTC", :begin_time), "YYYY-MM")
+      @months = unpaid.distinct.reverse(month).select_map(month)
+      if (@month = typecast_params.str("month"))&.match?(/\A\d{4}-(0[1-9]|1[0-2])\z/)
+        @months = (@months << @month).uniq.sort.reverse
+      else
+        @month = @months.first
+      end
+
+      month_invoices = Invoice.where(status: "unpaid").where(month => @month)
+
+      now = Time.now.utc
+      month_begin = Time.utc(now.year, now.month)
+      usage_begin = Sequel.function(:greatest, Sequel.function(:lower, :span), month_begin)
+      usage_end = Sequel.function(:coalesce, Sequel.function(:upper, :span), now)
+      usage_minutes = Sequel.extract(:epoch, usage_end - usage_begin) / 60
+      current_usage = Hash.new(0)
+      BillingRecord
+        .where(project_id: month_invoices.select(:project_id))
+        .overlapping(month_begin, now)
+        .select_group(:project_id, :billing_rate_id)
+        .select_append(Sequel.function(:sum, :amount).as(:amount), Sequel.function(:sum, Sequel[:amount] * usage_minutes).as(:amount_minutes))
+        .naked
+        .each do |row|
+          rate = BillingRate.from_id(row[:billing_rate_id])
+          quantity = (rate["billed_by"] == "amount") ? row[:amount] : row[:amount_minutes]
+          current_usage[row[:project_id]] += quantity * rate["unit_price"]
+        end
+
+      unpaid_counts = unpaid.group_and_count(:project_id)
+      cost = Sequel.cast(Sequel.pg_jsonb_op(:content).get_text("cost"), :numeric)
+      @data = month_invoices
+        .join(unpaid_counts.as(:uc), project_id: :project_id)
+        .select_all(:invoice)
+        .select_append(Sequel[:uc][:count].as(:unpaid_count))
+        .reverse(cost, Sequel[:invoice][:id])
+        .map do |invoice|
+          {
+            "Invoice" => table_link(invoice.invoice_number, "/model/Invoice/#{invoice.ubid}"),
+            "Name" => invoice.content.dig("billing_info", "name"),
+            "Email" => invoice.content.dig("billing_info", "email"),
+            "Amount" => table_cost(invoice.cost),
+            "Current Usage" => table_cost(current_usage[invoice.project_id]),
+            "Unpaid Invoices" => invoice[:unpaid_count],
+            "Failed Charges" => invoice.content["failed_charge_attempts"]&.length || 0,
+            "Charge" => table_form_button("Charge", action: "/model/Invoice/#{invoice.ubid}/charge", method: "post"),
+          }
+        end
+
+      view("unpaid_invoices")
     end
 
     r.on "accounts-by-ip" do
@@ -2442,6 +2860,7 @@ class CloverAdmin < Roda
 
         {table:, **row}
       end
+      @bucket_rows = [{table: :github_repository_bucket_pool, count: GithubRepositoryBucketPool.count}]
 
       view("presigned_certs")
     end
@@ -2480,6 +2899,19 @@ class CloverAdmin < Roda
     r.get "table-row-counts" do
       @table_row_counts = DB.loose_counts("public")
       view("table_row_counts")
+    end
+
+    r.is "register-oidc-provider" do
+      r.get do
+        view("register_oidc_provider")
+      end
+
+      r.post do
+        nickname, config_url, client_id, client_secret = typecast_params.nonempty_str!(%w[nickname config_url client_id client_secret])
+        op = OidcProvider.register(nickname, config_url, client_id:, client_secret:)
+        flash["notice"] = "OidcProvider created"
+        r.redirect "/model/OidcProvider/#{op.ubid}"
+      end
     end
 
     r.root do

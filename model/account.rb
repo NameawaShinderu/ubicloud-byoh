@@ -12,6 +12,7 @@ class Account < Sequel::Model(:accounts)
   one_through_one :default_project, class: :Project, join_table: :account_default_project, left_key: :id, right_key: :project_id
 
   plugin :association_dependencies,
+    api_keys: :destroy,
     projects: :nullify,
     sent_invitations: :destroy,
     usage_alerts: :destroy
@@ -21,7 +22,7 @@ class Account < Sequel::Model(:accounts)
 
   alias_method :admin_label, :email
 
-  FREE_MAIL_DOMAINS = %w[gmail.com outlook.com hotmail.com yahoo.com icloud.com protonmail.com proton.me].freeze
+  FREE_EMAIL_SUFFIXES = %w[@gmail.com @hey.com @outlook.com @hotmail.com @yahoo.com @icloud.com @protonmail.com @proton.me].freeze
 
   def self.open_with_email(email)
     exclude(status_id: 3)[email:]
@@ -31,8 +32,22 @@ class Account < Sequel::Model(:accounts)
     identities.map(&:provider).join(", ")
   end
 
+  def free_email?
+    email.downcase.end_with?(*FREE_EMAIL_SUFFIXES)
+  end
+
+  def lift_limited_reputation
+    Project.where(id: projects_dataset.select(:id), reputation: "limited").update(reputation: "new")
+  end
+
+  def default_spending_cutoff_limit
+    if (project = default_project)
+      UsageAlert.where(project_id: project.id, user_id: id, name: "-", cutoff: true).get(:limit)
+    end
+  end
+
   def create_project_with_default_policy(name, reputation: "new", default_policy: true)
-    reputation = "limited" if FREE_MAIL_DOMAINS.any? { email.end_with?("@#{it}") } && projects.none? { it.reputation == "verified" }
+    reputation = "limited" if free_email? && projects.none? { it.reputation == "verified" }
     project = Project.create(name:, reputation:)
     add_project(project)
 
@@ -56,12 +71,27 @@ class Account < Sequel::Model(:accounts)
       .first_project_with_resources
   end
 
-  def suspend
+  def suspend(send_email: true)
     update(suspended_at: Time.now)
     DB[:account_active_session_keys].where(account_id: id).delete
     api_keys_dataset.update(is_valid: false)
     PaymentMethod.where(billing_info_id: projects_dataset.select(:billing_info_id)).update(fraud: true)
     ProjectInvitation.where(inviter_id: id).destroy
+    return unless send_email
+
+    reason = if Invoice.where(project_id: projects_dataset.select(:id), status: %w[unpaid fraud doubtful]).empty?
+      ["Our monitoring system has detected unusual activity from your account.",
+        "We stopped your resources and suspended your account for security reasons."]
+    else
+      ["Your account has unpaid invoices.",
+        "We stopped your resources and suspended your account because of these unpaid invoices."]
+    end
+
+    Util.send_email(email, "Your Ubicloud account has been suspended",
+      greeting: "Hi #{name},",
+      body: ["We're reaching out to you regarding your account.",
+        *reason,
+        "If you think this was a mistake, please send us a support request via support@ubicloud.com."])
   end
 
   def unsuspend

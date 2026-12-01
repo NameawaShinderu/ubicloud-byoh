@@ -11,7 +11,7 @@ class Prog::Vm::Nexus < Prog::Base
     enable_ip4: false, pool_id: nil, arch: "x64", swap_size_bytes: nil,
     distinct_storage_devices: false, force_host_id: nil, exclude_host_ids: [], gpu_count: 0, gpu_device: nil,
     hugepages: true, hypervisor: nil, ch_version: nil, firmware_version: nil, new_private_subnet_name: nil,
-    exclude_availability_zones: [], availability_zone: nil, availability_zone_required: false, alternative_families: [],
+    exclude_availability_zones: [], availability_zone: nil, availability_zone_required: false, alternative_families: [], nested_virtualization: false,
     allow_private_subnet_in_other_project: false, init_script: nil, exclude_data_centers: [],
     use_separate_management_nic: false, use_eip: true, management_nic_use_eip: true, remote_storage_server_id: nil,
     waiting_strand_id: nil, allocated_waiting_strand_id: nil, ip4_exposure: "internet", allowed_tiers: [ByohVirtTiers::KVM])
@@ -124,18 +124,28 @@ class Prog::Vm::Nexus < Prog::Base
           .with_pk(nic_id)
         raise "Given nic is not available in the given project or location or is assigned to an existing VM" unless nic
         subnet = nic.private_subnet
-      else
-        if private_subnet_id
-          subnet = (allow_private_subnet_in_other_project ? PrivateSubnet : project.private_subnets_dataset)
-            .with_pk(private_subnet_id)
+      elsif private_subnet_id
+        subnet = (allow_private_subnet_in_other_project ? PrivateSubnet : project.private_subnets_dataset)
+          .with_pk(private_subnet_id)
 
-          raise "Given subnet is not available in the given project" unless subnet
-        elsif new_private_subnet_name
-          subnet = Prog::Vnet::SubnetNexus.assemble(project_id, name: new_private_subnet_name, location_id:).subject
-        else
-          subnet = project.default_private_subnet(location)
-        end
-        availability_zone = Prog::Vnet::NicNexus.select_aws_subnet(subnet, availability_zone, exclude_availability_zones, availability_zone_required:).az_suffix if use_separate_management_nic
+        raise "Given subnet is not available in the given project" unless subnet
+      elsif new_private_subnet_name
+        subnet = Prog::Vnet::SubnetNexus.assemble(project_id, name: new_private_subnet_name, location_id:).subject
+      else
+        subnet = project.default_private_subnet(location)
+      end
+
+      # The GitHub runner subnet has one firewall and its VMs have none, so
+      # they can never reach the GCP firewall cap the lock below protects.
+      runner_subnet = subnet.gcp_github_runner?
+
+      # Lock before the NIC insert, which takes a key share lock on the
+      # subnet row: two VMs joining one GCP subnet at once would otherwise
+      # each hold that and wait for the other's FOR UPDATE.
+      subnet.lock! if location.gcp? && !runner_subnet
+
+      unless nic_id
+        availability_zone = Prog::Vnet::NicNexus.select_aws_subnet(subnet, availability_zone, exclude_availability_zones, availability_zone_required:).az_suffix if use_separate_management_nic && location.aws?
         nic = Prog::Vnet::NicNexus.assemble(subnet.id, name: "#{name}-nic", exclude_availability_zones:, availability_zone:, availability_zone_required:, use_eip:, create_network_interface:).subject
       end
 
@@ -158,13 +168,17 @@ class Prog::Vm::Nexus < Prog::Base
         project_id:,
         hypervisor_id: ch_version && Hypervisor.first(name: "ch", version: ch_version)&.id,
       ) { it.id = ubid.to_uuid }
-      subnet.lock! if location.gcp?
-      vm.validate_subnet_firewall_cap(subnet)
+      vm.validate_subnet_firewall_cap(subnet) unless runner_subnet
       nic.update(vm_id: vm.id)
 
       if use_separate_management_nic
+        mgmt_subnet = if location.gcp?
+          PrivateSubnet.gcp_management_subnet(location) || fail("No GCP management subnet in #{location.name}")
+        else
+          subnet
+        end
         Prog::Vnet::NicNexus.assemble(
-          subnet.id, name: "#{name}-mgmt-nic", exclude_availability_zones:, availability_zone:, availability_zone_required:, is_management: true, use_eip: management_nic_use_eip,
+          mgmt_subnet.id, name: "#{name}-mgmt-nic", exclude_availability_zones:, availability_zone:, availability_zone_required:, is_management: true, use_eip: management_nic_use_eip,
         ).subject.update(vm_id: vm.id)
       end
 
@@ -183,7 +197,8 @@ class Prog::Vm::Nexus < Prog::Base
         end
         "Vm::Aws::Nexus"
       elsif location.gcp?
-        # As above, but GCE attaches the disks bundled with the -lssd machine type.
+        # As above, but the disks come bundled with the -lssd machine type or
+        # are attached by Vm::Gcp::Nexus.
         disk_index = 0
         storage_volumes.each do |volume|
           next unless volume[:boot] || volume[:size_gib] > 0
@@ -214,6 +229,7 @@ class Prog::Vm::Nexus < Prog::Base
           "ch_version" => ch_version,
           "firmware_version" => firmware_version,
           "alternative_families" => alternative_families,
+          "nested_virtualization" => nested_virtualization,
           "private_subnet_id" => subnet.id,
           "waiting_strand_id" => waiting_strand_id,
           "allocated_waiting_strand_id" => allocated_waiting_strand_id,

@@ -321,7 +321,7 @@ RSpec.describe VmSetup do
     it "queries one upstream per family when the VM has a public IPv4" do
       vs.cloudinit("user", ["key"], "fddf:53d2:4c89:2305:46a0::/79", nics, nil, "ubuntu-noble", "10.0.0.2", ipv6_disabled: false, ip4: "123.123.123.123/32")
       dnsmasq_conf = vps.writes["dnsmasq.conf"]
-      expect(dnsmasq_conf).to include("all-servers\nserver=8.8.8.8\nserver=2606:4700:4700::1111")
+      expect(dnsmasq_conf).to include("all-servers\nserver=8.8.8.8\nserver=2606:4700:4700::1111\nserver=/github.com/8.8.8.8\nserver=/github.com/2001:4860:4860::8888\ndhcp-option")
       expect(dnsmasq_conf).not_to include("strict-order")
       expect(dnsmasq_conf).not_to include("server=2001:4860:4860::8888")
       expect(dnsmasq_conf).not_to include("server=1.1.1.1")
@@ -330,14 +330,14 @@ RSpec.describe VmSetup do
     it "queries two IPv6 upstreams when the VM has no public IPv4" do
       vs.cloudinit("user", ["key"], "fddf:53d2:4c89:2305:46a0::/79", nics, nil, "ubuntu-noble", "10.0.0.2", ipv6_disabled: false, ip4: "")
       dnsmasq_conf = vps.writes["dnsmasq.conf"]
-      expect(dnsmasq_conf).to include("all-servers\nserver=2001:4860:4860::8888\nserver=2606:4700:4700::1111")
+      expect(dnsmasq_conf).to include("all-servers\nserver=2001:4860:4860::8888\nserver=2606:4700:4700::1111\nserver=/github.com/2001:4860:4860::8888\ndhcp-option")
       expect(dnsmasq_conf).not_to include("server=8.8.8.8")
     end
 
     it "queries two IPv6 upstreams when the ip4 kwarg is omitted" do
       vs.cloudinit("user", ["key"], "fddf:53d2:4c89:2305:46a0::/79", nics, nil, "ubuntu-noble", "10.0.0.2", ipv6_disabled: false)
       dnsmasq_conf = vps.writes["dnsmasq.conf"]
-      expect(dnsmasq_conf).to include("all-servers\nserver=2001:4860:4860::8888\nserver=2606:4700:4700::1111")
+      expect(dnsmasq_conf).to include("all-servers\nserver=2001:4860:4860::8888\nserver=2606:4700:4700::1111\nserver=/github.com/2001:4860:4860::8888\ndhcp-option")
       expect(dnsmasq_conf).not_to include("server=8.8.8.8")
     end
   end
@@ -364,6 +364,7 @@ RSpec.describe VmSetup do
       expect(vs).to receive(:rm_if_exists).with("/etc/systemd/system/test-dnsmasq.service")
       expect(vs).to receive(:_run_command).with("systemctl daemon-reload")
       expect(vs).to receive(:purge_storage)
+      expect(vs).to receive(:purge_prep_stdin)
       expect(vs).to receive(:unmount_hugepages)
       expect(vs).to receive(:_run_command).with("deluser", "--remove-home", "test")
       expect(vs).to receive(:block_ip4)
@@ -553,7 +554,8 @@ RSpec.describe VmSetup do
 
       vps = instance_spy(VmPath,
         serial_log: "/vm/test/serial.log",
-        cloudinit_img: "/vm/test/cloudinit.img")
+        cloudinit_img: "/vm/test/cloudinit.img",
+        qmp_sock: "/vm/test/qmp.sock")
       expect(vs).to receive(:vp).and_return(vps).at_least(:once)
 
       vs.instance_variable_set(:@firmware_version,
@@ -580,11 +582,12 @@ RSpec.describe VmSetup do
           -machine accel=kvm,type=q35
           -drive if=none,file=/vm/test/cloudinit.img,format=raw,readonly=on,id=cidrive
           -device virtio-blk-pci,drive=cidrive,romfile=
-          -netdev tap,id=net0,ifname=tap0,script=no,downscript=no,queues=5,vhost=on
+          -netdev tap,id=net0,ifname=tap0,script=no,downscript=no,queues=2,vhost=on
           -device virtio-net-pci,mac=02:aa:bb:cc:dd:01,netdev=net0,mq=on,romfile=
           -serial file:/vm/test/serial.log
           -display none
           -vga none
+          -qmp unix:/vm/test/qmp.sock,server=on,wait=off
         ].freeze.each { |frag| expect(content).to include(frag) }
 
         expect(content).to include("KillSignal=SIGTERM")
@@ -598,6 +601,28 @@ RSpec.describe VmSetup do
 
     it "raises BUG when cpu_topology contains special characters" do
       expect { vs.send(:install_systemd_unit, 2, '"1:1:1:2"', 2, [], [], [], "system.slice", 0, "ubuntu-noble") }.to raise_error("BUG")
+    end
+
+    it "limits the queue pairs of a QEMU VM's tap device to 256" do
+      vs.instance_variable_set(:@hypervisor, "qemu")
+
+      vps = instance_spy(VmPath,
+        serial_log: "/vm/test/serial.log",
+        cloudinit_img: "/vm/test/cloudinit.img")
+      expect(vs).to receive(:vp).and_return(vps).at_least(:once)
+
+      vs.instance_variable_set(:@firmware_version,
+        CloudHypervisor::Firmware.new("202311", "sha256"))
+
+      expect(vs).to receive(:_run_command).with("systemctl daemon-reload")
+      expect(vs).to receive(:cpu_vendor).and_return("GenuineIntel")
+
+      vs.send(:install_systemd_unit, 384, "2:96:1:2", *args[2..])
+
+      expect(vps).to have_received(:write_systemd_service) { |content|
+        expect(content).to include("-smp cpus=384,maxcpus=384,threads=2,cores=96,dies=1,sockets=2")
+        expect(content).to include("-netdev tap,id=net0,ifname=tap0,script=no,downscript=no,queues=256,vhost=on")
+      }
     end
 
     it "adds topoext when CPU vendor is AMD" do
@@ -699,6 +724,21 @@ RSpec.describe VmSetup do
       expect(vs).to receive(:_run_command).with("ip", "-j", "route", "get", "10.98.1.20")
         .and_return('[{"type":"local","dst":"10.98.1.20","dev":"lo","prefsrc":"10.98.1.20","flags":[],"uid":0,"cache":["local"]}]')
       expect { vs.check_ip4_not_local("10.98.1.20/32") }.to raise_error RuntimeError, /\A10\.98\.1\.20 is a local address of this host/
+    end
+  end
+
+  describe "#apply_storage_io_limits" do
+    it "reapplies limits only for volumes that were boosted for warm-up" do
+      boosted = {"disk_index" => 0, "device_id" => "d0", "vhost_block_backend_version" => "v0.1", "encrypted" => true, "max_read_mbytes_per_sec" => 50, "boost_io_until_caught_up" => true}
+      plain = {"disk_index" => 1, "device_id" => "d1", "vhost_block_backend_version" => "v0.1", "encrypted" => true, "max_read_mbytes_per_sec" => 50}
+      expect(File).to receive(:stat).with("/var/storage/test/0").and_return(instance_double(File::Stat, dev_major: 259, dev_minor: 1))
+      expect(Dir).to receive(:[]).with("/dev/disk/by-id/*").and_return(["/dev/disk/by-id/nvme-eui.01"])
+      expect(File).to receive(:realpath).with("/dev/disk/by-id/nvme-eui.01").and_return("/dev/nvme0n1p1")
+      expect(File).to receive(:stat).with("/dev/nvme0n1p1").and_return(instance_double(File::Stat, rdev_major: 259, rdev_minor: 1))
+      expect_any_instance_of(StorageVolume).to receive(:_run_command).with("systemctl", "set-property", "test-0-storage.service",
+        "IOReadBandwidthMax=/dev/disk/by-id/nvme-eui.01 52428800")
+
+      vs.apply_storage_io_limits([boosted, plain])
     end
   end
 
@@ -1003,8 +1043,19 @@ NFTABLES_CONF
       expect(vs).to receive(:rm_if_exists).with("/etc/systemd/system/test-dnsmasq.service")
       expect(vs).to receive(:_run_command).with("systemctl daemon-reload")
       expect(vs).to receive(:purge_storage)
+      expect(vs).to receive(:purge_prep_stdin)
       expect(vs).to receive(:unmount_hugepages)
       vs.purge_without_network
+    end
+  end
+
+  describe "#purge_prep_stdin" do
+    it "removes every copy of the prep unit's stdin" do
+      expect(vs).to receive(:rm_if_exists).with("/dev/shm/prep_test.stdin")
+      expect(vs).to receive(:rm_if_exists).with("/dev/shm/prep_test.stdin.tmp")
+      expect(vs).to receive(:rm_if_exists).with("/home/rhizome/var/proc/prep_test.stdin")
+      expect(vs).to receive(:rm_if_exists).with("/home/rhizome/var/proc/prep_test.stdin.tmp")
+      vs.purge_prep_stdin
     end
   end
 
@@ -1715,14 +1766,22 @@ NFTABLES_CONF
       dnsmasq_conf = vps.writes["dnsmasq.conf"]
       expect(dnsmasq_conf).to include("address=/ubicloudhostplaceholder.blob.core.windows.net/")
       expect(dnsmasq_conf).to include("address=/.docker.io/::")
+      expect(dnsmasq_conf).to include("dhcp-option=26,1500\n")
     end
 
-    it "uses dhcp-option=6 dns config when ipv6 is disabled" do
+    it "serves dns from dnsmasq with ipv4 upstreams when ipv6 is disabled" do
       vs.cloudinit("user", ["key"], "fddf:53d2:4c89:2305:46a0::/79", nics, nil, "ubuntu-noble", "10.0.0.2", ipv6_disabled: true)
-      dnsmasq_conf = vps.writes["dnsmasq.conf"]
-      expect(dnsmasq_conf).to include("dhcp-option=6,8.8.8.8")
-      expect(dnsmasq_conf).not_to include("server=")
-      expect(dnsmasq_conf).not_to include("all-servers")
+      expect(vps.writes["dnsmasq.conf"]).to include("dhcp-option=26,1400\n")
+      expect(vps.writes["dnsmasq.conf"]).to end_with(<<~DNS)
+        all-servers
+        server=8.8.8.8
+        server=1.1.1.1
+        server=/github.com/8.8.8.8
+        dhcp-option=6,10.0.0.2
+        listen-address=10.0.0.2
+        dhcp-option=54,10.0.0.2
+
+      DNS
     end
   end
 
@@ -1918,6 +1977,7 @@ NFTABLES_CONF
       nics = [VmSetup::Nic.new(nil, nil, "nctest", nil, "1.1.1.1")]
       expect(vs).to receive(:_run_command).with("ip", "-n", "test", "tuntap", "add", "dev", "nctest", "mode", "tap", "user", "test")
       expect(vs).to receive(:_run_command).with("ip", "-n", "test", "addr", "replace", "1.1.1.1", "dev", "nctest")
+      expect(CsumGuardSetup).to receive(:maybe_attach_vm).with("test", ["nctest"])
       vs.interfaces(nics, false)
     end
 
@@ -1932,6 +1992,7 @@ NFTABLES_CONF
       nics = [VmSetup::Nic.new(nil, nil, "nctest", nil, "1.1.1.1")]
       expect(vs).to receive(:_run_command).with("ip", "-n", "test", "tuntap", "add", "dev", "nctest", "mode", "tap", "user", "test", "multi_queue", "vnet_hdr")
       expect(vs).to receive(:_run_command).with("ip", "-n", "test", "addr", "replace", "1.1.1.1", "dev", "nctest")
+      expect(CsumGuardSetup).to receive(:maybe_attach_vm).with("test", ["nctest"])
       vs.interfaces(nics, true)
     end
 
@@ -1949,6 +2010,7 @@ NFTABLES_CONF
       expect(vs).to receive(:_run_command).with("ip", "-n", "test", "link", "set", "lo", "up")
       expect(vs).to receive(:gen_mac).and_return("00:00:00:00:00:00").at_least(:once)
       expect(vs).to receive(:_run_command).with("ip", "link", "add", "vethotest", "addr", "00:00:00:00:00:00", "type", "veth", "peer", "name", "vethitest", "addr", "00:00:00:00:00:00", "netns", "test")
+      expect(CsumGuardSetup).to receive(:maybe_attach_vm).with("test", [])
       vs.interfaces([], false)
     end
   end

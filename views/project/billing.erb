@@ -4,9 +4,11 @@ if @project.billing_info
   @invoices = @project.invoices.prepend(@project.current_invoice)
 end
 
-@usage_alerts = @project.usage_alerts_dataset.eager(:user).all %>
+@usage_alerts = @project.usage_alerts_dataset.eager(:user).all
+@cutoff_alert = @usage_alerts.find(&:cutoff)
+@usage_alerts.delete(@cutoff_alert) %>
 
-<% if billing_info = @project.billing_info %>
+<% if (billing_info = @project.billing_info) %>
   <%== part(
     "components/page_header",
     breadcrumbs: [%w[Projects /project].freeze, [@project.name, @project.path], %w[Billing #].freeze]
@@ -286,7 +288,7 @@ end
                   </td>
 
                   <td class="whitespace-nowrap px-3 py-4 text-sm text-gray-500">
-                    <%= money(inv.cost) %>
+                    <%= inv.total_humanized %>
 
                     <% if inv.cost != inv.subtotal %>
                       <span class="text-xs italic">(<%= money(inv.subtotal) %>)</span>
@@ -331,6 +333,32 @@ end
       button_title: "Add new billing information"
     ) %>
   <% end %>
+  <div id="spending-cutoff-note" class="mx-auto mt-6 max-w-2xl rounded-md p-4 <%= @cutoff_alert ? "bg-green-50 text-green-800" : "bg-orange-50 text-orange-700" %>">
+    <div class="flex items-start">
+      <div class="flex-shrink-0">
+        <%== part("components/icon", name: @cutoff_alert ? "hero-check-circle-mini" : "hero-information-circle", classes: "h-5 w-5") %>
+      </div>
+
+      <div class="ml-3 text-sm">
+        <% if @cutoff_alert %>
+          <p>
+            This project currently has a spending cutoff of <span class="font-semibold">$<%= @cutoff_alert.limit %></span>,
+            which you can update using the <a href="#cutoff-alert" class="font-semibold underline">form below</a>.
+          </p>
+        <% else %>
+          <p>
+            This project does not currently have a spending cutoff. You can add one using the
+            <a href="#cutoff-alert" class="font-semibold underline">form below</a>.
+          </p>
+
+          <p class="mt-2">
+            Without a spending cutoff, there is no limit on the resources that can be allocated in this project, so
+            misconfigured automation or compromised credentials could result in unexpectedly large charges.
+          </p>
+        <% end %>
+      </div>
+    </div>
+  </div>
   <br>
   <%== part("components/discount_code") %>
 <% end %>
@@ -448,6 +476,76 @@ end
           No usage alerts...
         </div>
       <% end %>
+    </div>
+  </div>
+</div>
+
+<br>
+
+<!-- Spending cutoff -->
+<div id="cutoff-alert">
+  <div class="md:flex md:items-center md:justify-between pb-1 lg:pb-2">
+    <div class="min-w-0 flex-1">
+      <h3 class="text-2xl font-bold leading-7 text-gray-900 sm:truncate sm:text-2xl sm:tracking-tight">
+        Spending Cutoff
+      </h3>
+    </div>
+  </div>
+
+  <div class="overflow-hidden rounded-lg shadow ring-1 ring-black ring-opacity-5 bg-white">
+    <div class="px-4 py-5 sm:p-6">
+      <div class="space-y-4">
+        <div>
+          <h2 class="text-lg font-medium leading-6 text-gray-900">
+            <%= @cutoff_alert ? "Update spending cutoff" : "Add spending cutoff" %>
+          </h2>
+
+          <p class="mt-1 text-sm text-gray-500">
+            Once usage for the current month exceeds the spending cutoff, attempts to allocate additional resources
+            (e.g. GitHub Runners, Virtual Machines, PostgreSQL databases) will be denied for the rest of the month. Note
+            that already allocated resources will not be destroyed, and those will continue to accrue spending, so this
+            is not a hard cap on spending.
+            <% if @project.cutoff? %>
+              This project hit the spending cutoff at <%= @project.cutoff_at.utc %>.
+            <% else %>
+              The spending cutoff is checked every 5-10 minutes.
+            <% end %>
+          </p>
+        </div>
+
+        <div class="flex flex-wrap items-end gap-6">
+          <% form(action: "#{@project.path}/usage-alert/cutoff", method: :post, id: "cutoff-alert-form") do %>
+            <div class="flex items-end gap-6">
+              <%== part(
+                "components/form/text",
+                name: "limit",
+                id: "cutoff_limit",
+                label: "Cutoff Limit",
+                type: "number",
+                value: @cutoff_alert&.limit,
+                attributes: {
+                  required: true,
+                  placeholder: "100"
+                },
+                extra_class: "pr-3"
+              ) %>
+
+              <%== part("components/form/submit_button", text: @cutoff_alert ? "Update Cutoff" : "Add Cutoff") %>
+            </div>
+          <% end %>
+
+          <% if @cutoff_alert %>
+            <%== part(
+              "components/delete_button",
+              text: "Remove Cutoff",
+              url: "#{@project.path}/usage-alert/cutoff",
+              exact_url: true,
+              hidden_inputs: { limit: "" },
+              confirmation_message: "Are you sure you want to remove the spending cutoff?"
+            ) %>
+          <% end %>
+        </div>
+      </div>
     </div>
   </div>
 </div>

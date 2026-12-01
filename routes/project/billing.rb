@@ -54,10 +54,17 @@ class Clover
 
       r.get "success" do
         handle_validation_failure("project/billing")
-        checkout_session = StripeClient.checkout.sessions.retrieve(typecast_params.str!("session_id"))
+        begin
+          checkout_session = StripeClient.checkout.sessions.retrieve(typecast_params.nonempty_str!("session_id"))
+        rescue Stripe::InvalidRequestError
+          raise_web_error("We couldn't add your payment method. Please try again or contact our support team at support@ubicloud.com.")
+        end
         setup_intent = StripeClient.setup_intents.retrieve(checkout_session["setup_intent"])
 
-        stripe_id = setup_intent["payment_method"]
+        unless (stripe_id = setup_intent["payment_method"])
+          raise_web_error("We couldn't add your payment method. Please try again or contact our support team at support@ubicloud.com.")
+        end
+
         stripe_payment_method = StripeClient.payment_methods.retrieve(stripe_id)
         card_fingerprint = stripe_payment_method["card"]["fingerprint"]
         if PaymentMethod.fraud?(card_fingerprint)
@@ -110,11 +117,7 @@ class Clover
         end
 
         flash["notice"] = "Payment method added successfully. $#{preauth_amount / 100} is authorized on your card for verification purposes. It's canceled already and depending on your bank, it may take up to two weeks to refund the money."
-        if session["github_actions_setup"]
-          r.redirect "/?setup=github_actions"
-        else
-          r.redirect billing_path
-        end
+        r.redirect(session.delete("github_actions_setup_path") || billing_path)
       end
 
       r.on "payment-method" do
@@ -180,12 +183,12 @@ class Clover
             mode: "payment",
             line_items: [{
               price_data: {
-                currency: "usd",
+                currency: invoice.charge_currency,
                 product_data: {
                   name: "Invoice Payment",
                   description: invoice.invoice_number,
                 },
-                unit_amount: (invoice.cost.to_f * 100).to_i,  # Stripe expects amount in cents
+                unit_amount: invoice.charge_amount_cents,
               },
               quantity: 1,
             }],
@@ -208,7 +211,7 @@ class Clover
           handle_validation_failure("project/billing")
           session_id = typecast_params.str!("session_id")
           begin
-            checkout_session = StripeClient.checkout.sessions.retrieve(session_id)
+            checkout_session = StripeClient.checkout.sessions.retrieve(session_id, {expand: ["payment_intent"]})
           rescue Stripe::InvalidRequestError => e
             Clog.emit("invalid invoice payment", {unsuccessful_invoice_payment: {invoice_ubid: invoice.ubid, session_id:, message: e.message}})
             raise_web_error("We couldn't validate your payment. If you think this is a mistake, please reach out to our support team at support@ubicloud")
@@ -217,7 +220,12 @@ class Clover
             Clog.emit("unsuccessful invoice payment", {unsuccessful_invoice_payment: {invoice_ubid: invoice.ubid, session_id:}})
             raise_web_error("Invoice payment was not successful")
           end
-          invoice.update(status: "paid")
+          payment_intent = checkout_session["payment_intent"]
+          invoice.update(status: "paid", content: invoice.content.merge(
+            "payment_intent" => payment_intent["id"],
+            "paid_at" => Time.at(payment_intent["created"]).utc,
+          ))
+          @project.verify_by_payment(invoice.cost.to_f)
           invoice.send_success_email
           flash["notice"] = "Invoice #{invoice.invoice_number} paid successfully"
 

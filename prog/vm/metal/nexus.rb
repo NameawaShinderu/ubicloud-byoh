@@ -6,9 +6,9 @@ class Prog::Vm::Metal::Nexus < Prog::Base
   DEFAULT_SIZE = "standard-2"
 
   # Hosts running CloudHypervisor versions newer than the Ubuntu 22.04 default
-  # are only available on Ubuntu 24.04, so a VM pinned to one of these versions
-  # must be allocated to a matching host.
-  CH_VERSION_OS_VERSIONS = {"46.0" => "ubuntu-24.04", "53.0" => "ubuntu-24.04"}.freeze
+  # are only available on Ubuntu 24.04+ and Debian 13+, so a VM pinned to one of
+  # these versions must be allocated to a matching host.
+  CH_VERSION_OS_VERSIONS = ["46.0", "53.0"].to_h { [it, %w[ubuntu-24.04 ubuntu-26.04 debian-13].freeze] }.freeze
 
   subject_is :vm
   frame_reader :distinct_storage_devices, :exclude_host_ids, :exclude_data_centers, :gpu_count, :gpu_device,
@@ -144,6 +144,10 @@ class Prog::Vm::Metal::Nexus < Prog::Base
       }
   end
 
+  def moving?
+    !vm.vm_storage_volumes_dataset.where(boot: true).exclude(remote_storage_server_id: nil).empty?
+  end
+
   def boots_from_customer_machine_image?
     project_id = vm.vm_storage_volumes_dataset
       .where(boot: true)
@@ -152,15 +156,23 @@ class Prog::Vm::Metal::Nexus < Prog::Base
     !!project_id && !Project.service_project?(project_id)
   end
 
+  def capacity_wait_seconds
+    waiting_seconds = Time.now - vm.created_at
+    (30.0 / (1 + waiting_seconds / 120.0)).clamp(5, 30)
+  end
+
+  def queued_vms
+    Vm.where(location_id: vm.location_id, arch: vm.arch, vm_host_id: nil)
+  end
+
   def before_destroy
-    register_deadline(nil, 5 * 60)
+    register_deadline(nil, 5 * 60, message: "finish destroying")
     vm.active_billing_records.each(&:finalize)
     vm.assigned_vm_address&.active_billing_record&.finalize
     log_vm_stats
   end
 
   label def start
-    queued_vms = Vm.join(:strand, id: :id).where(:location_id => vm.location_id, :arch => vm.arch, Sequel[:strand][:label] => "start")
     # The allocator sets the VM's family to the host's before a lost
     # race rolls the allocation back, so report the requested one.
     family = vm.family
@@ -216,10 +228,17 @@ class Prog::Vm::Metal::Nexus < Prog::Base
         os_filter:,
         family_filter:,
       )
+    rescue Scheduling::Allocator::HostsBusy
+      Clog.emit("Hosts busy", {hosts_busy: {location: Location[vm.location_id].name, arch: vm.arch, family: vm.family}})
+
+      nap capacity_wait_seconds if vm.waiting_for_capacity_set?
+
+      incr_waiting_for_capacity
+      nap rand(1..3)
     rescue Scheduling::Allocator::NoSpaceLeft
       incr_waiting_for_capacity unless vm.waiting_for_capacity_set?
 
-      Clog.emit("No capacity left", {lack_of_capacity: {location: Location[vm.location_id].name, arch:, family:, queue_size: queued_vms.count}})
+      Clog.emit("No capacity left", {lack_of_capacity: {location: Location[vm.location_id].name, arch:, family:}})
 
       waiting_seconds = Time.now - vm.created_at
       page_after_minutes = if vm.location_id == Location::GITHUB_RUNNERS_ID
@@ -227,23 +246,24 @@ class Prog::Vm::Metal::Nexus < Prog::Base
       else
         10
       end
-      if waiting_seconds >= page_after_minutes * 60
+      page_tag_parts = ["NoCapacity", Location[vm.location_id].display_name, arch, family]
+      if waiting_seconds >= page_after_minutes * 60 && !Page.from_tag_parts(*page_tag_parts)
         utilization = VmHost.where(allocation_state: "accepting", arch:).select_map { sum(:used_cores) * 100.0 / sum(:total_cores) }.first.to_f
         hosts = host_capacity_summary(arch:, allocation_state_filter:, location_filter:, host_filter:, host_exclusion_filter:, family_filter:, data_center_exclusion_filter:, os_filter:, ip4_exposure: vm.ip4_exposure)
-        Prog::PageNexus.assemble("No capacity left at #{Location[vm.location_id].display_name} for #{family} family of #{arch}", ["NoCapacity", Location[vm.location_id].display_name, arch, family], queued_vms.limit(25).select_map(Sequel[:vm][:id]).map { UBID.to_ubid(it) }, resource_id: nil, extra_data: {queue_size: queued_vms.count, utilization:, hosts:})
+        Prog::PageNexus.assemble("No capacity left at #{Location[vm.location_id].display_name} for #{family} family of #{arch}", page_tag_parts, queued_vms.limit(25).select_map(:id).map { UBID.to_ubid(it) }, resource_id: nil, extra_data: {queue_size: queued_vms.count, utilization:, hosts:})
       end
 
-      nap (30.0 / (1 + waiting_seconds / 120.0)).clamp(5, 30)
+      nap capacity_wait_seconds
     end
 
     vm.nics.each(&:incr_vm_allocated)
     decr_waiting_for_capacity
     wakeup_waiting_strand("allocated_waiting_strand_id")
-    if (page = Page.from_tag_parts("NoCapacity", vm.location.display_name, arch, family)) && page.created_at < Time.now - 15 * 60 && queued_vms.count <= 1
+    if (page = Page.from_tag_parts("NoCapacity", vm.location.display_name, arch, family)) && page.created_at < Time.now - 15 * 60 && queued_vms.limit(2).count <= 1
       page.incr_resolve
     end
 
-    register_deadline("wait", slow_timing(:start_deadline) || 10 * 60, page: !boots_from_customer_machine_image?)
+    register_deadline("wait", slow_timing(:start_deadline) || 10 * 60, page: !boots_from_customer_machine_image?, message: "finish setup")
 
     # We don't need storage_volume info anymore, so delete it before
     # transitioning to the next state.
@@ -279,7 +299,7 @@ class Prog::Vm::Metal::Nexus < Prog::Base
   end
 
   label def prep
-    case host.sshable.cmd("common/bin/daemonizer --check prep_:vm_name", vm_name:)
+    case host.sshable.d_check(prep_unit_name)
     when "Succeeded"
       vm.nics.each(&:incr_setup_nic)
 
@@ -291,7 +311,8 @@ class Prog::Vm::Metal::Nexus < Prog::Base
       # since nothing here depends on its outcome.
       Prog::LearnHypervisor.assemble(vm.id)
 
-      hop_wait_sshable
+      Semaphore.incr(vm.id, :update_firewall_rules, wake: false)
+      nap_hop(3, :wait_sshable)
     when "NotStarted", "Failed"
       secrets_json = JSON.generate({
         storage: vm.storage_secrets,
@@ -299,11 +320,16 @@ class Prog::Vm::Metal::Nexus < Prog::Base
 
       write_params_json(pvm_kernel: true)
 
-      d_command = NetSsh.command("sudo host/bin/setup-vm prep :vm_name", vm_name:)
-      host.sshable.cmd("common/bin/daemonizer :d_command prep_:vm_name", d_command:, vm_name:, stdin: secrets_json, log: :on_error)
+      # The secrets hold the storage KEKs. daemonizer2 keeps them off disk and
+      # deletes them as soon as setup-vm has read them.
+      host.sshable.d_run(prep_unit_name, "sudo", "timeout", "--kill-after=60", "300", "host/bin/setup-vm", "prep", vm_name, stdin: secrets_json, log: :on_error)
     end
 
     nap 1
+  end
+
+  def prep_unit_name
+    "prep_#{vm_name}"
   end
 
   # pvm_kernel: whether a PVM VM moves to the guest kernel the host gives
@@ -318,28 +344,22 @@ class Prog::Vm::Metal::Nexus < Prog::Base
   end
 
   label def wait_sshable
-    unless vm.update_firewall_rules_set?
-      # vm.incr rewrites schedule and strand rerun immediately instead of napping
-      Semaphore.incr(vm.id, :update_firewall_rules, wake: false)
-      # This is the first time we get into this state and we know that
-      # wait_sshable will take at least 3 seconds on the fastest boot images.
-      # So, we nap here to reduce the amount of load on the control plane
-      # unnecessarily.
-      nap 3
-    end
-
-    if (addr = vm.cp_reach_ip4&.to_s)
-      begin
-        Socket.tcp(addr, 22, connect_timeout: 1) {}
-      rescue SystemCallError
-        nap 1
+    # A moved VM runs whatever the customer had on it, which may block ssh, so
+    # don't wait for ssh to come up.
+    unless moving?
+      if (addr = vm.cp_reach_ip4&.to_s)
+        begin
+          Socket.tcp(addr, 22, connect_timeout: 0.5) {}
+        rescue SystemCallError
+          nap 1
+        end
+      elsif netns_probe?
+        probe_from_netns
       end
-    elsif netns_probe?
-      probe_from_netns
     end
 
     vm.update(display_state: "running", provisioned_at: Time.now)
-    Clog.emit("vm provisioned", [vm, {provision: {vm_ubid: vm.ubid, vm_host_ubid: host.ubid, duration: (Time.now - vm.allocated_at).round(3)}}])
+    Clog.emit("vm provisioned", [vm, {provision: {vm_ubid: vm.ubid, vm_host_ubid: host.ubid, **vm.observe_provisioned("metal")}}])
 
     hop_wait_and_wakeup_waiting_strand
   end
@@ -376,6 +396,7 @@ class Prog::Vm::Metal::Nexus < Prog::Base
     vm.vm_storage_volumes.each do |vol|
       next unless vol.machine_image_version_id || vol.remote_storage_server_id
       if vol.caught_up?
+        host.sshable.cmd("sudo host/bin/setup-vm apply-storage-io-limits :vm_name", vm_name:) if vol.boost_io_until_caught_up?
         vol.remote_storage_server&.incr_destroy
         vol.update(machine_image_version_id: nil, remote_storage_server_id: nil)
       else
@@ -444,27 +465,27 @@ class Prog::Vm::Metal::Nexus < Prog::Base
     end
 
     when_start_after_host_reboot_set? do
-      register_deadline("wait", 5 * 60)
+      register_deadline("wait", 5 * 60, message: "start after host reboot")
       hop_start_after_host_reboot
     end
 
     when_update_firewall_rules_set? do
-      register_deadline("wait", 5 * 60)
+      register_deadline("wait", 5 * 60, message: "update firewall rules")
       hop_update_firewall_rules
     end
 
     unless vm.vm_storage_volumes_dataset.exclude(machine_image_version_id: nil, remote_storage_server_id: nil).empty?
-      register_deadline("wait", 30 * 60)
+      register_deadline("wait", 30 * 60, message: "complete storage catchup")
       hop_wait_storage_catchup
     end
 
     when_update_spdk_dependency_set? do
-      register_deadline("wait", 5 * 60)
+      register_deadline("wait", 5 * 60, message: "update spdk dependency")
       hop_update_spdk_dependency
     end
 
     when_restart_set? do
-      register_deadline("wait", 5 * 60)
+      register_deadline("wait", 5 * 60, message: "finish restarting")
       hop_restart
     end
 
@@ -477,12 +498,12 @@ class Prog::Vm::Metal::Nexus < Prog::Base
     end
 
     when_clean_prep_set? do
-      host.sshable.cmd("common/bin/daemonizer --clean prep_:vm_name", vm_name:, log: :on_error)
+      host.sshable.d_clean(prep_unit_name)
       decr_clean_prep
     end
 
     unless stale_kek_storage_volumes.empty?
-      register_deadline("wait", 10 * 60)
+      register_deadline("wait", 10 * 60, message: "finish rotating storage keys")
       hop_rotate_storage_keys
     end
 
@@ -509,12 +530,8 @@ class Prog::Vm::Metal::Nexus < Prog::Base
   end
 
   label def update_firewall_rules
-    if retval&.dig("msg") == "firewall rule is added"
-      hop_wait
-    end
-
     decr_update_firewall_rules
-    push vm.update_firewall_rules_prog, {}, :update_firewall_rules
+    hop_push :wait, vm.update_firewall_rules_prog, label: :update_firewall_rules
   end
 
   label def update_spdk_dependency
@@ -614,12 +631,12 @@ class Prog::Vm::Metal::Nexus < Prog::Base
     end
 
     when_start_set? do
-      register_deadline("wait", 5 * 60)
+      register_deadline("wait", 5 * 60, message: "finish starting")
       hop_start_after_stop
     end
 
     when_restart_set? do
-      register_deadline("wait", 5 * 60)
+      register_deadline("wait", 5 * 60, message: "finish restarting")
       hop_restart
     end
 
@@ -645,7 +662,7 @@ class Prog::Vm::Metal::Nexus < Prog::Base
     end
 
     when_start_set? do
-      register_deadline("wait", 5 * 60)
+      register_deadline("wait", 5 * 60, message: "finish starting")
       hop_start_after_stop
     end
 
@@ -732,7 +749,7 @@ class Prog::Vm::Metal::Nexus < Prog::Base
   end
 
   label def prevent_destroy
-    register_deadline("destroy", 24 * 60 * 60)
+    register_deadline("destroy", 24 * 60 * 60, message: "finish destroying")
     nap 30
   end
 
@@ -752,6 +769,12 @@ class Prog::Vm::Metal::Nexus < Prog::Base
     unless host.nil?
       if vm.gpu_partition
         host.sshable.cmd("sudo host/bin/setup-vm :action :vm_name", action: "delete_gpu_partition", vm_name:)
+      end
+
+      begin
+        host.sshable.cmd("sudo systemctl stop prep_:vm_name", vm_name:, timeout: 10, log: :on_error)
+      rescue Sshable::SshError => ex
+        raise unless /Failed to stop .* Unit .* not loaded\./.match?(ex.stderr)
       end
 
       begin
@@ -874,9 +897,9 @@ class Prog::Vm::Metal::Nexus < Prog::Base
   # balancer rules the namespace was serving, so they have to be reinstalled.
   label def restore_load_balancer
     load_balancer = vm.load_balancer
-    hop_wait if retval || load_balancer.nil?
+    hop_wait unless load_balancer
 
-    push Prog::Vnet::UpdateLoadBalancerNode, {"load_balancer_id" => load_balancer.id}, :update_load_balancer
+    hop_push :wait, Prog::Vnet::UpdateLoadBalancerNode, new_frame: {"load_balancer_id" => load_balancer.id}, label: :update_load_balancer
   end
 
   def available?
@@ -908,6 +931,8 @@ class Prog::Vm::Metal::Nexus < Prog::Base
     # they should be also reproduced in E2E tests which will notify us.
     Clog.emit("Failed to collect VM destroy stats", failed_vm_destroy_stats: Util.exception_to_hash(e))
   else
+    stats["image_name"] = vm.boot_image
+    stats["image_version"] = vm.vm_storage_volumes.first&.boot_image&.version
     Clog.emit("VM destroy stats", vm_destroy_stats: stats)
   end
 end

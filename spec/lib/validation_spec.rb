@@ -240,6 +240,66 @@ RSpec.describe Validation do
       end
     end
 
+    describe "#validate_aws_vpc_endpoints" do
+      it "accepts VPC endpoint ids with a one-line description or none" do
+        expect { described_class.validate_aws_vpc_endpoints([["vpce-0123456789abcdef0", ""], ["vpce-fffffffffffffffff", "Analytics team, production VPC (eu-west-1)!"]]) }.not_to raise_error
+      end
+
+      it "rejects anything that is not a VPC endpoint id, naming the offending entries" do
+        ["vpce-", "vpce-01234567", "vpce-0123456789abcdef", "vpce-0123456789abcdef00", "vpce-0123456789ABCDEF0", "vpc-0123456789abcdef0", "i-0123456789abcdef0", "*"].each do |id|
+          expect { described_class.validate_aws_vpc_endpoints([["vpce-0123456789abcdef0", ""], [id, ""]]) }.to raise_error(described_class::ValidationFailed) { |e|
+            expect(e.details["allowed_vpc_endpoints"]).to end_with("invalid: #{id}")
+          }
+        end
+      end
+
+      it "rejects a repeated id and a description that is not one line of at most 255 printable characters" do
+        {
+          [["vpce-0123456789abcdef0", "a"], ["vpce-0123456789abcdef0", "b"]] => /repeated: vpce-0123456789abcdef0/,
+          [["vpce-0123456789abcdef0", "two\nlines"]] => /one line of at most 255 printable characters/,
+          [["vpce-0123456789abcdef0", "x" * 256]] => /at most 255/,
+        }.each do |entries, message|
+          expect { described_class.validate_aws_vpc_endpoints(entries) }.to raise_error(described_class::ValidationFailed) { |e|
+            expect(e.details["allowed_vpc_endpoints"]).to match(message)
+          }
+        end
+      end
+    end
+
+    describe "#validate_aws_principals" do
+      it "accepts * and IAM ARNs of account roots, users and roles in any partition" do
+        expect {
+          described_class.validate_aws_principals([
+            "*",
+            "arn:aws:iam::123456789012:root",
+            "arn:aws:iam::123456789012:user/alice",
+            "arn:aws:iam::123456789012:role/app/reader",
+            "arn:aws-cn:iam::123456789012:role/Admin+Role=x,y.z@w",
+            "arn:aws-us-gov:iam::123456789012:root",
+          ])
+        }.not_to raise_error
+      end
+
+      it "rejects anything else, naming the offending principals" do
+        [
+          "arn:aws:iam::123456789012",
+          "arn:aws:iam::123456789012:",
+          "arn:aws:iam::12345:root",
+          "arn:aws:iam::123456789012:group/admins",
+          "arn:aws:iam::123456789012:role/",
+          "arn:aws:iam:us-east-1:123456789012:root",
+          "arn:aws:sts::123456789012:assumed-role/app/session",
+          "arn:mars:iam::123456789012:root",
+          "123456789012",
+          "**",
+        ].each do |principal|
+          expect { described_class.validate_aws_principals(["*", principal]) }.to raise_error(described_class::ValidationFailed) { |e|
+            expect(e.details["allowed_principals"]).to end_with("invalid: #{principal}")
+          }
+        end
+      end
+    end
+
     describe "#validate_cidr" do
       it "valid cidr" do
         expect { described_class.validate_cidr("0.0.0.0/0") }.not_to raise_error
@@ -324,6 +384,72 @@ RSpec.describe Validation do
     end
   end
 
+  describe "#validate_private_subnet_ipv4_range" do
+    let(:project) { Project.create(name: "test-project") }
+    let(:location) { Location[Location::HETZNER_FSN1_ID] }
+    let(:parse_message) { "Enter an address and a size, such as 10.20.0.0/20." }
+
+    def validate(range, location: self.location)
+      described_class.validate_private_subnet_ipv4_range(range, project:, location:, key: "ipv4_range")
+    end
+
+    def expect_refused(range, message, location: self.location)
+      expect { validate(range, location:) }.to raise_error(described_class::ValidationFailed) { expect(it.details).to eq("ipv4_range" => message) }
+    end
+
+    it "returns the range in canonical form" do
+      expect(validate(" 10.20.0.0/20 ")).to eq("10.20.0.0/20")
+      expect(validate("172.31.0.0/16")).to eq("172.31.0.0/16")
+      expect(validate("192.168.10.0/26")).to eq("192.168.10.0/26")
+    end
+
+    it "refuses input that is not an IPv4 range" do
+      ["abc", "fd00::/64", "10.20.0.0", "10.20.0.0/", "/", "10.20.0.0/33", "300.20.0.0/16"].each do
+        expect_refused(it, parse_message)
+      end
+    end
+
+    it "refuses a range that does not start on its own boundary and names the aligned one" do
+      expect_refused("10.20.0.5/20", "A /20 can't start at 10.20.0.5. Use 10.20.0.0/20.")
+    end
+
+    it "refuses ranges outside /16 to /26" do
+      expect_refused("10.0.0.0/15", "/15 is too large. Use /16 to /26.")
+      expect_refused("10.20.0.0/27", "/27 is too small. Use /16 to /26.")
+    end
+
+    it "refuses ranges that are not private" do
+      expect_refused("100.64.0.0/16", "100.64.0.0/16 isn't a private range. Use one inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16.")
+      expect_refused("172.32.0.0/16", "172.32.0.0/16 isn't a private range. Use one inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16.")
+    end
+
+    it "allows at most /24 in AWS locations" do
+      aws_location = Location.create(name: "us-west-2", provider: "aws", project_id: project.id, display_name: "aws-us-west-2", ui_name: "AWS US West 2", visible: true)
+      expect(validate("10.20.0.0/24", location: aws_location)).to eq("10.20.0.0/24")
+      expect_refused("10.20.0.0/25", "/25 is too small for an AWS location. Use /16 to /24.", location: aws_location)
+      expect_refused("10.0.0.0/15", "/15 is too large. Use /16 to /24.", location: aws_location)
+    end
+
+    it "allows /16 to /26 in GCP locations" do
+      gcp_location = Location[name: "gcp-us-central1"]
+      expect(validate("10.20.0.0/16", location: gcp_location)).to eq("10.20.0.0/16")
+      expect(validate("10.20.0.0/26", location: gcp_location)).to eq("10.20.0.0/26")
+    end
+
+    it "refuses a range overlapping another private subnet of the project in the location" do
+      PrivateSubnet.create(name: "taken", location_id: location.id, net6: "fd10::/64", net4: "10.20.4.0/26", state: "waiting", project_id: project.id)
+      expect_refused("10.20.0.0/20", "10.20.0.0/20 overlaps another private subnet of the project in this location.")
+      expect_refused("10.20.4.0/26", "10.20.4.0/26 overlaps another private subnet of the project in this location.")
+      expect(validate("10.21.0.0/20")).to eq("10.21.0.0/20")
+    end
+
+    it "allows ranges used in other projects or locations" do
+      PrivateSubnet.create(name: "other-project", location_id: location.id, net6: "fd10::/64", net4: "10.20.0.0/20", state: "waiting", project_id: Project.create(name: "other").id)
+      PrivateSubnet.create(name: "other-location", location_id: Location[name: "hetzner-hel1"].id, net6: "fd11::/64", net4: "10.20.0.0/20", state: "waiting", project_id: project.id)
+      expect(validate("10.20.0.0/20")).to eq("10.20.0.0/20")
+    end
+  end
+
   describe "#validate_account_name" do
     it "valid account names" do
       [
@@ -377,6 +503,93 @@ RSpec.describe Validation do
       ].each do |url|
         expect { described_class.validate_url(url) }.to raise_error described_class::ValidationFailed
       end
+    end
+  end
+
+  describe "#validate_aws_vpc_peering" do
+    def validate(peer_account_id: "111122223333", peer_vpc_id: "vpc-0a1b2c3d4e5f60718", peer_region: "us-east-1")
+      described_class.validate_aws_vpc_peering(peer_account_id:, peer_vpc_id:, peer_region:, region: "us-east-1")
+    end
+
+    it "accepts a 12 digit account, an 8 or 17 hex digit VPC ID and the private subnet's region" do
+      expect(validate).to be_nil
+      expect(validate(peer_vpc_id: "vpc-0a1b2c3d")).to be_nil
+    end
+
+    it "rejects an account ID that is not 12 digits" do
+      ["11112222333", "1111222233334", "11112222333a"].each do |peer_account_id|
+        expect { validate(peer_account_id:) }.to raise_error(described_class::ValidationFailed) { |e|
+          expect(e.details).to eq("peer_account_id" => "AWS account ID must be 12 digits, such as 123456789012. It is in the account menu at the top right of the AWS console.")
+        }
+      end
+    end
+
+    it "rejects a VPC ID of another shape" do
+      ["subnet-0a1b2c3d4e5f60718", "xvpc-0a1b2c3d", "vpc-0a1b2c3d4", "vpc-0A1B2C3D"].each do |peer_vpc_id|
+        expect { validate(peer_vpc_id:) }.to raise_error(described_class::ValidationFailed) { |e|
+          expect(e.details).to eq("peer_vpc_id" => "VPC ID must look like vpc-0123456789abcdef0. It is under Your VPCs in the AWS VPC console.")
+        }
+      end
+    end
+
+    it "rejects any region but the private subnet's" do
+      %w[eu-central-1 cn-north-1 mars-north-1].each do |peer_region|
+        expect { validate(peer_region:) }.to raise_error(described_class::ValidationFailed) { |e|
+          expect(e.details).to eq("aws.peer_region" => "Cross-region VPC peering is not supported yet. The VPC must be in us-east-1, the region of this private subnet.")
+        }
+      end
+    end
+
+    it "reports every invalid field at once" do
+      expect { validate(peer_account_id: "1", peer_vpc_id: "vpc-1", peer_region: "cn-north-1") }.to raise_error(described_class::ValidationFailed, "Validation failed for following fields: peer_account_id, peer_vpc_id, aws.peer_region")
+    end
+  end
+
+  describe "#validate_gcp_vpc_peering" do
+    project_message = "GCP project ID must be 6 to 30 lowercase letters, digits or hyphens, start with a letter and not end with a hyphen, such as my-project-123. Use the project ID, not the project number."
+    network_message = "VPC network name must be 1 to 63 lowercase letters, digits or hyphens, start with a letter and not end with a hyphen."
+
+    def validate(peer_account_id: "my-project", peer_vpc_id: "my-network")
+      described_class.validate_gcp_vpc_peering(peer_account_id:, peer_vpc_id:)
+    end
+
+    it "returns the network path for a network name, path or self link" do
+      ["my-network", "projects/my-project/global/networks/my-network", "https://www.googleapis.com/compute/v1/projects/my-project/global/networks/my-network"].each do |peer_vpc_id|
+        expect(validate(peer_vpc_id:)).to eq "projects/my-project/global/networks/my-network"
+      end
+      expect(validate(peer_account_id: "a#{"b" * 28}9", peer_vpc_id: "n")).to eq "projects/a#{"b" * 28}9/global/networks/n"
+      expect(validate(peer_vpc_id: "n#{"-" * 61}1")).to eq "projects/my-project/global/networks/n#{"-" * 61}1"
+    end
+
+    it "rejects a project ID of another shape" do
+      ["123456789012", "short", "a#{"b" * 29}9", "my-project-", "example.com:my-project", "My-Project"].each do |peer_account_id|
+        expect { validate(peer_account_id:) }.to raise_error(described_class::ValidationFailed) { |e|
+          expect(e.details).to eq("peer_account_id" => project_message)
+        }
+      end
+    end
+
+    it "rejects a network name of another shape" do
+      ["1network", "network-", "bad;network", "n#{"-" * 62}1", "projects/my-project/global/networks/my-network/extra", "https://compute.googleapis.com/compute/v1/projects/my-project/global/networks/my-network"].each do |peer_vpc_id|
+        expect { validate(peer_vpc_id:) }.to raise_error(described_class::ValidationFailed) { |e|
+          expect(e.details).to eq("peer_vpc_id" => network_message)
+        }
+      end
+    end
+
+    it "rejects a network path that names another project" do
+      expect { validate(peer_vpc_id: "projects/other-project/global/networks/my-network") }.to raise_error(described_class::ValidationFailed) { |e|
+        expect(e.details).to eq("peer_vpc_id" => "The network path names project other-project, not my-project.")
+      }
+    end
+
+    it "reports both invalid fields at once" do
+      expect { validate(peer_account_id: "1", peer_vpc_id: "bad;network") }.to raise_error(described_class::ValidationFailed) { |e|
+        expect(e.details).to eq("peer_account_id" => project_message, "peer_vpc_id" => network_message)
+      }
+      expect { validate(peer_account_id: "1", peer_vpc_id: "projects/other-project/global/networks/bad;network") }.to raise_error(described_class::ValidationFailed) { |e|
+        expect(e.details).to eq("peer_vpc_id" => "The network path names project other-project, not 1.", "peer_account_id" => project_message)
+      }
     end
   end
 
@@ -724,7 +937,6 @@ RSpec.describe Validation do
             needs_convergence?: false,
             ongoing_failover?: false,
             read_replica?: false,
-            flavor: PostgresResource::Flavor::STANDARD,
           ),
         )
       }.not_to raise_error
@@ -778,13 +990,13 @@ RSpec.describe Validation do
   describe "#validate_postgres_version" do
     it "validates postgres version" do
       expect {
-        described_class.validate_postgres_version("16", PostgresResource::Flavor::STANDARD)
+        described_class.validate_postgres_version("16")
       }.not_to raise_error
     end
 
     it "invalidates postgres version" do
       expect {
-        described_class.validate_postgres_version("15", PostgresResource::Flavor::STANDARD)
+        described_class.validate_postgres_version("15")
       }.to raise_error described_class::ValidationFailed
     end
   end

@@ -44,7 +44,7 @@ RSpec.describe CloverAdmin do
     project = account.projects.first
     click_link project.name
     expect(page.title).to eq "Ubicloud Admin - Project #{project.ubid}"
-    expect(object_data).to eq(billable: "true", billing_info_id: "", credit: "0.0", discount: "0", feature_flags: "{}", gcp_dedicated_subnet_vpcs: "false", name: "Default", reputation: "new", visible: "true")
+    expect(object_data).to eq(billable: "true", billing_info_id: "", cutoff_at: "", feature_flags: "{}", gcp_dedicated_subnet_vpcs: "false", name: "Default", reputation: "new", visible: "true")
 
     subject_tag = project.subject_tags.first
     click_link subject_tag.name
@@ -403,7 +403,7 @@ RSpec.describe CloverAdmin do
     fill_in "Name", with: "Def"
     fill_in "Created at", with: project.created_at.strftime("%Y-%m")
     click_button "Search"
-    expect(page.all("#autoforme_content td").map(&:text)).to eq ["Default", "new", "", "0.0", project.created_at.to_s]
+    expect(page.all("#autoforme_content td").map(&:text)).to eq ["Default", "new", "", project.created_at.to_s]
 
     invoice = Invoice.create(
       project_id: project.id,
@@ -467,7 +467,7 @@ RSpec.describe CloverAdmin do
     within(".association", text: "postgres_resources") { click_link "(table)" }
     expect(page.title).to eq "Ubicloud Admin - PostgresResource - Search"
     expect(page.all("#autoforme_content td").map(&:text)).to eq [
-      "assoc-table-pg", "assoc-table-test", "hetzner-fsn1", "standard", "standard-2", "64", "none", "18", "", pg.created_at.to_s,
+      "assoc-table-pg", "assoc-table-test", "hetzner-fsn1", "standard-2", "64", "none", "18", "", pg.created_at.to_s,
     ]
 
     server = pg.servers.first
@@ -520,13 +520,21 @@ RSpec.describe CloverAdmin do
     within(".association", text: "ssh_public_keys") do
       expect(find("h3").text).to eq "ssh_public_keys (2)"
       expect(page.all("ul li").length).to eq 2
+      expect(page).to have_no_css("details")
     end
 
-    Array.new(100) { |i| SshPublicKey.create(name: "key-#{i + 2}", public_key: "k v", project_id: project.id) }
+    Array.new(9) { |i| SshPublicKey.create(name: "key-#{i + 2}", public_key: "k v", project_id: project.id) }
     page.refresh
     within(".association", text: "ssh_public_keys") do
-      expect(find("h3").text).to eq "ssh_public_keys (100+)"
-      expect(page.all("ul li").length).to eq 101
+      expect(find("details summary h3").text).to eq "ssh_public_keys (11)"
+      expect(page.all("details:not([open]) ul li", visible: :all).length).to eq 11
+    end
+
+    Array.new(90) { |i| SshPublicKey.create(name: "key-#{i + 11}", public_key: "k v", project_id: project.id) }
+    page.refresh
+    within(".association", text: "ssh_public_keys") do
+      expect(find("details summary h3").text).to eq "ssh_public_keys (100+)"
+      expect(page.all("details ul li", visible: :all).length).to eq 101
     end
   end
 
@@ -696,7 +704,7 @@ RSpec.describe CloverAdmin do
     click_link "PostgresResource"
     expect(page.title).to eq "Ubicloud Admin - PostgresResource - Browse"
     expect(page.all("#autoforme_content td").map(&:text)).to eq [
-      "test-pg", "PgTest", "hetzner-fsn1", "standard", "standard-2", "64", "none", "18", "", pg.created_at.to_s,
+      "test-pg", "PgTest", "hetzner-fsn1", "standard-2", "64", "none", "18", "", pg.created_at.to_s,
     ]
 
     click_link pg.name
@@ -706,11 +714,10 @@ RSpec.describe CloverAdmin do
     click_link "PostgresResource"
     click_link "Search"
     fill_in "Project", with: project.ubid
-    select "standard", from: "Flavor"
     fill_in "Created at", with: pg.created_at.strftime("%Y-%m")
     click_button "Search"
     expect(page.all("#autoforme_content td").map(&:text)).to eq [
-      "test-pg", "PgTest", "hetzner-fsn1", "standard", "standard-2", "64", "none", "18", "", pg.created_at.to_s,
+      "test-pg", "PgTest", "hetzner-fsn1", "standard-2", "64", "none", "18", "", pg.created_at.to_s,
     ]
 
     child_pg = Prog::Postgres::PostgresResourceNexus.assemble(
@@ -726,7 +733,7 @@ RSpec.describe CloverAdmin do
     fill_in "Parent", with: pg.ubid
     click_button "Search"
     expect(page.all("#autoforme_content td").map(&:text)).to eq [
-      "test-child-pg", "PgTest", "hetzner-fsn1", "standard", "standard-2", "64", "none", "18", "test-pg", child_pg.created_at.to_s,
+      "test-child-pg", "PgTest", "hetzner-fsn1", "standard-2", "64", "none", "18", "test-pg", child_pg.created_at.to_s,
     ]
   end
 
@@ -804,6 +811,80 @@ RSpec.describe CloverAdmin do
     expect { visit "/model/Invoice/#{invoice.ubid}/download_pdf" }.to raise_error(CloverError, "Action link is not available")
   end
 
+  it "supports regenerating invoice PDF" do
+    invoice = Invoice.create(
+      project: Project.create(name: "stuff"),
+      invoice_number: "2411-regenerate-01",
+      content: {cost: 10, subtotal: 10, credit: 0, discount: 0, resources: [], billing_info: {name: "ACME", email: "billing@example.com", country: "NL"}},
+      begin_time: "2024-11-01 00:00:00",
+      end_time: "2024-12-01 00:00:00",
+    )
+    client = instance_double(Aws::S3::Client)
+    expect(Invoice).to receive(:blob_storage_client).and_return(client).twice
+    expect(client).to receive(:delete_object).with(bucket: Config.invoices_bucket_name, key: invoice.blob_key).ordered
+    expect(client).to receive(:put_object).with(hash_including(key: invoice.blob_key, content_type: "application/pdf")).ordered
+
+    visit "/model/Invoice/#{invoice.ubid}"
+    click_link "Regenerate PDF"
+    click_button "Regenerate PDF"
+    expect(page).to have_flash_notice("Invoice PDF regenerated")
+    expect(page.title).to eq "Ubicloud Admin - Invoice #{invoice.ubid}"
+  end
+
+  it "supports charging an unpaid invoice" do
+    billing_info = BillingInfo.create(stripe_id: "cus_123")
+    PaymentMethod.create(billing_info_id: billing_info.id, stripe_id: "pm_1")
+    invoice = Invoice.create(
+      project: Project.create(name: "stuff"),
+      invoice_number: "2411-charge-01",
+      content: {cost: 10, subtotal: 10, credit: 0, discount: 0, resources: [], billing_info: {id: billing_info.id, name: "ACME", email: "billing@example.com", country: "NL"}},
+      begin_time: "2024-11-01 00:00:00",
+      end_time: "2024-12-01 00:00:00",
+    )
+    expect(Config).to receive(:stripe_secret_key).and_return("secret_key").at_least(:once)
+    payment_intents_service = instance_double(Stripe::PaymentIntentService)
+    expect(StripeClient).to receive(:payment_intents).and_return(payment_intents_service).at_least(:once)
+
+    visit "/model/Invoice/#{invoice.ubid}"
+    expect(payment_intents_service).to receive(:create).and_raise(Stripe::CardError.new("Your card was declined.", {}))
+    click_link "Charge"
+    path = page.current_path
+    click_button "Charge"
+    expect(page).to have_flash_error("Invoice couldn't be charged")
+    expect(page.title).to eq "Ubicloud Admin - Invoice #{invoice.ubid}"
+    expect(invoice.reload.status).to eq "unpaid"
+
+    expect(payment_intents_service).to receive(:create).and_return(Stripe::PaymentIntent.construct_from(id: "pi_123", status: "succeeded", created: Time.now.to_i))
+    client = instance_double(Aws::S3::Client)
+    expect(Invoice).to receive(:blob_storage_client).and_return(client)
+    expect(client).to receive(:put_object).with(hash_including(key: invoice.blob_key))
+    click_link "Charge"
+    click_button "Charge"
+    expect(page).to have_flash_notice("Invoice charged")
+    expect(invoice.reload.status).to eq "paid"
+
+    # Action is unavailable once the invoice is no longer unpaid
+    expect { visit path }.to raise_error(RuntimeError, "admin route not handled: #{path}")
+  end
+
+  it "supports updating invoice status" do
+    invoice = Invoice.create(
+      project: Project.create(name: "stuff"),
+      invoice_number: "2411-status-01",
+      content: {cost: 10},
+      begin_time: "2024-11-01 00:00:00",
+      end_time: "2024-12-01 00:00:00",
+    )
+
+    visit "/model/Invoice/#{invoice.ubid}"
+    click_link "Update Status"
+    expect(page).to have_select("status", selected: "unpaid")
+    select "doubtful", from: "status"
+    click_button "Update Status"
+    expect(page).to have_flash_notice("Invoice status updated")
+    expect(invoice.reload.status).to eq "doubtful"
+  end
+
   it "shows quotas for project as extra" do
     project = Project.create(name: "test")
     project.add_quota(quota_id: ProjectQuota.default_quotas["GithubRunnerVCpu"]["id"], value: 400)
@@ -816,8 +897,8 @@ RSpec.describe CloverAdmin do
       ["VmVCpu", "32", "16"],
       ["GithubRunnerVCpu", "400", "0"],
       ["GithubRunnerVCpuArm", "100", "0"],
-      ["GithubRunnerVCpuAws", "500", "0"],
-      ["GithubRunnerVCpuArmAws", "500", "0"],
+      ["GithubRunnerVCpuAws", "128", "0"],
+      ["GithubRunnerVCpuArmAws", "128", "0"],
       ["PostgresVCpu", "128", "0"],
       ["KubernetesVCpu", "32", "0"],
       ["MachineImageVersion", "16", "0"],
@@ -993,15 +1074,16 @@ RSpec.describe CloverAdmin do
   end
 
   it "omits the backtrace from the details of active pages on index page" do
-    page1 = Prog::PageNexus.assemble("some problem", %w[a].freeze, nil, resource_id: nil, extra_data: {"exception_class" => "RuntimeError", "backtrace" => ["clover.rb:1"]}).subject
+    page1 = Prog::PageNexus.assemble("some problem", %w[a].freeze, nil, resource_id: nil, extra_data: {"exception" => {"class" => "RuntimeError", "backtrace" => ["clover.rb:1"]}, "causes" => [{"class" => "KeyError", "backtrace" => ["clover.rb:2"]}]}).subject
     visit "/"
     expect(page_data).to eq [
-      ["", "some problem", "[]", "{\"exception_class\" => \"RuntimeError\"}"],
+      ["", "some problem", "[]", "{\"causes\" => [{\"class\" => \"KeyError\"}], \"exception\" => {\"class\" => \"RuntimeError\"}}"],
     ]
-    expect(page).to have_no_content "clover.rb:1"
+    expect(page).to have_no_content "clover.rb:"
 
     click_link page1.summary
     expect(page).to have_content "clover.rb:1"
+    expect(page).to have_content "clover.rb:2"
   end
 
   it "hides snoozed pages on index page and shows a note about them" do
@@ -1168,13 +1250,22 @@ RSpec.describe CloverAdmin do
     end
   end
 
+  it "returns 400 for multipart request bodies" do
+    dont_raise_admin_errors do
+      expect(Clog).not_to receive(:emit).with("admin route exception", anything)
+      page.driver.post "/login", "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nb\r\n--x--\r\n", "CONTENT_TYPE" => "multipart/form-data; boundary=x"
+      expect(page.status_code).to eq 400
+      expect(page.driver.response.body).to include "<title>Ubicloud Admin - Invalid Request: multipart request body submitted</title>"
+    end
+  end
+
   it "handles incorrect/missing CSRF tokens" do
     schedule = Time.now + 10
     st = Strand.create(prog: "Test", label: "hop_entry", schedule:)
     fill_in "UBID, UUID, or prefix:term", with: st.ubid
     click_button "Show Object"
 
-    find("#action-list input[name=_csrf]", visible: false).set("")
+    find("#action-list input[name=_csrf]", visible: :all).set("")
     click_button "Schedule Strand to Run Immediately"
     expect(page.title).to eq "Ubicloud Admin - Invalid Security Token"
     expect(page).to have_flash_error("An invalid security token submitted with this request, please try again")
@@ -1352,7 +1443,7 @@ RSpec.describe CloverAdmin do
   it "supports adding DNS records to zones and deleteing DNS records" do
     project = Project.create(name: "dns-test")
     dns_zone = DnsZone.create(name: "test.example.com", project_id: project.id)
-    Strand.create_with_id(dns_zone.id, prog: "DnsZone::DnsZoneNexus", label: "start")
+    Strand.create_with_id(dns_zone, prog: "DnsZone::DnsZoneNexus", label: "start")
 
     visit "/model/DnsZone/#{dns_zone.ubid}"
     expect(page.title).to eq "Ubicloud Admin - DnsZone #{dns_zone.ubid}"
@@ -1578,8 +1669,8 @@ RSpec.describe CloverAdmin do
     expect(vmh.semaphores_dataset.select_map(:name)).to eq ["hardware_reset"]
   end
 
-  it "does not offer provider-backed actions for VmHosts without a provider" do
-    vmh = Prog::Vm::HostNexus.assemble("127.0.0.2").subject
+  it "does not offer provider-backed actions for VmHosts without a provider api" do
+    vmh = Prog::Vm::HostNexus.assemble("127.0.0.2", provider_name: "other", server_identifier: "1").subject
     fill_in "UBID, UUID, or prefix:term", with: vmh.ubid
     click_button "Show Object"
     expect(find_by_id("action-list").all("a").map(&:text)).not_to include("Hardware Reset", "Power On", "Power Status")
@@ -1641,7 +1732,7 @@ RSpec.describe CloverAdmin do
 
   it "supports provisioning spare GitHubRunners for all runners on a VmHost" do
     vmh = create_vm_host
-    ins = GithubInstallation.create(installation_id: 123, name: "test-installation", type: "User")
+    ins = GithubInstallation.create(installation_id: 123, name: "test-installation", type: "User", project_id: Project.create(name: "test").id)
     create_vm(vm_host_id: vmh.id, name: "customer-vm")
     2.times do |i|
       runner_vm = create_vm(vm_host_id: vmh.id, name: "runner-vm-#{i}")
@@ -1674,7 +1765,7 @@ RSpec.describe CloverAdmin do
 
     download_strands = Strand.where(prog: "DownloadBootImage").all
     downloaded_names = download_strands.map { it.stack.first["image_name"] }.sort
-    expect(downloaded_names).to eq %w[almalinux-9 debian-12 github-ubuntu-2204 github-ubuntu-2404 postgres-ubuntu-2204 postgres-ubuntu-2604 ubuntu-jammy ubuntu-noble].freeze
+    expect(downloaded_names).to eq %w[almalinux-10 almalinux-9 debian-12 debian-13 github-ubuntu-2204 github-ubuntu-2404 postgres-ubuntu-2204 postgres-ubuntu-2604 ubuntu-jammy ubuntu-noble ubuntu-resolute].freeze
   end
 
   it "supports moving VmHost to github-runners location and downloading github images" do
@@ -1729,6 +1820,15 @@ RSpec.describe CloverAdmin do
       "presigned_postgres_cert", "2", t1.strftime("%F %T"), t2.strftime("%F %T"),
       "presigned_load_balancer_cert", "0", "", "",
     ]
+  end
+
+  it "shows count of precreated github repository buckets on presigned certs page" do
+    click_link "Presigned Certs Info"
+    expect(page.all("table.github-repository-buckets tbody td").map(&:text)).to eq ["github_repository_bucket_pool", "0"]
+
+    2.times { GithubRepositoryBucketPool.create(access_key: "ak-#{it}", secret_key: "sk-#{it}") }
+    page.refresh
+    expect(page.all("table.github-repository-buckets tbody td").map(&:text)).to eq ["github_repository_bucket_pool", "2"]
   end
 
   it "supports force creating a VM on a VmHost" do
@@ -1871,7 +1971,7 @@ RSpec.describe CloverAdmin do
   end
 
   it "supports provisioning spare GitHubRunner" do
-    ins = GithubInstallation.create(installation_id: 123, name: "test-installation", type: "User")
+    ins = GithubInstallation.create(installation_id: 123, name: "test-installation", type: "User", project_id: Project.create(name: "test").id)
     ghr = GithubRunner.create(repository_name: "test-repo", label: "ubicloud", installation_id: ins.id)
 
     fill_in "UBID, UUID, or prefix:term", with: ghr.ubid
@@ -1894,6 +1994,15 @@ RSpec.describe CloverAdmin do
     expect(page.title).to eq "Ubicloud Admin - GithubRunner #{runner.ubid}"
     expect(page.all(".workflow-job-table td").map(&:text))
       .to eq ["id", "60587328050", "name", "ubicloud-standard-2", "status", "in_progress"]
+  end
+
+  it "does not show workflow job for github runner as extra if job_id is set" do
+    workflow_job = {id: 60587328050, name: "ubicloud-standard-2", status: "in_progress"}
+    installation_id = GithubInstallation.create(installation_id: 123, name: "ubicloud", type: "User").id
+    runner = GithubRunner.create(repository_name: "ubicloud/ubicloud", label: "ubicloud-standard-2", installation_id:, workflow_job:, job_id: 60587328050)
+    visit "/model/GithubRunner/#{runner.ubid}"
+    expect(page.title).to eq "Ubicloud Admin - GithubRunner #{runner.ubid}"
+    expect(page.all(".workflow-job-table")).to be_empty
   end
 
   it "allows browsing and searching GithubRepository" do
@@ -1927,17 +2036,85 @@ RSpec.describe CloverAdmin do
     expect(page.driver.response.headers["Location"]).to eq "http://github.com/test-org"
   end
 
-  it "supports force stopping all runners for GithubInstallation" do
-    ins = GithubInstallation.create(installation_id: 123, name: "test-org", type: "Organization")
-    runner = GithubRunner.create(installation_id: ins.id, repository_name: "test-org/test-repo", label: "ubicloud")
-    Strand.create(prog: "Github::GithubRunnerNexus", label: "start") { it.id = runner.id }
+  it "supports force stopping selected resources for GithubInstallation" do
+    project = Project.create(name: "test")
+    ins = GithubInstallation.create(installation_id: 123, name: "test-org", type: "Organization", project_id: project.id)
+    repository = GithubRepository.create(name: "test-org/test-repo", installation_id: ins.id)
+    Strand.create_with_id(repository, prog: "Github::GithubRepositoryNexus", label: "wait")
+    runner = GithubRunner.create(installation_id: ins.id, repository_name: repository.name, label: "ubicloud")
+    Strand.create_with_id(runner, prog: "Github::GithubRunnerNexus", label: "start")
+    workflow_run = GithubActiveWorkflowRun.create(installation_id: ins.id, repository_id: repository.id, repository_name: repository.name, run_id: 111, run_attempt: 1, create_date: Date.today, event: "push", status: "queued", display_title: "CI", actor_login: "al", cache_scope: "main")
+    Strand.create_with_id(workflow_run, prog: "Github::GithubActiveWorkflowRunNexus", label: "wait")
+    private_subnet = Prog::Vnet::SubnetNexus.assemble(project.id, allow_only_ssh: true).subject
+    ins.add_private_subnet(private_subnet)
+    firewall = private_subnet.firewalls.first
 
     visit "/model/GithubInstallation/#{ins.ubid}"
-    click_link "Force Stop All Runners"
-    click_button "Force Stop All Runners"
+    click_link "Force Stop Resources"
+    expect(page.all(:checkbox).select(&:checked?).map(&:value)).to eq %w[runners repositories active_workflow_runs private_subnets]
+    uncheck "repositories"
+    uncheck "private_subnets"
+    click_button "Force Stop Resources"
     expect(page.title).to eq "Ubicloud Admin - GithubInstallation #{ins.ubid}"
-    expect(page).to have_flash_notice "Force stop scheduled for all runners of GitHub installation"
-    expect(runner.reload.semaphores.map(&:name).sort).to eq ["destroy", "skip_deregistration"]
+    expect(page).to have_flash_notice "Force stop scheduled for selected resources of GitHub installation"
+    expect(runner.semaphores_dataset.select_order_map(:name)).to eq ["destroy", "skip_deregistration"]
+    expect(workflow_run.semaphores_dataset.select_order_map(:name)).to eq ["destroy"]
+    expect(repository.semaphores_dataset.select_order_map(:name)).to eq []
+    expect(private_subnet.destroy_set?(cached: false)).to be false
+    expect(firewall).to exist
+
+    click_link "Force Stop Resources"
+    uncheck "runners"
+    uncheck "active_workflow_runs"
+    click_button "Force Stop Resources"
+    expect(page).to have_flash_notice "Force stop scheduled for selected resources of GitHub installation"
+    expect(runner.semaphores_dataset.select_order_map(:name)).to eq ["destroy", "skip_deregistration"]
+    expect(workflow_run.semaphores_dataset.select_order_map(:name)).to eq ["destroy"]
+    expect(repository.semaphores_dataset.select_order_map(:name)).to eq ["destroy"]
+    expect(private_subnet.destroy_set?(cached: false)).to be true
+    expect(firewall).not_to exist
+
+    click_link "Force Stop Resources"
+    page.all(:checkbox).each(&:uncheck)
+    click_button "Force Stop Resources"
+    expect(page).to have_flash_error "Invalid parameter submitted: resources"
+  end
+
+  it "supports moving GithubInstallation to US" do
+    ins = GithubInstallation.create(installation_id: 123, name: "test-org", type: "Organization")
+    repository = GithubRepository.create(name: "test-org/test-repo", installation_id: ins.id)
+    Strand.create(prog: "Github::GithubRepositoryNexus", label: "wait") { it.id = repository.id }
+
+    visit "/model/GithubInstallation/#{ins.ubid}"
+    click_link "Move to US"
+    click_button "Move to US"
+    expect(page.title).to eq "Ubicloud Admin - GithubInstallation #{ins.ubid}"
+    expect(page).to have_flash_notice "Moved GitHub installation to US and scheduled cache resets for its repositories"
+    expect(ins.reload.allocator_preferences).to eq({"family_filter" => ["premium", "standard"], "location_filter" => [Location::LEASEWEB_WDC02_ID]})
+    expect(repository.reload.semaphores.map(&:name)).to eq ["reset_blob_storage"]
+  end
+
+  it "supports setting extra cache storage for GithubRepository" do
+    project = Project.create(name: "test")
+    ins = GithubInstallation.create(installation_id: 123, name: "test-org", type: "Organization", project_id: project.id)
+    repo = GithubRepository.create(name: "test-org/test-repo", installation_id: ins.id)
+
+    visit "/model/GithubRepository/#{repo.ubid}"
+    click_link "Set Extra Cache Storage"
+    expect(page).to have_field("extra_cache_storage_gib", placeholder: "GiB on top of the 100 GiB default, blank for none")
+    fill_in "extra_cache_storage_gib", with: "300"
+    click_button "Set Extra Cache Storage"
+    expect(page.title).to eq "Ubicloud Admin - GithubRepository #{repo.ubid}"
+    expect(page).to have_flash_notice "Set extra cache storage"
+    expect(repo.reload.extra_cache_storage_gib).to eq 300
+    expect(repo.active_billing_record.amount).to eq 300
+
+    click_link "Set Extra Cache Storage"
+    expect(page).to have_field("extra_cache_storage_gib", with: "300")
+    fill_in "extra_cache_storage_gib", with: ""
+    click_button "Set Extra Cache Storage"
+    expect(page).to have_flash_notice "Set extra cache storage"
+    expect(repo.reload.extra_cache_storage_gib).to be_nil
   end
 
   it "links to GitHub page for GithubRepository" do
@@ -2054,11 +2231,14 @@ RSpec.describe CloverAdmin do
     expect(page.title).to eq "Ubicloud Admin - Page #{p.ubid}"
 
     expect(p.semaphores_dataset.select_map(:name)).to eq []
+    PageSnooze.create(page_id: p.id, snooze_until: Time.now + 3600, snoozed_by: "admin", note: "flapping")
     click_link "Resolve"
     click_button "Resolve"
     expect(page).to have_flash_notice("Resolve scheduled for Page")
     expect(page.title).to eq "Ubicloud Admin - Page #{p.ubid}"
     expect(p.semaphores_dataset.select_map(:name)).to eq ["resolve"]
+    # A resolve by an operator ends the snooze, else the snooze would hold the page open.
+    expect(Page.active.snoozed.all).to be_empty
   end
 
   it "supports retriggering Pages" do
@@ -2238,7 +2418,7 @@ RSpec.describe CloverAdmin do
     end
   end
 
-  it "allows adding and removing allowed domains for OidcProviders" do
+  it "allows adding and removing allowed and locked domains for OidcProviders" do
     op = OidcProvider.create(
       display_name: "TestOIDC",
       client_id: "client_id_test",
@@ -2272,9 +2452,22 @@ RSpec.describe CloverAdmin do
     expect(page.all("#allowed-domains li").map(&:text)).to eq []
 
     expect(page.all("#locked-domains li").map(&:text)).to eq []
-    LockedDomain.create(domain: "foo.com", oidc_provider_id: op.id)
-    page.refresh
+
+    click_link "Add Locked Domain"
+
+    fill_in "domain", with: "foo.com"
+    click_button "Add Locked Domain"
+    expect(page).to have_flash_notice("Added locked domain")
+    expect(LockedDomain.where(oidc_provider_id: op.id).select_order_map(:domain)).to eq ["foo.com"]
     expect(page.all("#locked-domains li").map(&:text)).to eq ["foo.com"]
+
+    click_link "Remove Locked Domain"
+
+    select "foo.com"
+    click_button "Remove Locked Domain"
+    expect(page).to have_flash_notice("Removed locked domain")
+    expect(LockedDomain.where(oidc_provider_id: op.id).count).to eq 0
+    expect(page.all("#locked-domains li").map(&:text)).to eq []
   end
 
   it "supports setting quota of Project" do
@@ -2579,7 +2772,17 @@ RSpec.describe CloverAdmin do
       st = Strand.first(prog: "RolloutRhizome")
       expect(page).to have_flash_notice("Started rollout strand: #{st.ubid}")
       expect(page.all(".rollouts-table td").map(&:text)).to eq ["RolloutRhizome", "start", "0", st.ubid, "admin", "{}", "", "", ""]
+      expect(st.stack[0]["gap"]).to eq 30
       expect(st.stack[0]["auto_exit"]).to be true
+    end
+
+    it "allows creation of rhizome rollout strands with a custom gap" do
+      fill_in "rhizome_gap", with: "5"
+      click_button "Start Rhizome Rollout"
+
+      st = Strand.first(prog: "RolloutRhizome")
+      expect(page).to have_flash_notice("Started rollout strand: #{st.ubid}")
+      expect(st.stack[0]["gap"]).to eq 5
     end
 
     it "allows creation of rhizome rollout strands with auto exit disabled" do
@@ -2595,7 +2798,7 @@ RSpec.describe CloverAdmin do
 
     it "shows error for an invalid class/semaphore selection" do
       # The select only offers valid options, so submit a tampered request directly.
-      csrf = find("#start-semaphore-rollout input[name=_csrf]", visible: false).value
+      csrf = find("#start-semaphore-rollout input[name=_csrf]", visible: :all).value
       page.driver.submit :post, "/rollouts/start/RolloutSemaphore", _csrf: csrf, class_semaphore: "Page bad", increment: "increment", gap: "60"
 
       expect(page).to have_flash_error("invalid semaphore for class")
@@ -2635,8 +2838,8 @@ RSpec.describe CloverAdmin do
       fsn1_vm = create_vm
       hel1_vm = create_vm(location_id: Location::HETZNER_HEL1_ID)
 
-      Strand.create_with_id(fsn1_vm.id, prog: "Vm::Metal::Nexus", label: "start")
-      Strand.create_with_id(hel1_vm.id, prog: "Vm::Metal::Nexus", label: "start")
+      Strand.create_with_id(fsn1_vm, prog: "Vm::Metal::Nexus", label: "start")
+      Strand.create_with_id(hel1_vm, prog: "Vm::Metal::Nexus", label: "start")
 
       select "Vm - update_firewall_rules", from: "Class - Semaphore"
       select "hetzner-fsn1"
@@ -2915,7 +3118,7 @@ RSpec.describe CloverAdmin do
 
     it "shows error for an unsupported kubernetes version" do
       # The select only offers valid options, so submit a tampered request directly.
-      csrf = find("#start-kubernetes-node-image input[name=_csrf]", visible: false).value
+      csrf = find("#start-kubernetes-node-image input[name=_csrf]", visible: :all).value
       page.driver.submit :post, "/kubernetes-node-image", _csrf: csrf,
         kubernetes_version: "v0.1", location_id: Option.kubernetes_locations.first.ubid, image_version: "20260730.1.0"
 
@@ -2924,7 +3127,7 @@ RSpec.describe CloverAdmin do
     end
 
     it "shows error for a location without kubernetes" do
-      csrf = find("#start-kubernetes-node-image input[name=_csrf]", visible: false).value
+      csrf = find("#start-kubernetes-node-image input[name=_csrf]", visible: :all).value
       page.driver.submit :post, "/kubernetes-node-image", _csrf: csrf,
         kubernetes_version: Option.kubernetes_versions.first, location_id: Location[Location::HETZNER_HEL1_ID].ubid, image_version: "20260730.1.0"
 
@@ -3124,12 +3327,8 @@ RSpec.describe CloverAdmin do
       click_link "Setup VM Hosts"
     end
 
-    def stub_hetzner_api(*hosts)
-      stub_request(:get, "https://robot-ws.your-server.de/ip").to_return(status: 200, body: JSON.dump(hosts.map { |host, _| {"ip" => {"ip" => host, "server_ip" => host}} }))
-      stub_request(:get, "https://robot-ws.your-server.de/subnet").to_return(status: 200, body: JSON.dump([]))
-      stub_request(:get, "https://robot-ws.your-server.de/failover").to_return(status: 200, body: JSON.dump([]))
-      hosts.each do |_, server_identifier|
-        stub_request(:get, "https://robot-ws.your-server.de/server/#{server_identifier}").to_return(status: 200, body: JSON.generate(server: {dc: "fsn1-dc14", product: "AX102"}))
+    def stub_hetzner_rename(*server_identifiers)
+      server_identifiers.each do |server_identifier|
         stub_request(:post, "https://robot-ws.your-server.de/server/#{server_identifier}").to_return(status: 200, body: "{}")
       end
     end
@@ -3142,6 +3341,9 @@ RSpec.describe CloverAdmin do
       expect(location_options).to include("hetzner-fsn1", "leaseweb-wdc02")
       expect(location_options).not_to include("us-east-1")
       expect(find_by_id("provider_name").all("option").map(&:text)).to eq ["", "hetzner", "leaseweb", "leaseweb-eu"]
+      expect(find_by_id("custom_kernel_version").all("option").map(&:text)).to eq ["", "6.8.0-151.151+ubi1"]
+      expect(page).to have_select("Location", selected: "github-runners")
+      expect(page).to have_select("Provider", selected: "hetzner")
 
       create_vm_host
       st = Prog::Vm::HostNexus.assemble("127.0.0.1")
@@ -3158,13 +3360,14 @@ RSpec.describe CloverAdmin do
     end
 
     it "allows setting up a vm host" do
-      stub_hetzner_api(["1.2.3.4", "12345"])
+      stub_hetzner_rename("12345")
 
       fill_in "Hosts", with: "12345,1.2.3.4"
       select "hetzner-fsn1", from: "Location"
       select "hetzner", from: "Provider"
       check "ubuntu-jammy"
       check "github-ubuntu-2404"
+      select "6.8.0-151.151+ubi1", from: "Custom Kernel"
       check "Install OS"
       click_button "Setup VM Hosts"
 
@@ -3176,21 +3379,20 @@ RSpec.describe CloverAdmin do
       expect(vmh.family).to eq "standard"
       expect(vmh.provider_name).to eq "hetzner"
       expect(vmh.provider.server_identifier).to eq "12345"
-      expect(vmh.data_center).to eq "fsn1-dc14"
-      expect(vmh.inventory.server_model).to eq "AX102"
 
       frame = st.stack.first
       expect(frame["vhost_block_backend_version"]).to eq Config.vhost_block_backend_version
       expect(frame["default_boot_images"]).to contain_exactly("ubuntu-jammy", "github-ubuntu-2404")
       expect(frame["install_os"]).to be true
+      expect(frame["custom_kernel_version"]).to eq "6.8.0-151.151+ubi1"
 
       expect(page.all(".unprepared-vm-hosts-table td").map(&:text)).to eq [
-        vmh.ubid, "1.2.3.4", "hetzner", "12345", "start", "1.2.3.4/32", "", "0", "",
+        vmh.ubid, "1.2.3.4", "hetzner", "12345", "start", "", "", "0", "",
       ]
     end
 
     it "allows setting up a vm host without boot images or OS install" do
-      stub_hetzner_api(["1.2.3.5", "54321"])
+      stub_hetzner_rename("54321")
 
       fill_in "Hosts", with: "54321,1.2.3.5"
       select "hetzner-fsn1", from: "Location"
@@ -3203,18 +3405,13 @@ RSpec.describe CloverAdmin do
       expect(page).to have_flash_notice("VM host setup started: #{st.ubid} (hetzner 54321)")
       expect(VmHost[st.id].family).to eq "premium"
 
-      frame = st.stack.first
-      expect(frame["vhost_block_backend_version"]).to eq "v0.2.2"
-      expect(frame["default_boot_images"]).to eq []
-      expect(frame["install_os"]).to be false
+      expect(st.stack.first).to eq("vhost_block_backend_version" => "v0.2.2", "default_boot_images" => [], "install_os" => false)
     end
 
     it "allows setting up multiple vm hosts" do
-      stub_hetzner_api(["1.2.3.4", "12345"], ["1.2.3.5", "54321"])
+      stub_hetzner_rename("12345", "54321")
 
       fill_in "Hosts", with: "12345,1.2.3.4\n\n 54321 , 1.2.3.5 \n"
-      select "hetzner-fsn1", from: "Location"
-      select "hetzner", from: "Provider"
       click_button "Setup VM Hosts"
 
       vmh1 = VmHost.first(sshable: Sshable.where(host: "1.2.3.4"))
@@ -3222,6 +3419,7 @@ RSpec.describe CloverAdmin do
       expect(page).to have_flash_notice("VM host setup started: #{vmh1.ubid} (hetzner 12345), #{vmh2.ubid} (hetzner 54321)")
       expect(vmh1.provider.server_identifier).to eq "12345"
       expect(vmh2.provider.server_identifier).to eq "54321"
+      expect([vmh1.location_id, vmh2.location_id]).to eq [Location::GITHUB_RUNNERS_ID] * 2
     end
 
     it "raises error for an address that is not IPv4" do
@@ -3272,34 +3470,71 @@ RSpec.describe CloverAdmin do
     vm8 = create_vm(vcpus: 8, family: "m7a")
     GithubRunner.create(installation_id:, repository_name:, label: "ubicloud-standard-8", allocated_at: Time.now, vm_id: vm8.id, location_id: vm8.location_id)
     vm30 = create_vm(vcpus: 32, family: "m7a", allocated_at: Time.now)
-    GithubRunner.create(installation_id:, repository_name:, label: "ubicloud-standard-30", allocated_at: Time.now, vm_id: vm30.id, location_id: vm30.location_id)
+    GithubRunner.create(installation_id:, repository_name:, label: "ubicloud-standard-30", allocated_at: Time.now, vm_id: vm30.id, location_id: Location::HETZNER_HEL1_ID)
+    expect(Config).to receive(:github_runner_aws_location_id).and_return(Location::HETZNER_HEL1_ID)
     create_vm_host(location_id: Location::GITHUB_RUNNERS_ID, family: "standard", used_cores: 12, total_cores: 48)
     create_vm_host(location_id: Location::HETZNER_FSN1_ID, family: "premium", used_cores: 12, total_cores: 24)
-    create_vm(boot_image: Config.github_ubuntu_2204_x64_aws_ami_version, vcpus: 4)
-    create_vm(boot_image: Config.github_ubuntu_2404_x64_aws_ami_version, vcpus: 8)
-    create_vm(arch: "arm64", boot_image: Config.github_ubuntu_2404_arm64_aws_ami_version, vcpus: 16)
+    service_project = Project.create(name: "runner-service")
+    aws_location = Location.create(name: "eu-central-1", provider: "aws", project_id: service_project.id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
+    allow(Config).to receive_messages(github_runner_service_project_id: service_project.id, github_runner_aws_location_id: aws_location.id)
+    create_vm(project_id: service_project.id, location_id: aws_location.id, name: "aws-vm-1", vcpus: 4)
+    create_vm(project_id: service_project.id, location_id: aws_location.id, name: "aws-vm-2", vcpus: 8)
+    create_vm(project_id: service_project.id, location_id: aws_location.id, name: "aws-vm-3", arch: "arm64", vcpus: 16)
+    installation.add_private_subnet(PrivateSubnet.create(name: "aws-ps", project_id: project.id, location_id: aws_location.id, net4: "10.0.0.0/26", net6: "fd10::/64"))
+    installation.add_private_subnet(PrivateSubnet.create(name: "metal-ps", project_id: project.id, location_id: Location::HETZNER_FSN1_ID, net4: "10.0.1.0/26", net6: "fd11::/64"))
 
     click_link "GitHub Runner VM Usage"
     expect(page.title).to eq "Ubicloud Admin - GitHub Runner x64 VM Usage"
     expect(page).to have_link "Show arm64"
-    expect(page).to have_css("p", exact_text: "standard: vcpu 25.0%, hugepage 4.27%, spilled vcpus 12, spilled runners 2 - premium: vcpu 50.0%, hugepage 4.27%")
+    expect(page).to have_css("p", exact_text: "standard: vcpu 25.0%, hugepage 4.27% - premium: vcpu 50.0%, hugepage 4.27% - aws: vcpus 12, runners 2, VPCs 1 - gcp: vcpus 0, runners 0")
+    expect(page).to have_css(".github-runner-usage details#github-runner-usage-family-sizes:not([open]) summary", text: "Show sizes")
     expect(page.all("#content td").map(&:text)).to eq [
-      "TOTAL", "", "400", "500",
+      "TOTAL", "", "400",
       "2", "1", "1", "0", "1", "0",
-      "46 / 46", "34 / 46",
+      "46 / 46", "34 / 46", "30 / 128",
       "1", "0", "0", "0", "0", "0",
       "0", "1", "0", "0", "0",
       "0", "0", "1", "0", "1",
-      "test-installation", "true", "400", "500",
+      "0", "0", "0",
+      "test-installation", "premium", "400",
       "2", "1", "1", "0", "1", "0",
-      "46 / 46", "34 / 46",
+      "46 / 46", "34 / 46", "30 / 128",
       "1", "0", "0", "0", "0", "0",
       "0", "1", "0", "0", "0",
       "0", "0", "1", "0", "1",
+      "0", "0", "0",
     ]
 
     click_link "test-installation"
     expect(page.title).to eq "Ubicloud Admin - GithubInstallation #{installation.ubid}"
+  end
+
+  it "shows GitHub runners on GCP in the x64 VM usage" do
+    gcp_location = Location.create(name: "gcp-europe-west3", provider: "gcp", display_name: "gcp-europe-west3", ui_name: "GCP Frankfurt", visible: false)
+    expect(Config).to receive(:github_runner_gcp_location_id).and_return(gcp_location.id)
+    project = Project.create(name: "test-project")
+    installation = GithubInstallation.create(installation_id: 123, name: "test-installation", type: "User", project_id: project.id)
+    vm = create_vm(vcpus: 32, family: "n4d-standard", location_id: gcp_location.id, allocated_at: Time.now)
+    GithubRunner.create(installation_id: installation.id, repository_name: "test-repo", label: "ubicloud-premium-30", allocated_at: Time.now, vm_id: vm.id, location_id: gcp_location.id)
+
+    click_link "GitHub Runner VM Usage"
+    expect(page).to have_css("p", exact_text: "standard: vcpu 0%, hugepage 0% - premium: vcpu 0%, hugepage 0% - aws: vcpus 0, runners 0, VPCs 0 - gcp: vcpus 32, runners 1")
+    expect(page.all("#content td").map(&:text)).to eq [
+      "TOTAL", "", "300",
+      "0", "0", "0", "0", "1", "0",
+      "30 / 30", "32 / 32", "0 / 0",
+      "0", "0", "0", "0", "0", "0",
+      "0", "0", "0", "0", "0",
+      "0", "0", "0", "0", "0",
+      "0", "0", "1",
+      "test-installation", "premium", "300",
+      "0", "0", "0", "0", "1", "0",
+      "30 / 30", "32 / 32", "0 / 0",
+      "0", "0", "0", "0", "0", "0",
+      "0", "0", "0", "0", "0",
+      "0", "0", "0", "0", "0",
+      "0", "0", "1",
+    ]
   end
 
   it "shows GitHub runner arm64 VM usage" do
@@ -3307,31 +3542,236 @@ RSpec.describe CloverAdmin do
     expect(page.all("#content td").map(&:text)).to eq []
 
     project = Project.create(name: "test-project")
-    installation = GithubInstallation.create(installation_id: 123, name: "test-installation", type: "User", project_id: project.id)
+    project.set_ff_no_alien_runners(true)
+    installation = GithubInstallation.create(installation_id: 123, name: "test-installation", type: "User", project_id: project.id, allocator_preferences: {"family_filter" => ["standard"]})
     GithubRunner.create(installation_id: installation.id, repository_name: "test-repo", label: "ubicloud-arm")
     GithubRunner.create(installation_id: installation.id, repository_name: "test-repo", label: "ubicloud")
+    other_installation = GithubInstallation.create(installation_id: 456, name: "other-installation", type: "User", project_id: Project.create(name: "other-project").id)
+    2.times { GithubRunner.create(installation_id: other_installation.id, repository_name: "test-repo", label: "ubicloud-arm") }
     create_vm_host(arch: "arm64", location_id: Location::GITHUB_RUNNERS_ID, family: "standard", used_cores: 6, total_cores: 24)
-    create_vm(arch: "arm64", boot_image: Config.github_ubuntu_2204_arm64_aws_ami_version, vcpus: 8)
+    service_project = Project.create(name: "runner-service")
+    aws_location = Location.create(name: "eu-central-1", provider: "aws", project_id: service_project.id, display_name: "aws-eu-central-1", ui_name: "AWS Frankfurt", visible: true)
+    allow(Config).to receive_messages(github_runner_service_project_id: service_project.id, github_runner_aws_location_id: aws_location.id)
+    create_vm(project_id: service_project.id, location_id: aws_location.id, name: "aws-vm", arch: "arm64", vcpus: 8)
 
     click_link "Show arm64"
 
     expect(page.title).to eq "Ubicloud Admin - GitHub Runner arm64 VM Usage"
     expect(page).to have_link "Show x64"
-    expect(page).to have_css("p", exact_text: "standard: vcpu 25.0%, hugepage 4.27%, spilled vcpus 8, spilled runners 1")
+    expect(page).to have_css("p", exact_text: "standard: vcpu 25.0%, hugepage 4.27% - aws: vcpus 8, runners 1, VPCs 0")
     expect(page.all("#content td").map(&:text)).to eq [
-      "TOTAL", "", "100", "0",
-      "1", "0", "0", "0", "0", "0",
-      "0 / 2", "0 / 0",
+      "TOTAL", "", "200",
+      "3", "0", "0", "0", "0", "0",
+      "0 / 6", "0 / 0", "0 / 0",
       "0", "0", "0", "0", "0", "0",
       "0", "0", "0", "0", "0",
       "0", "0", "0", "0", "0",
-      "test-installation", "true", "100", "",
+      "other-installation", "premium", "100",
+      "2", "0", "0", "0", "0", "0",
+      "0 / 4", "0 / 0", "0 / 0",
+      "0", "0", "0", "0", "0", "0",
+      "0", "0", "0", "0", "0",
+      "0", "0", "0", "0", "0",
+      "test-installation", "standard", "100",
       "1", "0", "0", "0", "0", "0",
-      "0 / 2", "0 / 0",
+      "0 / 2", "0 / 0", "X",
       "0", "0", "0", "0", "0", "0",
       "0", "0", "0", "0", "0",
       "0", "0", "0", "0", "0",
     ]
+  end
+
+  it "shows US fleet installations, quotas, hosts and runner capacity" do
+    wdc02 = Location::LEASEWEB_WDC02_ID
+    big = Project.create(name: "big")
+    big.add_quota(quota_id: ProjectQuota.default_quotas["GithubRunnerVCpu"]["id"], value: 1000)
+    small = Project.create(name: "small", reputation: "limited")
+    us_only = GithubInstallation.create(installation_id: 1, name: "big-us-only", type: "Organization", project_id: big.id, allocator_preferences: {"location_filter" => [wdc02]})
+    GithubInstallation.create(installation_id: 2, name: "big-prefers-us", type: "Organization", project_id: big.id, allocator_preferences: {"location_preference" => [wdc02]})
+    GithubInstallation.create(installation_id: 3, name: "small-us-or-eu", type: "Organization", project_id: small.id, allocator_preferences: {"location_filter" => [wdc02, Location::HETZNER_FSN1_ID]})
+    GithubInstallation.create(installation_id: 4, name: "eu-only", type: "Organization", project_id: small.id, allocator_preferences: {"location_filter" => [Location::HETZNER_FSN1_ID]})
+
+    rows = ->(table) { page.all(".#{table} tbody tr").map { it.all("td").map(&:text) } }
+
+    click_link "US Fleet"
+    expect(page.title).to eq "Ubicloud Admin - US Fleet"
+    expect(page.all(".us-fleet-quota-table thead th").map(&:text)).to eq ["GithubRunnerVCpu Quota", "x64 Runner vCPUs", "Quota / Fleet"]
+    expect(rows.call("us-fleet-quota-table")).to eq [["1128", "0", "-"]]
+
+    x64_runner = create_vm_host(location_id: wdc02, data_center: "WDC02-A", total_cores: 48, total_cpus: 96, used_cores: 8)
+    BootImage.create(name: "github-ubuntu-2404", version: "1", vm_host_id: x64_runner.id, size_gib: 75, activated_at: Time.now)
+    x64_draining = create_vm_host(location_id: wdc02, data_center: "WDC02-A", allocation_state: "draining", total_cores: 48, total_cpus: 96, used_cores: 2)
+    BootImage.create(name: "github-ubuntu-2404", version: "1", vm_host_id: x64_draining.id, size_gib: 75, activated_at: Time.now)
+    x64_no_runner = create_vm_host(location_id: wdc02, data_center: "WDC02-B", total_cores: 48, total_cpus: 96, used_cores: 4)
+    BootImage.create(name: "ubuntu-noble", version: "1", vm_host_id: x64_no_runner.id, size_gib: 14, activated_at: Time.now)
+    BootImage.create(name: "github-ubuntu-2404", version: "1", vm_host_id: x64_no_runner.id, size_gib: 75)
+    arm_runner = create_vm_host(location_id: wdc02, data_center: "WDC02-B", arch: "arm64", total_cores: 80, total_cpus: 80, used_cores: 10, used_hugepages_1g: 40, total_hugepages_1g: 300)
+    BootImage.create(name: "github-ubuntu-2404", version: "1", vm_host_id: arm_runner.id, size_gib: 75, activated_at: Time.now)
+    fsn1_runner = create_vm_host(location_id: Location::HETZNER_FSN1_ID, total_cpus: 96)
+    BootImage.create(name: "github-ubuntu-2404", version: "1", vm_host_id: fsn1_runner.id, size_gib: 75, activated_at: Time.now)
+
+    page.refresh
+    expect(rows.call("us-fleet-quota-table")).to eq [["1128", "96", "11.75x"]]
+    expect(page.all(".us-fleet-installation-table thead th").map(&:text)).to eq ["Installation", "Project", "Reputation", "US Only", "GithubRunnerVCpu Quota"]
+    expect(rows.call("us-fleet-installation-table")).to eq [
+      ["big-prefers-us", "big", "new", "false", "1000"],
+      ["big-us-only", "big", "new", "true", "1000"],
+      ["small-us-or-eu", "small", "limited", "false", "128"],
+    ]
+    expect(page.all(".us-fleet-capacity-table thead th").map(&:text)).to eq ["Arch", "Hosts", "vCPUs", "Hugepages"]
+    expect(rows.call("us-fleet-capacity-table")).to eq [
+      ["x64", "1", "16 / 96", "16 / 375"],
+      ["arm64", "1", "10 / 80", "40 / 300"],
+    ]
+    expect(page.all(".us-fleet-host-table thead th").map(&:text)).to eq ["Host", "State", "Arch", "Family", "Data Center", "vCPUs", "Hugepages"]
+    expect(rows.call("us-fleet-host-table")).to eq [
+      [x64_runner.ubid, "accepting", "x64", "standard", "WDC02-A", "16 / 96", "16 / 375"],
+      [x64_no_runner.ubid, "accepting", "x64", "standard", "WDC02-B", "8 / 96", "16 / 375"],
+      [x64_draining.ubid, "draining", "x64", "standard", "WDC02-A", "4 / 96", "16 / 375"],
+      [arm_runner.ubid, "accepting", "arm64", "standard", "WDC02-B", "10 / 80", "40 / 300"],
+    ]
+
+    click_link "big-us-only"
+    expect(page.title).to eq "Ubicloud Admin - GithubInstallation #{us_only.ubid}"
+  end
+
+  it "shows weekly and daily GitHub runner revenue on metal and spilled to AWS and GCP, and only the total before the first recorded day" do
+    rows = -> { page.all(".github-runner-revenue-table tbody tr").map { it.all("td").map(&:text) } }
+
+    today = Date.new(2026, 11, 26)
+    week_label = ->(week) { (today - 7 * week - 7).to_s }
+    day_label = ->(day) { (today - day - 1).to_s }
+    empty_day = ->(day) { [day_label.call(day), "$0.00", "$0.00", "$0.00", "$0.00", "$0.00", "-"] }
+    total_only = ->(label, total = "$0.00") { [label, "-", "-", "-", "-", total, "-"] }
+
+    expect(Date).to receive(:today).at_least(:once) { today }
+    click_link "GitHub Runner Revenue"
+    expect(page.title).to eq "Ubicloud Admin - GitHub Runner Revenue"
+    expect(rows.call).to eq(Array.new(8) { total_only.call(week_label.call(it)) })
+
+    select "Day", from: "Period"
+    click_button "Show Revenue"
+    expect(rows.call).to eq [empty_day.call(0), empty_day.call(1), *(2..7).map { total_only.call(day_label.call(it)) }]
+
+    today = Date.new(2026, 12, 26)
+    project = Project.create(name: "customer")
+    resource_id = GithubInstallation.generate_uuid
+    runner_rate_id = ->(family) { BillingRate.from_resource_properties("GitHubRunnerMinutes", family, "global")["id"] }
+    create_record = lambda do |billing_rate_id, days_ago, amount, resource_tags = {}|
+      BillingRecord.create(project_id: project.id, resource_id:, resource_name: "Daily Usage", billing_rate_id:, span: Sequel.pg_range((today - days_ago).to_time...(today - days_ago + 1).to_time), amount:, resource_tags:)
+    end
+    create_record.call(runner_rate_id.call("standard-2"), 0, 1000, {"aws_standard_minutes" => 300, "gcp_standard_minutes" => 100})
+    create_record.call(runner_rate_id.call("standard-2"), 1, 2000, {"aws_standard_minutes" => 400, "aws_premium_minutes" => 200})
+    create_record.call(BillingRate.from_resource_properties("VmVCpu", "standard", "hetzner-fsn1")["id"], 1, 2)
+    create_record.call(runner_rate_id.call("premium-2"), 3, 500, {"aws_premium_minutes" => 60, "gcp_premium_minutes" => 40})
+    create_record.call(runner_rate_id.call("standard-4"), 8, 600)
+    create_record.call(runner_rate_id.call("standard-2"), 22, 800)
+    create_record.call(runner_rate_id.call("standard-2"), 33, 400)
+
+    recent_weeks = [
+      [week_label.call(0), "$1.75", "$0.50", "$0.80", "$0.45", "$3.50", "27.1%"],
+      [week_label.call(1), "$1.50", "$0.00", "$0.00", "$0.00", "$1.50", "0.0%"],
+    ]
+    visit "/github-runner-revenue"
+    expect(page.all(".github-runner-revenue-table thead th").map(&:text)).to eq ["Week", "Metal Standard", "Spilled Standard", "Metal Premium", "Spilled Premium", "Total", "Spilled Share"]
+    expect(rows.call).to eq [
+      *recent_weeks,
+      [week_label.call(2), "$0.00", "$0.00", "$0.00", "$0.00", "$0.00", "-"],
+      [week_label.call(3), "$1.00", "$0.00", "$0.00", "$0.00", "$1.00", "0.0%"],
+      total_only.call(week_label.call(4), "$0.50"),
+      *(5..7).map { total_only.call(week_label.call(it)) },
+    ]
+
+    fill_in "Count", with: "2"
+    click_button "Show Revenue"
+    expect(rows.call).to eq recent_weeks
+
+    fill_in "Count", with: "1000000000"
+    click_button "Show Revenue"
+    expect(page).to have_field("Count", with: "207")
+    expect(rows.call.last).to eq total_only.call(week_label.call(206))
+
+    select "Day", from: "Period"
+    fill_in "Count", with: "60"
+    click_button "Show Revenue"
+    expect(page.all(".github-runner-revenue-table thead th").map(&:text)).to eq ["Day", "Metal Standard", "Spilled Standard", "Metal Premium", "Spilled Premium", "Total", "Spilled Share"]
+    expect(rows.call).to eq [
+      [day_label.call(0), "$1.75", "$0.50", "$0.00", "$0.25", "$2.50", "30.0%"],
+      empty_day.call(1),
+      [day_label.call(2), "$0.00", "$0.00", "$0.80", "$0.20", "$1.00", "20.0%"],
+      *(3..6).map { empty_day.call(it) },
+      [day_label.call(7), "$1.50", "$0.00", "$0.00", "$0.00", "$1.50", "0.0%"],
+      *(8..20).map { empty_day.call(it) },
+      [day_label.call(21), "$1.00", "$0.00", "$0.00", "$0.00", "$1.00", "0.0%"],
+      *(22..31).map { empty_day.call(it) },
+      total_only.call(day_label.call(32), "$0.50"),
+      *(33..59).map { total_only.call(day_label.call(it)) },
+    ]
+  end
+
+  it "shows metal VMs that waited for capacity longer than one minute, oldest first" do
+    rows = ->(table) { page.all(".#{table} tbody tr").map { it.all("td").map(&:text) } }
+    seconds = ->(text) { text.split(":").map(&:to_i).inject { |total, part| total * 60 + part } }
+
+    click_link "Unallocated VMs"
+    expect(page.title).to eq "Ubicloud Admin - Unallocated VMs"
+    expect(page).to have_content "No data available for Runner VMs (0) table"
+    expect(page).to have_content "No data available for Other VMs (0) table"
+
+    now = Time.now.floor
+    project = Project.create(name: "customer")
+    installation = GithubInstallation.create(installation_id: 1, name: "test-installation", type: "Organization", project_id: project.id)
+    waiting_vm = lambda do |**args|
+      vm = create_vm(project_id: project.id, **args)
+      Strand.create_with_id(vm, prog: "Vm::Metal::Nexus", label: "start")
+      Vm.incr_waiting_for_capacity(vm.id)
+      vm
+    end
+    runner_vm = lambda do |**args|
+      vm = waiting_vm.call(location_id: Location::GITHUB_RUNNERS_ID, **args)
+      runner = GithubRunner.create(installation_id: installation.id, repository_name: "ubicloud/test", label: "ubicloud-standard-#{vm.vcpus}", vm_id: vm.id, location_id: vm.location_id)
+      vm.update(name: runner.ubid)
+      runner
+    end
+    new_runner = runner_vm.call(created_at: now - 2 * 60)
+    old_runner = runner_vm.call(created_at: now - 3 * 60 * 60, vcpus: 8)
+    waiting_vm.call(name: "new-vm", location_id: Location::HETZNER_HEL1_ID, created_at: now - 5 * 60)
+    old_vm = waiting_vm.call(name: "old-vm", created_at: now - 2 * 60 * 60)
+    waiting_vm.call(name: "recent-vm", created_at: now - 30)
+    waiting_vm.call(name: "allocated-vm", created_at: now - 60 * 60, vm_host_id: create_vm_host.id)
+    create_vm(project_id: project.id, name: "not-waiting-vm", created_at: now - 60 * 60)
+    GithubRunner.create(installation_id: installation.id, repository_name: "ubicloud/test", label: "ubicloud-standard-2")
+    %w[aws gcp].each do |provider|
+      location = Location.create(name: "#{provider}-location", display_name: provider, ui_name: provider, visible: true, provider:)
+      waiting_vm.call(name: "#{provider}-vm", location_id: location.id, created_at: now - 60 * 60)
+    end
+
+    page.refresh
+    expect(page.all(".unallocated-runner-vm-table thead th").map(&:text)).to eq ["Runner", "VM", "Installation", "Label", "Waited", "Created At"]
+    runner_rows = rows.call("unallocated-runner-vm-table")
+    expect(runner_rows.map { seconds.call(it.delete_at(4)) }).to match [be_within(5).of(3 * 60 * 60), be_within(5).of(2 * 60)]
+    expect(runner_rows).to eq [
+      [old_runner.ubid, old_runner.vm.ubid, "test-installation", "ubicloud-standard-8", (now - 3 * 60 * 60).strftime("%F %T")],
+      [new_runner.ubid, new_runner.vm.ubid, "test-installation", "ubicloud-standard-2", (now - 2 * 60).strftime("%F %T")],
+    ]
+    expect(page.all(".unallocated-other-vm-table thead th").map(&:text)).to eq ["VM", "Location", "Arch", "Family", "vCPUs", "Created At", "Waited", "Project"]
+    other_rows = rows.call("unallocated-other-vm-table")
+    expect(other_rows.map { seconds.call(it.delete_at(6)) }).to match [be_within(5).of(2 * 60 * 60), be_within(5).of(5 * 60)]
+    expect(other_rows).to eq [
+      ["old-vm", "hetzner-fsn1", "x64", "standard", "2", (now - 2 * 60 * 60).strftime("%F %T"), "customer"],
+      ["new-vm", "hetzner-hel1", "x64", "standard", "2", (now - 5 * 60).strftime("%F %T"), "customer"],
+    ]
+
+    click_link "old-vm"
+    expect(page.title).to eq "Ubicloud Admin - Vm #{old_vm.ubid}"
+
+    visit "/unallocated-vms"
+    click_link old_runner.vm.ubid
+    expect(page.title).to eq "Ubicloud Admin - Vm #{old_runner.vm.ubid}"
+
+    visit "/unallocated-vms"
+    click_link "test-installation", match: :first
+    expect(page.title).to eq "Ubicloud Admin - GithubInstallation #{installation.ubid}"
   end
 
   it "shows unavailable VMs" do
@@ -3398,7 +3838,7 @@ RSpec.describe CloverAdmin do
 
     expect(page).to have_content("active-vm")
     expect(page).to have_content("archived-vm")
-    expect(page.find_field("days").value).to eq "10"
+    expect(page).to have_field("days", with: "10")
   end
 
   it "finds active and archived VMs by the external IP of a nat address" do
@@ -3471,7 +3911,7 @@ RSpec.describe CloverAdmin do
     click_button "Show Virtual Machines"
 
     expect(page).to have_content("No data available for Virtual Machines table")
-    expect(page.find_field("days").value).to eq "5"
+    expect(page).to have_field("days", with: "5")
   end
 
   describe "theme" do
@@ -3593,7 +4033,7 @@ RSpec.describe CloverAdmin do
         fill_in "days", with: "30"
         click_button "Find Archived Record"
       end
-      expect(page.find_field("days").value).to eq "15"
+      expect(page).to have_field("days", with: "15")
 
       # Test default (5) when no value provided
       within("#archived_record_form") do
@@ -3601,7 +4041,7 @@ RSpec.describe CloverAdmin do
         fill_in "days", with: nil
         click_button "Find Archived Record"
       end
-      expect(page.find_field("days").value).to eq "5"
+      expect(page).to have_field("days", with: "5")
     end
   end
 
@@ -4173,12 +4613,13 @@ RSpec.describe CloverAdmin do
   end
 
   it "shows VM Host Usage filtered by location" do
-    vm_host = create_vm_host(data_center: "FSN1-DC1", total_cores: 48, used_cores: 4, total_hugepages_1g: 375, used_hugepages_1g: 32)
+    vm_host = create_vm_host(data_center: "FSN1-DC1", total_cores: 48, used_cores: 4, total_hugepages_1g: 375, used_hugepages_1g: 32, os_version: "ubuntu-24.04")
     HostProvider.create do
       it.id = vm_host.id
       it.server_identifier = "123"
       it.provider_name = HostProvider::HETZNER_PROVIDER_NAME
     end
+    VmHostInventory.create(server_model: "AX102", uplink: "1Gbps") { it.id = vm_host.id }
     StorageDevice.create(name: "nvme0", total_storage_gib: 1000, available_storage_gib: 600, vm_host_id: vm_host.id)
     StorageDevice.create(name: "nvme1", total_storage_gib: 500, available_storage_gib: 100, vm_host_id: vm_host.id)
     BootImage.create(name: "ubuntu-jammy", version: "1", vm_host_id: vm_host.id, size_gib: 14)
@@ -4198,7 +4639,7 @@ RSpec.describe CloverAdmin do
 
     click_button "Search"
     headers = page.all(".vm-host-usage-table thead th").map(&:text)
-    expect(headers).to include("location", "provider")
+    expect(headers).to include("location", "provider", "os_version", "server_model", "uplink")
     expect(page.all(".vm-host-usage-table tbody tr").size).to eq 2
     expect(page.find(".vm-host-usage-table caption").text).to eq "VM Hosts (2)"
 
@@ -4207,7 +4648,7 @@ RSpec.describe CloverAdmin do
     row = page.all(".vm-host-usage-table tbody tr").map { it.all("td").map(&:text) }
     expect(row.size).to eq 1
     expect(page.find(".vm-host-usage-table caption").text).to eq "VM Hosts (1)"
-    expect(row.first).to include(vm_host.ubid, "accepting", "FSN1-DC1", "hetzner", "standard", "2", "4 / 48", "32 / 375", "800 / 1500", "0 / 0", "2")
+    expect(row.first).to include(vm_host.ubid, "accepting", "FSN1-DC1", "hetzner", "standard", "ubuntu-24.04", "AX102", "1Gbps", "2", "4 / 48", "32 / 375", "800 / 1500", "0 / 0", "2")
   end
 
   it "shows reserved IPv4 addresses apart from used ones in VM Host Usage" do
@@ -4349,6 +4790,148 @@ RSpec.describe CloverAdmin do
     expect(page).to have_no_content("internal-service")
   end
 
+  it "lists unpaid invoices by month with the current usage of their projects and supports charging them" do
+    rows = -> { page.all(".unpaid-invoice-table tbody tr").map { it.all("td").map(&:text) } }
+
+    click_link "Unpaid Invoices"
+    expect(page.title).to eq "Ubicloud Admin - Unpaid Invoices"
+    expect(page).to have_content("No data available")
+
+    acme = Project.create(name: "acme")
+    other = Project.create(name: "other")
+    create_invoice = lambda do |project, number, month, cost, status: "unpaid", name: "ACME", email: "billing@acme.com", **extra|
+      Invoice.create(project:, invoice_number: number, status:, begin_time: Time.utc(2026, month), end_time: Time.utc(2026, month + 1),
+        content: {cost:, subtotal: cost, credit: 0, discount: 0, resources: [], billing_info: {name:, email:, country: "NL"}, **extra})
+    end
+    create_invoice.call(acme, "2609-acme", 9, 10.5)
+    create_invoice.call(acme, "2608-acme", 8, 7)
+    create_invoice.call(acme, "2607-acme", 7, 3, status: "paid")
+    other_sep = create_invoice.call(other, "2609-other", 9, 1250, name: "Other", email: "billing@other.com", failed_charge_attempts: [Time.utc(2026, 10, 1), Time.utc(2026, 10, 3)])
+    create_invoice.call(other, "2608-other", 8, 20, status: "paid")
+
+    now = Time.now.utc.round
+    month_begin = Time.utc(now.year, now.month)
+    expect(Time).to receive(:now).and_return([now, month_begin + 3600].max).at_least(:once)
+    vcpu_rate_id = BillingRate.from_resource_properties("VmVCpu", "standard", "hetzner-fsn1", false, BILLING_RATE_ACTIVE_AT)["id"]
+    runner_rate_id = BillingRate.from_resource_properties("GitHubRunnerMinutes", "standard-2", "global")["id"]
+    create_billing_record = lambda do |project, billing_rate_id, amount, span|
+      BillingRecord.create(project_id: project.id, resource_id: Vm.generate_uuid, resource_name: "usage", billing_rate_id:, amount:, span: Sequel.pg_range(span))
+    end
+    create_billing_record.call(acme, vcpu_rate_id, 4, Time.now - 3600..)
+    create_billing_record.call(acme, vcpu_rate_id, 8, (month_begin - 86400)...(month_begin + 3600))
+    create_billing_record.call(acme, runner_rate_id, 1000, month_begin...(month_begin + 86400))
+    create_billing_record.call(other, vcpu_rate_id, 4, (month_begin - 2 * 86400)...month_begin)
+
+    visit "/unpaid-invoices"
+    expect(page.all("#unpaid-invoices-search option").map(&:text)).to eq ["2026-09", "2026-08"]
+    expect(page.all(".unpaid-invoice-table thead th").map(&:text)).to eq ["Invoice", "Name", "Email", "Amount", "Current Usage", "Unpaid Invoices", "Failed Charges", "Charge"]
+    expect(rows.call).to eq [
+      ["2609-other", "Other", "billing@other.com", "$1,250.00", "$0.00", "1", "2", ""],
+      ["2609-acme", "ACME", "billing@acme.com", "$10.50", "$1.53", "2", "0", ""],
+    ]
+
+    select "2026-08", from: "Month"
+    click_button "Search"
+    expect(rows.call).to eq [["2608-acme", "ACME", "billing@acme.com", "$7.00", "$1.53", "2", "0", ""]]
+
+    # A valid month without unpaid invoices shows no data
+    visit "/unpaid-invoices?month=2026-07"
+    expect(page.all("#unpaid-invoices-search option").map(&:text)).to eq ["2026-09", "2026-08", "2026-07"]
+    expect(page).to have_select("Month", selected: "2026-07")
+    expect(page).to have_content("No data available")
+
+    # An invalid month falls back to the latest month with unpaid invoices
+    visit "/unpaid-invoices?month=2026-13"
+    expect(page).to have_select("Month", selected: "2026-09")
+    expect(rows.call.map(&:first)).to eq ["2609-other", "2609-acme"]
+
+    expect(Config).to receive(:stripe_secret_key).and_return(nil)
+    within(".unpaid-invoice-table tbody tr:first-child") { click_button "Charge" }
+    expect(page).to have_flash_notice("Invoice charged")
+    expect(page.title).to eq "Ubicloud Admin - Invoice #{other_sep.ubid}"
+  end
+
+  it "lists completed prepayments from the Stripe payment link" do
+    expect(Config).to receive(:stripe_secret_key).with(no_args).and_return("secret_key")
+
+    sessions = [
+      Stripe::StripeObject.construct_from(
+        created: Time.utc(2026, 11, 10, 12, 34).to_i,
+        payment_intent: "pi_prepay_1",
+        customer: "cus_prepay_1",
+        customer_details: {email: "first@example.com"},
+        amount_total: 12_345,
+        currency: "usd",
+        payment_status: "paid",
+      ),
+      Stripe::StripeObject.construct_from(
+        created: Time.utc(2026, 11, 11, 1, 2).to_i,
+        payment_intent: "pi_prepay_2",
+        customer: nil,
+        customer_details: nil,
+        amount_total: 1_000,
+        currency: "usd",
+        payment_status: "paid",
+      ),
+    ]
+    checkout_sessions_service = instance_double(Stripe::Checkout::SessionService)
+    expect(checkout_sessions_service).to receive(:list)
+      .with({payment_link: "plink_1T1jl7KqCBxw0BKSFG3glmJG", status: "complete", limit: 100})
+      .and_return(instance_double(Stripe::ListObject, auto_paging_each: sessions.each))
+    expect(StripeClient).to receive(:checkout).with(no_args).and_return(instance_double(Stripe::CheckoutService, sessions: checkout_sessions_service))
+
+    click_link "Prepayments"
+    expect(page.title).to eq "Ubicloud Admin - Prepayments"
+    expect(page).to have_content("Completed checkout sessions for the last 100 payments made through the selected Stripe payment link.")
+    expect(page).to have_field("Payment Link ID", with: "plink_1T1jl7KqCBxw0BKSFG3glmJG")
+    expect(page.all(".prepayment-table thead th").map(&:text)).to eq ["Created", "Payment Intent", "Customer", "Email", "Amount", "Currency", "Status"]
+    expect(page.all(".prepayment-table tbody tr").map { it.all("td").map(&:text) }).to eq [
+      ["2026-11-10 12:34", "pi_prepay_1", "cus_prepay_1", "first@example.com", "123.45", "USD", "paid"],
+      ["2026-11-11 01:02", "pi_prepay_2", "", "", "10.00", "USD", "paid"],
+    ]
+  end
+
+  it "allows changing the prepayment payment link" do
+    expect(Config).to receive(:stripe_secret_key).with(no_args).twice.and_return("secret_key")
+
+    empty_list = -> { instance_double(Stripe::ListObject, auto_paging_each: [].each) }
+    checkout_sessions_service = instance_double(Stripe::Checkout::SessionService)
+    expect(checkout_sessions_service).to receive(:list)
+      .with({payment_link: "plink_1T1jl7KqCBxw0BKSFG3glmJG", status: "complete", limit: 100})
+      .and_return(empty_list.call)
+    expect(checkout_sessions_service).to receive(:list)
+      .with({payment_link: "plink_custom", status: "complete", limit: 100})
+      .and_return(empty_list.call)
+    expect(StripeClient).to receive(:checkout).with(no_args).twice.and_return(instance_double(Stripe::CheckoutService, sessions: checkout_sessions_service))
+
+    visit "/prepayments"
+    fill_in "Payment Link ID", with: "plink_custom"
+    click_button "Show Prepayments"
+
+    expect(page).to have_field("Payment Link ID", with: "plink_custom")
+    expect(page).to have_content("No data available")
+  end
+
+  it "shows an error when Stripe is not configured for prepayments" do
+    expect(Config).to receive(:stripe_secret_key).with(no_args).and_return(nil).at_least(:once)
+
+    visit "/prepayments"
+    expect(page).to have_flash_error("Stripe is not configured")
+    expect(page).to have_content("No data available")
+  end
+
+  it "shows an error when fetching prepayments fails" do
+    expect(Config).to receive(:stripe_secret_key).with(no_args).and_return("secret_key")
+    checkout_sessions_service = instance_double(Stripe::Checkout::SessionService)
+    expect(checkout_sessions_service).to receive(:list)
+      .with({payment_link: "plink_1T1jl7KqCBxw0BKSFG3glmJG", status: "complete", limit: 100})
+      .and_raise(Stripe::StripeError.new("network down"))
+    expect(StripeClient).to receive(:checkout).with(no_args).and_return(instance_double(Stripe::CheckoutService, sessions: checkout_sessions_service))
+
+    visit "/prepayments"
+    expect(page).to have_flash_error("Failed to fetch Stripe checkout sessions: network down")
+  end
+
   it "shows accounts grouped by IP address, ordered by last account creation" do
     fraud1 = create_account("fraud1@ibi.com", with_project: false)
     fraud2 = create_account("fraud2@ibi.com", with_project: false)
@@ -4436,6 +5019,45 @@ RSpec.describe CloverAdmin do
     rows = page.all(".object-table tbody tr").map { it.all("td").map(&:text) }
     expect(rows.map(&:first)).to eq DB.loose_counts("public").keys.map(&:to_s)
     expect(rows.map(&:last)).to all(match(/\A(-1|\d+)\z/))
+  end
+
+  describe "register oidc provider" do
+    before do
+      click_link "Register OIDC Provider"
+    end
+
+    it "registers an OIDC provider using the discovery configuration" do
+      stub_request(:get, "https://example.com/.well-known/openid-configuration").to_return(status: 200, body: {
+        issuer: "https://example.com/issuer",
+        authorization_endpoint: "https://example.com/auth",
+        token_endpoint: "https://example.com/tok",
+        userinfo_endpoint: "https://example.com/ui",
+        jwks_uri: "https://example.com/jw",
+        code_challenge_methods_supported: ["S256"],
+      }.to_json)
+
+      expect(page.title).to eq "Ubicloud Admin - Register OIDC Provider"
+      fill_in "Nickname", with: "TestOIDC"
+      fill_in "Config URL", with: "https://example.com"
+      fill_in "Client ID", with: "123"
+      fill_in "Client Secret", with: "456"
+      click_button "Register OIDC Provider"
+
+      op = OidcProvider.first
+      expect(page).to have_flash_notice("OidcProvider created")
+      expect(page.title).to eq "Ubicloud Admin - OidcProvider #{op.ubid}"
+      expect(%i[display_name url client_id client_secret authorization_endpoint token_endpoint userinfo_endpoint jwks_uri pkce_supported].map { op.public_send(it) }).to eq [
+        "TestOIDC", "https://example.com/issuer", "123", "456", "/auth", "/tok", "/ui", "https://example.com/jw", true,
+      ]
+    end
+
+    it "requires all fields" do
+      fill_in "Nickname", with: "TestOIDC"
+      fill_in "Config URL", with: "https://example.com"
+      fill_in "Client ID", with: "123"
+      expect { click_button "Register OIDC Provider" }.to raise_error(Roda::RodaPlugins::TypecastParams::Error, "empty string provided for parameter client_secret")
+      expect(OidcProvider.count).to eq 0
+    end
   end
 
   it "shows customer resources hosted on a VM host, resolving managed services to the customer" do

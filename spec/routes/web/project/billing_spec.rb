@@ -66,6 +66,25 @@ RSpec.describe Clover, "billing" do
       expect(page).to have_content "Forbidden"
     end
 
+    it "shows spending cutoff note when there is no billing info" do
+      visit "#{project.path}/billing"
+      within("#spending-cutoff-note") do
+        expect(page).to have_content "This project does not currently have a spending cutoff. You can add one using the form below."
+        expect(page).to have_content "Without a spending cutoff, there is no limit on the resources"
+        expect(page).to have_no_content "This project currently has a spending cutoff"
+      end
+
+      UsageAlert.create(project_id: project.id, user_id: user.id, name: "-", limit: 250, cutoff: true)
+      visit "#{project.path}/billing"
+      within("#spending-cutoff-note") do
+        expect(page).to have_content "This project currently has a spending cutoff of $250, which you can update using the form below."
+        expect(page).to have_no_content "does not currently have a spending cutoff"
+        click_link "form below"
+      end
+      expect(page.title).to eq "Ubicloud - Project Billing"
+      expect(find_by_id("cutoff_limit").value).to eq "250"
+    end
+
     it "can create billing info" do
       # rubocop:disable RSpec/VerifiedDoubles
       expect(checkout_sessions_service).to receive(:create).and_return(double(Stripe::Checkout::Session, url: "#{project.path}/billing/success?session_id=session_123"))
@@ -312,6 +331,35 @@ RSpec.describe Clover, "billing" do
       expect(page).to have_content "Visa"
       expect(page).to have_content "Mastercard"
       expect(page).to have_field("Country", with: "US")
+    end
+
+    it "shows error when checkout session does not exist" do
+      expect(checkout_sessions_service).to receive(:retrieve).with("cs_invalid").and_raise(Stripe::InvalidRequestError.new("No such checkout.session: cs_invalid", "id"))
+
+      visit "#{project.path}/billing/success?session_id=cs_invalid"
+
+      expect(page.status_code).to eq(400)
+      expect(page.title).to eq("Ubicloud - Project Billing")
+      expect(page).to have_flash_error("We couldn't add your payment method. Please try again or contact our support team at support@ubicloud.com.")
+    end
+
+    it "shows error when checkout session id is empty" do
+      visit "#{project.path}/billing/success?session_id="
+
+      expect(page.status_code).to eq(400)
+      expect(page.title).to eq("Ubicloud - Project Billing")
+      expect(page).to have_flash_error("empty string provided for parameter session_id")
+    end
+
+    it "shows error when checkout session is not completed" do
+      expect(checkout_sessions_service).to receive(:retrieve).with("cs_open").and_return({"setup_intent" => "st_123456790"})
+      expect(setup_intents_service).to receive(:retrieve).with("st_123456790").and_return({"customer" => nil, "payment_method" => nil})
+
+      visit "#{project.path}/billing/success?session_id=cs_open"
+
+      expect(page.status_code).to eq(400)
+      expect(page.title).to eq("Ubicloud - Project Billing")
+      expect(page).to have_flash_error("We couldn't add your payment method. Please try again or contact our support team at support@ubicloud.com.")
     end
 
     it "can't add fraud payment method" do
@@ -578,6 +626,15 @@ RSpec.describe Clover, "billing" do
         expect(find_by_id("invoice-discount").text).to eq "-$1.00"
         expect(find_by_id("invoice-credit").text).to eq "-$2.00"
         expect(find_by_id("invoice-free-inference-tokens").text).to eq "-$3.00"
+        expect(page.has_css?("#invoice-exchange-rate")).to be false
+
+        content["usd_to_eur_rate"] = 0.5
+        invoice.this.update(content:)
+
+        page.refresh
+        expect(find_by_id("invoice-total-in-usd").text).to eq "$%0.02f" % content["cost"]
+        expect(find_by_id("invoice-exchange-rate").text).to eq "1 USD = 0.5000 EUR"
+        expect(find_by_id("invoice-total").text).to eq "€%0.02f" % (content["cost"] * 0.5)
       end
 
       it "shows a named resource discount and credit on the per-item line" do
@@ -629,7 +686,7 @@ RSpec.describe Clover, "billing" do
         expect(page).to have_content "current"
         expect(page).to have_content "not finalized"
         expect(page).to have_content "$%0.02f" % invoice_current.content["cost"]
-        expect(page).to have_content "$%0.02f" % invoice_previous.content["cost"]
+        expect(page).to have_content "$%0.02f" % invoice_previous.content["cost"].round(2)
 
         click_link href: "#{project.path}/billing/invoice/current"
         expect(page).to have_content "Current Usage Summary"
@@ -778,7 +835,7 @@ RSpec.describe Clover, "billing" do
           hash_including(billing_address_collection: "auto"),
         ).and_return(double(Stripe::Checkout::Session, url: "#{project.path}/billing/invoice/#{invoice.ubid}/success?session_id=session_123"))
         # rubocop:enable RSpec/VerifiedDoubles
-        expect(checkout_sessions_service).to receive(:retrieve).with("session_123").and_return(stripe_object("customer" => "cs_1234567890", "metadata" => {"invoice" => invoice.ubid}, "payment_status" => "paid"))
+        expect(checkout_sessions_service).to receive(:retrieve).with("session_123", {expand: ["payment_intent"]}).and_return(stripe_object("customer" => "cs_1234567890", "metadata" => {"invoice" => invoice.ubid}, "payment_status" => "paid", "payment_intent" => {"id" => "pi_1234567890", "created" => 1760000000}))
 
         visit "#{project.path}/billing"
 
@@ -794,6 +851,31 @@ RSpec.describe Clover, "billing" do
           expect(page).to have_content "paid"
           expect(page).to have_no_content "Pay Now"
         end
+        expect(invoice.reload.content.slice("payment_intent", "paid_at")).to eq("payment_intent" => "pi_1234567890", "paid_at" => "2025-10-09 08:53:20 UTC")
+        expect(project.reload.reputation).to eq "verified"
+      end
+
+      it "can pay unpaid EUR invoice" do
+        expect(customers_service).to receive(:retrieve).with("cs_1234567890").and_return({"name" => "ACME Inc.", "address" => {"line1" => "Some Rd", "country" => "NL"}, "metadata" => {"company_name" => "Foo Company Name"}}).at_least(:once)
+        project.set_ff_invoice_in_eur(true)
+        bi = billing_record(Time.utc(2023, 6), Time.utc(2023, 7))
+        invoice = InvoiceGenerator.new(bi.span.begin, bi.span.end, save_result: true, eur_rate: 0.5).run.first
+        # rubocop:disable RSpec/VerifiedDoubles
+        expect(checkout_sessions_service).to receive(:create).with(
+          hash_including(line_items: [hash_including(price_data: hash_including(currency: "eur", unit_amount: ((invoice.cost * 0.5).round(2) * 100).round))]),
+        ).and_return(double(Stripe::Checkout::Session, url: "#{project.path}/billing/invoice/#{invoice.ubid}/success?session_id=session_123"))
+        # rubocop:enable RSpec/VerifiedDoubles
+        expect(checkout_sessions_service).to receive(:retrieve).with("session_123", {expand: ["payment_intent"]}).and_return(stripe_object("customer" => "cs_1234567890", "metadata" => {"invoice" => invoice.ubid}, "payment_status" => "paid", "payment_intent" => {"id" => "pi_1234567890", "created" => 1760000000}))
+
+        visit "#{project.path}/billing"
+
+        within("#invoice-#{invoice.ubid}") do
+          expect(page).to have_content invoice.total_humanized
+          expect(invoice.total_humanized).to start_with("€")
+          click_button "Pay Now"
+        end
+
+        expect(page).to have_flash_notice "Invoice #{invoice.invoice_number} paid successfully"
       end
 
       it "fails if the invoice id doesn’t match the invoice id in the checkout session" do
@@ -805,7 +887,7 @@ RSpec.describe Clover, "billing" do
           hash_including(billing_address_collection: "auto"),
         ).and_return(double(Stripe::Checkout::Session, url: "#{project.path}/billing/invoice/#{invoice.ubid}/success?session_id=session_123")).at_least(:once)
         # rubocop:enable RSpec/VerifiedDoubles
-        expect(checkout_sessions_service).to receive(:retrieve).with("session_123").and_return(stripe_object("metadata" => {"invoice" => "1vvc31wac0za4gx65xd6mt2a42"}, "payment_status" => "paid"))
+        expect(checkout_sessions_service).to receive(:retrieve).with("session_123", {expand: ["payment_intent"]}).and_return(stripe_object("metadata" => {"invoice" => "1vvc31wac0za4gx65xd6mt2a42"}, "payment_status" => "paid"))
 
         visit "#{project.path}/billing"
 
@@ -818,7 +900,7 @@ RSpec.describe Clover, "billing" do
         expect(page.title).to eq("Ubicloud - Project Billing")
         expect(page).to have_flash_error "Invoice payment was not successful"
 
-        expect(checkout_sessions_service).to receive(:retrieve).with("session_123").and_raise(Stripe::InvalidRequestError.new("No such checkout session", "id"))
+        expect(checkout_sessions_service).to receive(:retrieve).with("session_123", {expand: ["payment_intent"]}).and_raise(Stripe::InvalidRequestError.new("No such checkout session", "id"))
 
         within("#invoice-#{invoice.ubid}") do
           expect(page).to have_content "unpaid"
@@ -870,7 +952,7 @@ RSpec.describe Clover, "billing" do
       it "can create usage alert" do
         visit "#{project.path}/billing"
         fill_in "alert_name", with: "alert-3"
-        fill_in "limit", with: 200
+        fill_in "limit", with: 200, id: "limit"
         click_button "Add"
 
         expect(page).to have_content "alert-3"
@@ -882,7 +964,7 @@ RSpec.describe Clover, "billing" do
         click_button "Add"
         expect(page).to have_flash_error "Value must be an integer greater than 0 for parameter limit"
 
-        fill_in "limit", with: 0
+        fill_in "limit", with: 0, id: "limit"
         click_button "Add"
         expect(page).to have_flash_error "Value must be an integer greater than 0 for parameter limit"
       end
@@ -910,6 +992,118 @@ RSpec.describe Clover, "billing" do
         end
 
         expect(page.status_code).to eq(404)
+      end
+
+      it "can create, update, and remove spending cutoff" do
+        visit "#{project.path}/billing"
+        expect(page).to have_no_button "Remove Cutoff"
+        fill_in "Cutoff Limit", with: 300
+        click_button "Add Cutoff"
+        expect(page).to have_flash_notice "Created spending cutoff"
+        cutoff_alert = project.usage_alerts_dataset.first(cutoff: true)
+        expect(cutoff_alert.limit).to eq 300
+        expect(page).to have_no_css "#alert-#{cutoff_alert.ubid}"
+        expect(page).to have_css "#alert-#{@alert1.ubid}"
+        expect(find_by_id("cutoff_limit").value).to eq "300"
+
+        fill_in "Cutoff Limit", with: 400
+        click_button "Update Cutoff"
+        expect(page).to have_flash_notice "Updated spending cutoff"
+        expect(cutoff_alert.reload.limit).to eq 400
+        expect(project.usage_alerts_dataset.where(cutoff: true).count).to eq 1
+        expect(find_by_id("cutoff_limit").value).to eq "400"
+
+        click_button "Remove Cutoff"
+        expect(page).to have_flash_notice "Removed spending cutoff"
+        expect(cutoff_alert.exists?).to be false
+        expect(@alert1.exists?).to be true
+        expect(page).to have_button "Add Cutoff"
+      end
+
+      it "shows when the project hit the spending cutoff" do
+        visit "#{project.path}/billing"
+        expect(page).to have_content "The spending cutoff is checked every 5-10 minutes."
+        expect(page).to have_no_content "This project hit the spending cutoff"
+
+        cutoff_at = Time.now.utc.round
+        project.update(cutoff_at:)
+        visit "#{project.path}/billing"
+        expect(page).to have_content "This project hit the spending cutoff at #{cutoff_at}."
+        expect(page).to have_no_content "The spending cutoff is checked every 5-10 minutes."
+      end
+
+      it "clears project cutoff when increasing spending cutoff above current usage" do
+        cutoff_alert = UsageAlert.create(project_id: project.id, user_id: user.id, name: "-", limit: 100, cutoff: true, last_triggered_at: Time.now)
+        project.update(cutoff_at: Time.now)
+
+        visit "#{project.path}/billing"
+        fill_in "Cutoff Limit", with: 200
+        click_button "Update Cutoff"
+        expect(page).to have_flash_notice "Updated spending cutoff"
+        expect(cutoff_alert.reload.limit).to eq 200
+        now = Time.now.utc
+        expect(cutoff_alert.last_triggered_at).to be < Time.utc(now.year, now.month)
+        expect(project.reload.cutoff_at).to be_nil
+      end
+
+      it "does not clear project cutoff when current usage still exceeds limit after increase" do
+        last_triggered_at = Time.now.round
+        cutoff_alert = UsageAlert.create(project_id: project.id, user_id: user.id, name: "-", limit: 1, cutoff: true, last_triggered_at:)
+        cutoff_at = Time.now.round
+        project.update(cutoff_at:)
+        now = Time.now.utc
+        vm = create_vm(project_id: project.id)
+        BillingRecord.create(
+          project_id: project.id,
+          resource_id: vm.id,
+          resource_name: vm.name,
+          span: Sequel::Postgres::PGRange.new(Time.utc(now.year, now.month), nil),
+          billing_rate_id: BillingRate.from_resource_properties("VmVCpu", vm.family, vm.location.name, false)["id"],
+          amount: 10000,
+        )
+        content = project.current_invoice(since: Time.utc(now.year, now.month)).content
+        expect(content["subtotal"] - content["discount"]).to be >= 2
+
+        visit "#{project.path}/billing"
+        fill_in "Cutoff Limit", with: 2
+        click_button "Update Cutoff"
+        expect(page).to have_flash_notice "Updated spending cutoff"
+        expect(cutoff_alert.reload.limit).to eq 2
+        expect(cutoff_alert.last_triggered_at).to eq last_triggered_at
+        expect(project.reload.cutoff_at).to eq cutoff_at
+      end
+
+      it "does not clear project cutoff when decreasing spending cutoff" do
+        cutoff_alert = UsageAlert.create(project_id: project.id, user_id: user.id, name: "-", limit: 200, cutoff: true)
+        cutoff_at = Time.now.round
+        project.update(cutoff_at:)
+
+        visit "#{project.path}/billing"
+        fill_in "Cutoff Limit", with: 100
+        click_button "Update Cutoff"
+        expect(page).to have_flash_notice "Updated spending cutoff"
+        expect(cutoff_alert.reload.limit).to eq 100
+        expect(project.reload.cutoff_at).to eq cutoff_at
+      end
+
+      it "clears project cutoff when removing spending cutoff" do
+        cutoff_alert = UsageAlert.create(project_id: project.id, user_id: user.id, name: "-", limit: 100, cutoff: true)
+        project.update(cutoff_at: Time.now)
+
+        visit "#{project.path}/billing"
+        click_button "Remove Cutoff"
+        expect(page).to have_flash_notice "Removed spending cutoff"
+        expect(cutoff_alert.exists?).to be false
+        expect(project.reload.cutoff_at).to be_nil
+      end
+
+      it "does nothing when submitting spending cutoff without limit if there is no current cutoff" do
+        visit "#{project.path}/billing"
+        fill_in "Cutoff Limit", with: ""
+        click_button "Add Cutoff"
+        expect(page).to have_current_path "#{project.path}/billing"
+        expect(page).to have_no_css "#flash-notice"
+        expect(project.usage_alerts_dataset.where(cutoff: true).count).to eq 0
       end
     end
   end

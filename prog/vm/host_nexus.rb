@@ -2,10 +2,16 @@
 
 class Prog::Vm::HostNexus < Prog::Base
   subject_is :sshable, :vm_host
-  frame_reader :vhost_block_backend_version, :default_boot_images, :install_os
+  frame_reader :vhost_block_backend_version, :default_boot_images, :install_os, :custom_kernel_version
   frame_accessor :accepting_before_patch, :pvm_patch_kernels, :pvm_status, :pvm_reinstall, :pvm_drained, :pvm_boot_waits, :pvm_not_rebooted
 
-  def self.assemble(sshable_hostname, location_id: Location::HETZNER_FSN1_ID, family: "standard", net6: nil, ndp_needed: false, provider_name: nil, server_identifier: nil, provider_config: nil, ssh_private_key: nil, vhost_block_backend_version: Config.vhost_block_backend_version, default_boot_images: [], install_os: false, ipv6_mode: "gua", virt_tier: ByohVirtTiers::KVM, pinned_host_keys: nil, pvm_install: nil, pvm_facts: {})
+  # Kernels from https://github.com/ubicloud/ubuntu-kernel-build, with the
+  # SHA-256 digest of the tarball in the R2 images bucket.
+  CUSTOM_KERNELS = {
+    ["ubuntu-24.04", "x64", "6.8.0-151.151+ubi1"] => "829c338f147934268716946a81e256d2910aff6e017f589c063fed54170ce534",
+  }.freeze
+
+  def self.assemble(sshable_hostname, location_id: Location::HETZNER_FSN1_ID, family: "standard", net6: nil, ndp_needed: false, ipv6_disabled: false, provider_name: nil, server_identifier: nil, provider_config: nil, ssh_private_key: nil, vhost_block_backend_version: Config.vhost_block_backend_version, default_boot_images: [], install_os: false, id: VmHost.generate_uuid, set_server_name: true, ipv4_subnets: [], custom_kernel_version: nil, ipv6_mode: "gua", virt_tier: ByohVirtTiers::KVM, pinned_host_keys: nil, pvm_install: nil, pvm_facts: {})
     DB.transaction do
       unless (location = Location[location_id])
         raise "No existing Location"
@@ -20,7 +26,8 @@ class Prog::Vm::HostNexus < Prog::Base
       # BYOH hosts cannot rely on Prog::LearnNetwork because a typical
       # self-hosted server has no globally-routed IPv6 to auto-discover.
       # The operator declares the /64 (ULA is fine) in provider_config and
-      # we pass it through as the net6 kwarg so LearnNetwork is skipped.
+      # we pass it through as the net6 kwarg; prep skips LearnNetwork for
+      # generic hosts, so ip6 stays NULL.
       if provider_name == HostProvider::GENERIC_PROVIDER_NAME && net6.nil? && provider_config
         declared = Array(provider_config["routed_networks"]).find { |n| n["cidr"].include?(":") }
         net6 = declared["cidr"] if declared
@@ -29,7 +36,7 @@ class Prog::Vm::HostNexus < Prog::Base
       # A lower virtualization tier (docs/byoh/NO_KVM.md) only for BYOH
       # hosts in a location that offers it; such a host gets its tier's
       # family, which keeps its VMs apart from KVM ones.
-      host_args = {location_id:, family:, net6:, ndp_needed:, ipv6_mode:}
+      host_args = {location_id:, family:, net6:, ndp_needed:, ipv6_disabled:, ipv6_mode:}
       if ByohVirtTiers.lower?(virt_tier)
         ByohVirtTiers.fetch(virt_tier)
         raise "A host of virt tier #{virt_tier} must be a generic provider host in a BYOH location" unless provider_name == HostProvider::GENERIC_PROVIDER_NAME && location.byoh?
@@ -70,7 +77,6 @@ class Prog::Vm::HostNexus < Prog::Base
         pinned_host_keys = ByohOperatorSsh::HostKey.lines(pinned_host_keys)
       end
 
-      id = VmHost.generate_uuid
       # Preloading raw_private_key_1 at creation time is the supported path
       # for BYOH hosts: the operator installs the matching public key on the
       # host out-of-band, the CLI passes the private key here, and
@@ -87,7 +93,7 @@ class Prog::Vm::HostNexus < Prog::Base
           lockdown: pvm_facts["lockdown"], meltdown: pvm_facts["meltdown"], host_deb_sha256: pvm_facts["host_deb_sha256"])
       end
 
-      if [HostProvider::HETZNER_PROVIDER_NAME, *HostProvider::LEASEWEB_PROVIDER_NAMES, HostProvider::GENERIC_PROVIDER_NAME].include?(provider_name)
+      if provider_name
         effective_server_identifier = server_identifier
         if provider_name == HostProvider::GENERIC_PROVIDER_NAME
           effective_server_identifier ||= "byoh-#{id}"
@@ -100,15 +106,14 @@ class Prog::Vm::HostNexus < Prog::Base
         end
       end
 
-      if [HostProvider::HETZNER_PROVIDER_NAME, *HostProvider::LEASEWEB_PROVIDER_NAMES].include?(provider_name)
-        vmh.create_addresses
-        vmh.set_data_center
-        vmh.create_inventory
+      if HostProvider::API_PROVIDER_NAMES.include?(provider_name)
+        # Renaming here fails the assemble for an unknown server identifier.
         # Avoid overriding custom server names for development hosts.
-        vmh.set_server_name unless Config.development?
+        vmh.set_server_name if set_server_name && !Config.development?
       elsif provider_name == HostProvider::GENERIC_PROVIDER_NAME
-        # Same pattern as Hetzner: GenericApis#pull_ips returns the declared
-        # routed v4 blocks (auto-prepended with the management /32), and
+        # Same pattern as Hetzner, but without a remote API, so it stays in
+        # the transaction: GenericApis#pull_ips returns the declared routed
+        # v4 blocks (auto-prepended with the management /32), and
         # create_addresses turns them into Address + ipv4_address rows that
         # the allocator can assign to VMs.
         vmh.create_addresses
@@ -117,16 +122,34 @@ class Prog::Vm::HostNexus < Prog::Base
         AssignedHostAddress.create(ip: sshable_hostname, address_id: id, host_id: id)
       end
 
+      # For providers without an API to pull the IPv4 subnets routed to the host.
+      ipv4_subnets.each do |cidr|
+        Address.create(cidr:, routed_to_host_id: id).populate_ipv4_addresses
+      end
+
       frame = {"vhost_block_backend_version" => vhost_block_backend_version, "default_boot_images" => default_boot_images, "install_os" => install_os}
+      frame["custom_kernel_version"] = custom_kernel_version if custom_kernel_version
       frame["pin_host_keys"] = true if pinned_host_keys
-      Strand.create_with_id(id,
-        prog: "Vm::HostNexus",
-        label: "start",
-        stack: [frame])
+      Strand.create_with_id(vmh, prog: "Vm::HostNexus", label: "start", stack: [frame])
     end
   end
 
   label def start
+    hop_create_addresses if vm_host.provider_api?
+    hop_install_host_os if install_os
+
+    hop_setup_ssh_keys
+  end
+
+  label def create_addresses
+    register_deadline("setup_ssh_keys", 10 * 60, message: "create addresses and pull server info")
+    vm_host.create_addresses
+    hop_pull_server_info
+  end
+
+  label def pull_server_info
+    vm_host.set_data_center
+    vm_host.create_inventory unless vm_host.inventory
     hop_install_host_os if install_os
 
     hop_setup_ssh_keys
@@ -135,10 +158,13 @@ class Prog::Vm::HostNexus < Prog::Base
   label def install_host_os
     hop_setup_ssh_keys unless vm_host.provider_name == HostProvider::HETZNER_PROVIDER_NAME
 
-    register_deadline("setup_ssh_keys", 2 * 60 * 60)
-    hop_setup_ssh_keys if retval&.dig("msg") == "operating system installed"
-
-    push Prog::Hetzner::InstallOs
+    register_deadline("setup_ssh_keys", 2 * 60 * 60, allow_extension: true, message: "finish installing operating system")
+    new_frame = if install_os.is_a?(String)
+      {"os_image_filename" => install_os}
+    else
+      {}
+    end
+    hop_push(:setup_ssh_keys, Prog::Hetzner::InstallOs, new_frame:)
   end
 
   label def setup_ssh_keys
@@ -162,29 +188,25 @@ class Prog::Vm::HostNexus < Prog::Base
   end
 
   label def bootstrap_rhizome
-    register_deadline("download_boot_images", 10 * 60)
-    hop_check_ip_reachability if retval&.dig("msg") == "rhizome user bootstrapped and source installed"
-
+    register_deadline("download_boot_images", 10 * 60, message: "finish setup")
     bootstrap_frame = {"target_folder" => "host"}
     bootstrap_frame["pin_host_keys"] = true if frame["pin_host_keys"]
-    push Prog::BootstrapRhizome, bootstrap_frame
+    hop_push :check_ip_reachability, Prog::BootstrapRhizome, new_frame: bootstrap_frame
   end
 
   label def check_ip_reachability
-    hop_prep if retval&.dig("msg") == "all ip addresses are reachable"
-
     # A BYOH host's pool must never be configured on the host (NETWORKING.md
     # contract C5), which the check does to test it, and the management
     # address may sit behind NAT or a firewall that drops ICMP. PrepHost's
     # downloads prove outbound reachability instead.
     hop_prep if vm_host.provider_name == HostProvider::GENERIC_PROVIDER_NAME
 
-    push Prog::CheckIpReachability
+    hop_push :prep, Prog::CheckIpReachability
   end
 
   label def prep
     bud Prog::Vm::PrepHost
-    bud Prog::LearnNetwork unless vm_host.net6
+    bud Prog::LearnNetwork unless vm_host.provider_name == HostProvider::GENERIC_PROVIDER_NAME
     bud Prog::LearnMemory
     bud Prog::LearnOs
     bud Prog::LearnCpu
@@ -192,16 +214,18 @@ class Prog::Vm::HostNexus < Prog::Base
     bud Prog::LearnPci
     bud Prog::InstallDnsmasq
     bud Prog::SetupSysstat
+    bud Prog::SetupStorageTrim
     bud Prog::SetupNftables
     bud Prog::SetupByohEgressNat if vm_host.byoh?
     bud Prog::LearnVirt if vm_host.byoh?
     bud Prog::SetupNdpProxy if vm_host.ndp_needed
     bud Prog::SetupNodeExporter
+    bud Prog::SetupCsumGuard, {"enable" => true}
     hop_wait_prep
   end
 
   def os_supports_slices?(os_version)
-    os_version == "ubuntu-24.04"
+    os_version != "ubuntu-22.04"
   end
 
   label def wait_prep
@@ -220,6 +244,7 @@ class Prog::Vm::HostNexus < Prog::Base
         total_cores = st.exitval.fetch("total_cores")
         total_cpus = st.exitval.fetch("total_cpus")
         cpu_numa_nodes = st.exitval.fetch("cpu_numa_nodes")
+        cpu_cores = st.exitval.fetch("cpu_cores")
         kwargs = {
           arch:,
           total_sockets: st.exitval.fetch("total_sockets"),
@@ -237,18 +262,16 @@ class Prog::Vm::HostNexus < Prog::Base
         # (docs/byoh/EMULATED_HOSTS.md section 6.4).
         reserved_cores = ByohVirtTiers.lower?(vm_host.virt_tier) ? 1 : 0
         # LearnCpu reports the online CPU numbers of a BYOH host, which can
-        # have gaps; cpu_numa_nodes is aligned with them by position.
+        # have gaps; cpu_numa_nodes and cpu_cores are aligned with them by
+        # position.
         cpu_numbers = st.exitval["cpu_numbers"] || (0..total_cpus - 1).to_a
         fail "LearnCpu reported #{cpu_numbers.size} cpu numbers for #{total_cpus} cpus" unless cpu_numbers.size == total_cpus
-        cpu_numbers.each_with_index do |cpu, index|
-          VmHostCpu.create(
-            vm_host_id: vm_host.id,
-            cpu_number: cpu,
-            io: index < io_cpu_count,
-            numa_node: cpu_numa_nodes[index],
-          )
+        io_cores = io_cpu_count * total_cores / total_cpus
+        cpu_rows = cpu_numbers.each_with_index.map do |cpu, index|
+          [vm_host.id, cpu, cpu_cores[index] < io_cores, cpu_numa_nodes[index], cpu_cores[index]]
         end
-        vm_host.update(used_cores: io_cpu_count * total_cores / total_cpus + reserved_cores)
+        VmHostCpu.import([:vm_host_id, :cpu_number, :io, :numa_node, :core_number], cpu_rows)
+        vm_host.update(used_cores: io_cores + reserved_cores)
       end
     end
 
@@ -280,22 +303,20 @@ class Prog::Vm::HostNexus < Prog::Base
   end
 
   label def setup_hugepages
-    hop_setup_storage_backend if retval&.dig("msg") == "hugepages installed"
-
-    push Prog::SetupHugepages
+    hop_push :setup_storage_backend, Prog::SetupHugepages
   end
 
   label def setup_storage_backend
-    hop_download_boot_images if retval&.dig("msg") == "VhostBlockBackend was setup"
+    Prog::Storage::SetupVhostBlockBackend.assemble(vm_host.id, vhost_block_backend_version, parent_id: strand.id)
+    hop_wait_storage_backend
+  end
 
-    push Prog::Storage::SetupVhostBlockBackend, {
-      "version" => vhost_block_backend_version,
-      "allocation_weight" => 100,
-    }
+  label def wait_storage_backend
+    reap(:download_boot_images)
   end
 
   label def download_boot_images
-    register_deadline("prep_reboot", 4 * 60 * 60)
+    register_deadline("prep_reboot", 4 * 60 * 60, message: "finish downloading boot images")
     default_boot_images.each { |image_name|
       bud Prog::DownloadBootImage, {
         "image_name" => image_name,
@@ -344,7 +365,7 @@ class Prog::Vm::HostNexus < Prog::Base
 
   label def prep_reboot
     arm_pvm_boot if pvm_managed? && !pvm_uninstall_set?
-    register_deadline("wait", 15 * 60)
+    register_deadline("wait", 15 * 60, message: "finish rebooting")
     boot_id = get_boot_id
     vm_host.update(last_boot_id: boot_id)
 
@@ -377,7 +398,7 @@ class Prog::Vm::HostNexus < Prog::Base
   end
 
   label def prep_hardware_reset
-    register_deadline("wait", 20 * 60)
+    register_deadline("wait", 20 * 60, message: "finish hardware reset")
     vm_host.active_vms_dataset.update(display_state: "rebooting")
     decr_hardware_reset
     hop_hardware_reset
@@ -578,6 +599,7 @@ TIMER
 
     sshable.cmd("sudo systemctl daemon-reload")
     sshable.cmd("sudo systemctl enable --now vmhost-metrics.timer")
+    sshable.cmd("sudo host/bin/setup-nvme-write-metrics")
 
     hop_wait
   end
@@ -588,6 +610,7 @@ TIMER
     case sshable.d_check("apply_patches")
     when "Succeeded"
       sshable.d_clean("apply_patches")
+      delete_from_stack("custom_kernel_version") if custom_kernel_version == false
       if pvm_host?
         record_pvm_patch_kernels("after")
         hop_install_pvm_host_kernel if pvm_row&.state == "install_pending"
@@ -595,7 +618,19 @@ TIMER
       hop_prep_reboot
     when "Failed", "NotStarted"
       record_pvm_patch_kernels("before") if pvm_host?
-      sshable.d_run("apply_patches", "sudo", "bash", "-c", "apt update && apt full-upgrade -y")
+      if custom_kernel_version == false
+        sshable.d_run("apply_patches", "sudo", "host/bin/remove-custom-kernel")
+      elsif custom_kernel_version
+        unless (sha256 = CUSTOM_KERNELS[[vm_host.os_version, vm_host.arch, custom_kernel_version]])
+          fail "No custom kernel #{custom_kernel_version} for #{vm_host.os_version} #{vm_host.arch}"
+        end
+
+        key = self.class.custom_kernel_key(vm_host.os_version, vm_host.arch, custom_kernel_version)
+        url = Prog::DownloadBootImage.r2_signed_url(key)
+        sshable.d_run("apply_patches", "sudo", "host/bin/apply-patches", stdin: JSON.generate({url:, version: custom_kernel_version, sha256:}))
+      else
+        sshable.d_run("apply_patches", "sudo", "bash", "-c", "apt update && apt full-upgrade -y")
+      end
     end
 
     nap 60
@@ -1134,6 +1169,25 @@ TIMER
       hop_configure_metrics
     end
 
+    when_configure_storage_trim_set? do
+      decr_configure_storage_trim
+      hop_configure_storage_trim
+    end
+
+    when_enable_csum_guard_set? do
+      hop_enable_csum_guard
+    end
+
+    # Checked after enable, so a host with both set ends up without the
+    # guard.
+    when_disable_csum_guard_set? do
+      hop_disable_csum_guard
+    end
+
+    when_upgrade_ubiblk_set? do
+      hop_upgrade_ubiblk
+    end
+
     when_patch_set? do
       unless vm_host.allocation_state == "draining"
         vm_host.update(allocation_state: "draining")
@@ -1147,7 +1201,7 @@ TIMER
           delete_from_stack("accepting_before_patch")
         end
         decr_patch
-        register_deadline("prep_reboot", 10 * 60)
+        register_deadline("prep_reboot", 10 * 60, message: "finish patching")
         hop_patch
       end
 
@@ -1186,16 +1240,60 @@ TIMER
     nil
   end
 
+  label def configure_storage_trim
+    hop_push :wait, Prog::SetupStorageTrim
+  end
+
+  # Decremented even when the setup paged, so a rollout moves past a
+  # failing host.
+  label def enable_csum_guard
+    if retval
+      decr_enable_csum_guard
+      hop_wait
+    end
+
+    push Prog::SetupCsumGuard, {"enable" => true}
+  end
+
+  label def disable_csum_guard
+    if retval
+      decr_disable_csum_guard
+      hop_wait
+    end
+
+    push Prog::SetupCsumGuard, {"enable" => false}
+  end
+
+  label def upgrade_ubiblk
+    decr_upgrade_ubiblk
+    version = Config.vhost_block_backend_version
+    if vm_host.vhost_block_backends.any? { it.version == version }
+      Clog.emit("Skipping ubiblk upgrade, version already installed", ubiblk_upgrade_skipped: {vm_host_ubid: vm_host.ubid, version:})
+      hop_wait
+    end
+
+    register_deadline("wait", 15 * 60, message: "finish upgrading ubiblk")
+    Prog::Storage::SetupVhostBlockBackend.assemble(vm_host.id, version, parent_id: strand.id)
+    hop_wait_upgrade_ubiblk
+  end
+
+  label def wait_upgrade_ubiblk
+    reap(:wait)
+  end
+
   label def unavailable
     hardware_reset_and_reboot_checks
 
     if available?
       decr_checkup
       check_boot_id
+      # NICs that left a rekey pass while the host was down
+      nic_ids = Nic.where(vm_id: vm_host.vms_dataset.select(:id)).select(:id)
+      Nic.incr_repopulate(Semaphore.where(strand_id: nic_ids, name: "rekey_skipped").select(:strand_id))
       hop_wait
     end
 
-    register_deadline("wait", 90)
+    register_deadline("wait", 90, message: "become available")
     nap 30
   end
 
@@ -1213,7 +1311,7 @@ TIMER
     end
 
     # Resolve host-keyed pages so they don't orphan after the host is gone.
-    %w[VmHostDnsEgressIpv4 VmHostDnsEgressIpv6].each do |tag|
+    %w[VmHostDnsEgressIpv4 VmHostDnsEgressIpv6 VmHostKernelTainted].each do |tag|
       Page.from_tag_parts(tag, vm_host.id)&.incr_resolve
     end
     # A BYOH host's own pages (ByohPvm*, ByohVirtTier, ByohKernelReboot,
@@ -1265,5 +1363,24 @@ TIMER
     vm_host.perform_health_checks(session, test_file_suffix: "respirate")
   rescue
     false
+  end
+
+  def self.custom_kernel_key(os_version, arch, version)
+    "kernel-#{os_version}-#{arch}-#{version.tr("+", "-")}.tar.gz"
+  end
+
+  # The version is in the bottom frame, because a child prog can be on top.
+  def self.set_custom_kernel_version(vm_host_ids, version)
+    Strand.where(id: vm_host_ids, prog: "Vm::HostNexus")
+      .update(stack: Sequel.pg_jsonb_op(:stack).set(["-1", "custom_kernel_version"], Sequel.pg_jsonb_wrap(version)))
+  end
+
+  def self.custom_kernel_version(vm_host_id)
+    Strand.with_pk!(vm_host_id).stack.last["custom_kernel_version"]
+  end
+
+  def self.custom_kernel_strands(version)
+    Strand.where(prog: "Vm::HostNexus")
+      .where(Sequel.pg_jsonb_op(:stack).get(-1).get_text("custom_kernel_version") => version.to_s)
   end
 end

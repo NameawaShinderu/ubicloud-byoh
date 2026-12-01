@@ -20,7 +20,7 @@ class Prog::Kubernetes::BuildNodeImage < Prog::Base
       name = "kubernetes-#{kubernetes_version.tr(".", "_")}"
       machine_image = MachineImage.first(project_id: image_project.id, location_id:, name:) ||
         MachineImage.create(project_id: image_project.id, location_id:, name:, arch: "x64")
-      vm_id = Prog::Vm::Nexus.assemble_with_sshable(Config.kubernetes_service_project_id, sshable_unix_user: "ubi", location_id:, size: "standard-2", storage_volumes: [{encrypted: true, size_gib: 10}], boot_image: "ubuntu-noble", enable_ip4: true).id
+      vm_id = Prog::Vm::Nexus.assemble_with_sshable(Config.kubernetes_service_project_id, sshable_unix_user: "ubi", location_id:, size: "standard-2", storage_volumes: [{encrypted: true, size_gib: 10}], boot_image: "ubuntu-resolute", enable_ip4: true).id
 
       Strand.create(prog: "Kubernetes::BuildNodeImage", label: "wait_vm", stack: [{
         "kubernetes_version" => kubernetes_version,
@@ -48,7 +48,7 @@ class Prog::Kubernetes::BuildNodeImage < Prog::Base
   end
 
   label def build
-    register_deadline("sanitize", 15 * 60)
+    register_deadline("sanitize", 15 * 60, message: "finish building node image")
 
     case (state = vm.sshable.d_check(BUILD_UNIT))
     when "Succeeded"
@@ -80,7 +80,7 @@ class Prog::Kubernetes::BuildNodeImage < Prog::Base
   end
 
   label def sanitize
-    vm.sshable.cmd("kubernetes/bin/sanitize-node-image")
+    vm.sshable.cmd("sudo kubernetes/bin/sanitize-node-image")
     vm.incr_stop
     hop_wait_stopped
   end
@@ -101,14 +101,14 @@ class Prog::Kubernetes::BuildNodeImage < Prog::Base
       skip_verification ? hop_promote : hop_verify
     when "failed"
       trigger_page("capture failed")
-      hop_failed
+      nap_hop(60 * 60, :failed)
     else
       nap 15
     end
   end
 
   label def verify
-    register_deadline("promote", 30 * 60)
+    register_deadline("promote", 30 * 60, message: "finish verifying node image")
 
     cluster_name = "verify-#{MachineImageVersion[machine_image_version_id].ubid}"
     cluster = Prog::Kubernetes::KubernetesClusterNexus.assemble(name: cluster_name, project_id: Config.kubernetes_service_project_id, location_id:, version: kubernetes_version, cp_node_count: 3, machine_image_version_id:).subject

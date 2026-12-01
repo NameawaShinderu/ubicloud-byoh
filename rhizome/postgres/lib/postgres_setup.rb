@@ -34,8 +34,10 @@ class PostgresSetup
       total_mem_kb = File.read("/proc/meminfo").match(/MemTotal:\s+(\d+)/)[1].to_i
       # hugepage_percent of memory is reserved for hugepages, which do not count
       # towards the commit limit, so only the remainder is available for overcommit.
+      # Take the looser of an 80% factor (+ 2 GiB floor) or a 4 GiB + 2% of
+      # total memory margin, so large VMs don't reserve an outsized margin.
       non_hugepage_mem_kb = total_mem_kb * (100 - hugepage_percent) / 100.0
-      overcommit_kbytes = (non_hugepage_mem_kb * 0.8 + 2 * 1048576).round
+      overcommit_kbytes = [non_hugepage_mem_kb * 0.8 + 2 * 1048576, non_hugepage_mem_kb - (4 * 1048576 + total_mem_kb * 0.02)].max.round
       safe_write_to_file("/etc/sysctl.d/99-overcommit.conf", "vm.overcommit_memory=2\nvm.overcommit_kbytes=#{overcommit_kbytes}\n")
     else
       r "sudo rm -f /etc/sysctl.d/99-overcommit.conf"
@@ -114,6 +116,19 @@ class PostgresSetup
     r "systemctl", "daemon-reload" if changed
   end
 
+  NEEDRESTART_CONF_PATH = "/etc/needrestart/conf.d/82-clover-postgres.conf"
+
+  NEEDRESTART_CONF = <<~'CONF'
+    $nrconf{override_rc}{qr(^postgresql@.+\.service$)} = 0;
+    $nrconf{override_rc}{qr(^pgbouncer@.+\.service$)} = 0;
+  CONF
+
+  def configure_needrestart
+    return if File.exist?(NEEDRESTART_CONF_PATH) && File.read(NEEDRESTART_CONF_PATH) == NEEDRESTART_CONF
+    r "mkdir", "-p", File.dirname(NEEDRESTART_CONF_PATH)
+    safe_write_to_file(NEEDRESTART_CONF_PATH, NEEDRESTART_CONF)
+  end
+
   def configure_service_slice
     safe_write_to_file("/etc/systemd/system/system-go_services.slice", <<~SLICE)
       [Slice]
@@ -124,8 +139,13 @@ class PostgresSetup
       r "mkdir", "-p", "/etc/systemd/system/#{svc}.service.d"
       path = "/etc/systemd/system/#{svc}.service.d/override.conf"
       override = <<~OVERRIDE
+        [Unit]
+        StartLimitIntervalSec=0
+
         [Service]
         Slice=system-go_services.slice
+        Restart=always
+        RestartSec=5
         Environment=GOMEMLIMIT=#{gomemlimit}
       OVERRIDE
       override += POSTGRES_EXPORTER_ENVIRONMENT if svc == "postgres_exporter"
