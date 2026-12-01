@@ -421,6 +421,25 @@ RSpec.describe ByohHostPreflight do
         expect(status(evaluate(parse({}, "netplan" => "network:\n  ethernets: [1]\n")), "PF17-netplan")).to eq "pass"
         expect(check(evaluate(parse({}, "netplan" => "network: [")), "PF17-netplan")).to have_attributes(status: "info", detail: "the cloud-init netplan is not valid YAML")
       end
+
+      it "refuses a multipath default route whose uplinks the cloud-init netplan selects by name" do
+        routes = [{"dst" => "default", "prefsrc" => "10.0.0.5", "nexthops" => [{"gateway" => "10.0.0.1", "dev" => "eth0"}, {"gateway" => "10.1.0.1", "dev" => "eth1"}, "junk", {"gateway" => "10.0.0.2", "dev" => "eth0"}]}]
+        multipath = ->(netplan) { check(evaluate(parse({}, "ip_route" => routes, "netplan" => netplan), uplink_ip: "10.0.0.5"), "PF17-multipath") }
+        expect(multipath.call("network:\n  ethernets:\n    eth1: {dhcp4: true}\n    eth0: {match: {macaddress: '00:11:22:33:44:55'}}\n")).to have_attributes(status: "fail",
+          detail: "the default route is multipath over eth0, eth1, and the cloud-init netplan selects eth1 by name, which host prep refuses",
+          fix: "select each uplink with match: macaddress in the netplan, or give the host a single-path default route")
+        warning = "the default route is multipath over eth0, eth1; host prep fails if a netplan file selects one of them by name"
+        ["", "network: [", "- 1\n", "network: 1\n", "network:\n  ethernets: [1]\n", "network:\n  ethernets:\n    eth0: 1\n"].each do |netplan|
+          expect(multipath.call(netplan)).to have_attributes(status: "warn", detail: warning)
+        end
+      end
+
+      it "has no multipath check for a default route over one device" do
+        routes = [{"dst" => "default", "prefsrc" => "10.0.0.5", "nexthops" => [{"gateway" => "10.0.0.1", "dev" => "eth0"}, {"gateway" => "10.0.0.2", "dev" => "eth0"}]}]
+        expect(check(evaluate(parse({}, "ip_route" => routes), uplink_ip: "10.0.0.5"), "PF17-multipath")).to be_nil
+        expect(check(evaluate(parse({}, "ip_route" => nil)), "PF17-multipath")).to be_nil
+        expect(check(evaluate, "PF17-multipath")).to be_nil
+      end
     end
 
     describe "PF20" do

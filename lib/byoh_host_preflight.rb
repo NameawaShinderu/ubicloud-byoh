@@ -407,6 +407,7 @@ class ByohHostPreflight
 
     pool_check(pools, main_ip:, gateway: @gateway, local_ips:, location:)
     netplan_check(route)
+    multipath_check(route)
   end
 
   def pool_check(pools, main_ip:, gateway:, local_ips:, location:)
@@ -458,6 +459,29 @@ class ByohHostPreflight
       add("PF17-netplan", "warn", "the cloud-init netplan gives #{route["dev"]} #{count} IPv4 addresses; pool addresses there are configured on the host at boot (contract C5)", "stop cloud-init or the cloud agent from configuring pool addresses on the uplink; see docs/byoh/TROUBLESHOOTING.md section 4")
     else
       add("PF17-netplan", "pass", "the cloud-init netplan gives #{route["dev"]} at most one IPv4 address")
+    end
+  end
+
+  # PrepHost pins the uplink to its permanent MAC (UplinkMacPin) and
+  # refuses a multipath default route whose uplinks netplan selects by
+  # name, as it can pin only one of them. Only the cloud-init netplan is
+  # read here, so without a name there it is a warning.
+  def multipath_check(route)
+    devs = (route && Array(route["nexthops"]).filter_map { it["dev"] if it.is_a?(Hash) }.uniq) || []
+    return if devs.size < 2
+
+    ethernets = begin
+      doc = YAML.safe_load(@facts["netplan"])
+      doc.dig("network", "ethernets") if doc.is_a?(Hash) && doc["network"].is_a?(Hash)
+    rescue Psych::Exception
+      nil
+    end
+    named = devs.select { |dev| ethernets.is_a?(Hash) && ethernets[dev].is_a?(Hash) && !ethernets[dev].key?("match") }
+    fix = "select each uplink with match: macaddress in the netplan, or give the host a single-path default route"
+    if named.empty?
+      add("PF17-multipath", "warn", "the default route is multipath over #{devs.join(", ")}; host prep fails if a netplan file selects one of them by name", fix)
+    else
+      add("PF17-multipath", "fail", "the default route is multipath over #{devs.join(", ")}, and the cloud-init netplan selects #{named.join(", ")} by name, which host prep refuses", fix)
     end
   end
 
