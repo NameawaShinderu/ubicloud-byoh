@@ -86,6 +86,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -183,6 +184,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -280,6 +282,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -377,6 +380,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -474,6 +478,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -571,6 +576,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -668,6 +674,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -765,6 +772,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -862,6 +870,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -959,6 +968,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -1056,6 +1066,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -1153,6 +1164,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -1250,6 +1262,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -1347,6 +1360,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -1444,6 +1458,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -1541,6 +1556,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -1638,6 +1654,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -1735,6 +1752,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -1832,6 +1850,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -1929,6 +1948,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -2026,6 +2046,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -2123,6 +2144,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -2220,6 +2242,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -2317,6 +2340,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -2414,6 +2438,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -2511,6 +2536,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -2608,6 +2634,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -2705,6 +2732,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -2802,6 +2830,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -2899,6 +2928,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -2996,6 +3026,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -3093,6 +3124,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -3104,7 +3136,7 @@
     }
   },
   {
-    "size": "c4a-standard-4",
+    "size": "c4a-standard-lssd-4",
     "arch": "arm64",
     "location": "gcp-us-central1",
     "vm": {
@@ -3113,11 +3145,11 @@
       "unix_user": "ubi",
       "public_key": "ssh-ed25519 AAAAgolden",
       "display_state": "creating",
-      "name": "golden-c4a-standard-arm64",
+      "name": "golden-c4a-standard-lssd-arm64",
       "boot_image": "ubuntu-noble",
       "local_vetho_ip": null,
       "ip4_enabled": false,
-      "family": "c4a-standard",
+      "family": "c4a-standard-lssd",
       "cores": 0,
       "pool_id": null,
       "arch": "arm64",
@@ -3134,7 +3166,7 @@
     },
     "nics": [
       {
-        "name": "golden-c4a-standard-arm64-nic",
+        "name": "golden-c4a-standard-lssd-arm64-nic",
         "state": "active",
         "vm_id": "<uuid>"
       }
@@ -3190,6 +3222,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -3201,7 +3234,7 @@
     }
   },
   {
-    "size": "c4a-highmem-4",
+    "size": "c4a-highmem-lssd-4",
     "arch": "arm64",
     "location": "gcp-us-central1",
     "vm": {
@@ -3210,11 +3243,11 @@
       "unix_user": "ubi",
       "public_key": "ssh-ed25519 AAAAgolden",
       "display_state": "creating",
-      "name": "golden-c4a-highmem-arm64",
+      "name": "golden-c4a-highmem-lssd-arm64",
       "boot_image": "ubuntu-noble",
       "local_vetho_ip": null,
       "ip4_enabled": false,
-      "family": "c4a-highmem",
+      "family": "c4a-highmem-lssd",
       "cores": 0,
       "pool_id": null,
       "arch": "arm64",
@@ -3231,7 +3264,7 @@
     },
     "nics": [
       {
-        "name": "golden-c4a-highmem-arm64-nic",
+        "name": "golden-c4a-highmem-lssd-arm64-nic",
         "state": "active",
         "vm_id": "<uuid>"
       }
@@ -3287,6 +3320,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -3298,7 +3332,7 @@
     }
   },
   {
-    "size": "c4-standard-4",
+    "size": "c4-standard-lssd-4",
     "arch": "x64",
     "location": "gcp-us-central1",
     "vm": {
@@ -3307,11 +3341,11 @@
       "unix_user": "ubi",
       "public_key": "ssh-ed25519 AAAAgolden",
       "display_state": "creating",
-      "name": "golden-c4-standard-x64",
+      "name": "golden-c4-standard-lssd-x64",
       "boot_image": "ubuntu-noble",
       "local_vetho_ip": null,
       "ip4_enabled": false,
-      "family": "c4-standard",
+      "family": "c4-standard-lssd",
       "cores": 0,
       "pool_id": null,
       "arch": "x64",
@@ -3328,7 +3362,7 @@
     },
     "nics": [
       {
-        "name": "golden-c4-standard-x64-nic",
+        "name": "golden-c4-standard-lssd-x64-nic",
         "state": "active",
         "vm_id": "<uuid>"
       }
@@ -3384,6 +3418,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -3395,7 +3430,7 @@
     }
   },
   {
-    "size": "c4-highmem-4",
+    "size": "c4-highmem-lssd-4",
     "arch": "x64",
     "location": "gcp-us-central1",
     "vm": {
@@ -3404,11 +3439,11 @@
       "unix_user": "ubi",
       "public_key": "ssh-ed25519 AAAAgolden",
       "display_state": "creating",
-      "name": "golden-c4-highmem-x64",
+      "name": "golden-c4-highmem-lssd-x64",
       "boot_image": "ubuntu-noble",
       "local_vetho_ip": null,
       "ip4_enabled": false,
-      "family": "c4-highmem",
+      "family": "c4-highmem-lssd",
       "cores": 0,
       "pool_id": null,
       "arch": "x64",
@@ -3425,7 +3460,7 @@
     },
     "nics": [
       {
-        "name": "golden-c4-highmem-x64-nic",
+        "name": "golden-c4-highmem-lssd-x64-nic",
         "state": "active",
         "vm_id": "<uuid>"
       }
@@ -3481,6 +3516,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -3492,7 +3528,7 @@
     }
   },
   {
-    "size": "c4d-standard-8",
+    "size": "c4d-standard-lssd-8",
     "arch": "x64",
     "location": "gcp-us-central1",
     "vm": {
@@ -3501,11 +3537,11 @@
       "unix_user": "ubi",
       "public_key": "ssh-ed25519 AAAAgolden",
       "display_state": "creating",
-      "name": "golden-c4d-standard-x64",
+      "name": "golden-c4d-standard-lssd-x64",
       "boot_image": "ubuntu-noble",
       "local_vetho_ip": null,
       "ip4_enabled": false,
-      "family": "c4d-standard",
+      "family": "c4d-standard-lssd",
       "cores": 0,
       "pool_id": null,
       "arch": "x64",
@@ -3522,7 +3558,7 @@
     },
     "nics": [
       {
-        "name": "golden-c4d-standard-x64-nic",
+        "name": "golden-c4d-standard-lssd-x64-nic",
         "state": "active",
         "vm_id": "<uuid>"
       }
@@ -3578,6 +3614,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -3589,7 +3626,7 @@
     }
   },
   {
-    "size": "c4d-highmem-8",
+    "size": "c4d-highmem-lssd-8",
     "arch": "x64",
     "location": "gcp-us-central1",
     "vm": {
@@ -3598,11 +3635,11 @@
       "unix_user": "ubi",
       "public_key": "ssh-ed25519 AAAAgolden",
       "display_state": "creating",
-      "name": "golden-c4d-highmem-x64",
+      "name": "golden-c4d-highmem-lssd-x64",
       "boot_image": "ubuntu-noble",
       "local_vetho_ip": null,
       "ip4_enabled": false,
-      "family": "c4d-highmem",
+      "family": "c4d-highmem-lssd",
       "cores": 0,
       "pool_id": null,
       "arch": "x64",
@@ -3619,7 +3656,7 @@
     },
     "nics": [
       {
-        "name": "golden-c4d-highmem-x64-nic",
+        "name": "golden-c4d-highmem-lssd-x64-nic",
         "state": "active",
         "vm_id": "<uuid>"
       }
@@ -3675,6 +3712,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -3686,7 +3724,7 @@
     }
   },
   {
-    "size": "c3-standard-4",
+    "size": "c3-standard-lssd-4",
     "arch": "x64",
     "location": "gcp-us-central1",
     "vm": {
@@ -3695,11 +3733,11 @@
       "unix_user": "ubi",
       "public_key": "ssh-ed25519 AAAAgolden",
       "display_state": "creating",
-      "name": "golden-c3-standard-x64",
+      "name": "golden-c3-standard-lssd-x64",
       "boot_image": "ubuntu-noble",
       "local_vetho_ip": null,
       "ip4_enabled": false,
-      "family": "c3-standard",
+      "family": "c3-standard-lssd",
       "cores": 0,
       "pool_id": null,
       "arch": "x64",
@@ -3716,7 +3754,7 @@
     },
     "nics": [
       {
-        "name": "golden-c3-standard-x64-nic",
+        "name": "golden-c3-standard-lssd-x64-nic",
         "state": "active",
         "vm_id": "<uuid>"
       }
@@ -3772,6 +3810,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -3783,7 +3822,7 @@
     }
   },
   {
-    "size": "c3d-standard-8",
+    "size": "c3d-standard-lssd-8",
     "arch": "x64",
     "location": "gcp-us-central1",
     "vm": {
@@ -3792,11 +3831,11 @@
       "unix_user": "ubi",
       "public_key": "ssh-ed25519 AAAAgolden",
       "display_state": "creating",
-      "name": "golden-c3d-standard-x64",
+      "name": "golden-c3d-standard-lssd-x64",
       "boot_image": "ubuntu-noble",
       "local_vetho_ip": null,
       "ip4_enabled": false,
-      "family": "c3d-standard",
+      "family": "c3d-standard-lssd",
       "cores": 0,
       "pool_id": null,
       "arch": "x64",
@@ -3813,7 +3852,7 @@
     },
     "nics": [
       {
-        "name": "golden-c3d-standard-x64-nic",
+        "name": "golden-c3d-standard-lssd-x64-nic",
         "state": "active",
         "vm_id": "<uuid>"
       }
@@ -3869,6 +3908,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -3880,7 +3920,7 @@
     }
   },
   {
-    "size": "c3d-highmem-8",
+    "size": "c3d-highmem-lssd-8",
     "arch": "x64",
     "location": "gcp-us-central1",
     "vm": {
@@ -3889,11 +3929,11 @@
       "unix_user": "ubi",
       "public_key": "ssh-ed25519 AAAAgolden",
       "display_state": "creating",
-      "name": "golden-c3d-highmem-x64",
+      "name": "golden-c3d-highmem-lssd-x64",
       "boot_image": "ubuntu-noble",
       "local_vetho_ip": null,
       "ip4_enabled": false,
-      "family": "c3d-highmem",
+      "family": "c3d-highmem-lssd",
       "cores": 0,
       "pool_id": null,
       "arch": "x64",
@@ -3910,7 +3950,7 @@
     },
     "nics": [
       {
-        "name": "golden-c3d-highmem-x64-nic",
+        "name": "golden-c3d-highmem-lssd-x64-nic",
         "state": "active",
         "vm_id": "<uuid>"
       }
@@ -3966,6 +4006,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -3977,7 +4018,7 @@
     }
   },
   {
-    "size": "z3-standardlssd-14",
+    "size": "z3-highmem-standardlssd-14",
     "arch": "x64",
     "location": "gcp-us-central1",
     "vm": {
@@ -3986,11 +4027,11 @@
       "unix_user": "ubi",
       "public_key": "ssh-ed25519 AAAAgolden",
       "display_state": "creating",
-      "name": "golden-z3-standardlssd-x64",
+      "name": "golden-z3-highmem-standardlssd-x64",
       "boot_image": "ubuntu-noble",
       "local_vetho_ip": null,
       "ip4_enabled": false,
-      "family": "z3-standardlssd",
+      "family": "z3-highmem-standardlssd",
       "cores": 0,
       "pool_id": null,
       "arch": "x64",
@@ -4007,7 +4048,7 @@
     },
     "nics": [
       {
-        "name": "golden-z3-standardlssd-x64-nic",
+        "name": "golden-z3-highmem-standardlssd-x64-nic",
         "state": "active",
         "vm_id": "<uuid>"
       }
@@ -4063,6 +4104,7 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],
@@ -4074,7 +4116,7 @@
     }
   },
   {
-    "size": "z3-highlssd-8",
+    "size": "z3-highmem-highlssd-8",
     "arch": "x64",
     "location": "gcp-us-central1",
     "vm": {
@@ -4083,11 +4125,11 @@
       "unix_user": "ubi",
       "public_key": "ssh-ed25519 AAAAgolden",
       "display_state": "creating",
-      "name": "golden-z3-highlssd-x64",
+      "name": "golden-z3-highmem-highlssd-x64",
       "boot_image": "ubuntu-noble",
       "local_vetho_ip": null,
       "ip4_enabled": false,
-      "family": "z3-highlssd",
+      "family": "z3-highmem-highlssd",
       "cores": 0,
       "pool_id": null,
       "arch": "x64",
@@ -4104,7 +4146,7 @@
     },
     "nics": [
       {
-        "name": "golden-z3-highlssd-x64-nic",
+        "name": "golden-z3-highmem-highlssd-x64-nic",
         "state": "active",
         "vm_id": "<uuid>"
       }
@@ -4160,6 +4202,301 @@
           "waiting_strand_id": null,
           "alternative_families": [],
           "exclude_data_centers": [],
+          "nested_virtualization": false,
+          "create_network_interface": true,
+          "distinct_storage_devices": false,
+          "exclude_availability_zones": [],
+          "required_availability_zone": null,
+          "allocated_waiting_strand_id": null,
+          "use_separate_management_nic": false
+        }
+      ]
+    }
+  },
+  {
+    "size": "n2d-standard-2",
+    "arch": "x64",
+    "location": "gcp-us-central1",
+    "vm": {
+      "ephemeral_net6": null,
+      "vm_host_id": null,
+      "unix_user": "ubi",
+      "public_key": "ssh-ed25519 AAAAgolden",
+      "display_state": "creating",
+      "name": "golden-n2d-standard-x64",
+      "boot_image": "ubuntu-noble",
+      "local_vetho_ip": null,
+      "ip4_enabled": false,
+      "family": "n2d-standard",
+      "cores": 0,
+      "pool_id": null,
+      "arch": "x64",
+      "allocated_at": null,
+      "provisioned_at": null,
+      "vcpus": 2,
+      "memory_gib": 8,
+      "vm_host_slice_id": null,
+      "cpu_percent_limit": 200,
+      "cpu_burst_percent_limit": 0,
+      "hypervisor_id": null,
+      "maintenance_window_start_at": null,
+      "ip4_exposure": "internet"
+    },
+    "nics": [
+      {
+        "name": "golden-n2d-standard-x64-nic",
+        "state": "active",
+        "vm_id": "<uuid>"
+      }
+    ],
+    "storage_volumes": [
+      {
+        "boot": true,
+        "size_gib": 750,
+        "disk_index": 0,
+        "spdk_installation_id": null,
+        "use_bdev_ubi": false,
+        "storage_device_id": null,
+        "boot_image_id": null,
+        "max_read_mbytes_per_sec": null,
+        "max_write_mbytes_per_sec": null,
+        "vhost_block_backend_id": null,
+        "vring_workers": null,
+        "machine_image_version_id": null,
+        "track_written": false,
+        "remote_storage_server_id": null,
+        "network_volume_id": null,
+        "encrypted": false
+      }
+    ],
+    "strand": {
+      "prog": "Vm::Gcp::Nexus",
+      "label": "start",
+      "stack": [
+        {
+          "use_eip": true,
+          "gpu_count": 0,
+          "hugepages": true,
+          "ch_version": null,
+          "gpu_device": null,
+          "hypervisor": null,
+          "force_host_id": null,
+          "storage_volumes": [
+            {
+              "boot": true,
+              "size_gib": 750,
+              "encrypted": true,
+              "track_written": true,
+              "vring_workers": null,
+              "max_read_mbytes_per_sec": null,
+              "max_write_mbytes_per_sec": null
+            }
+          ],
+          "swap_size_bytes": null,
+          "unsupported_azs": [],
+          "exclude_host_ids": [],
+          "firmware_version": null,
+          "private_subnet_id": "<uuid>",
+          "waiting_strand_id": null,
+          "alternative_families": [],
+          "exclude_data_centers": [],
+          "nested_virtualization": false,
+          "create_network_interface": true,
+          "distinct_storage_devices": false,
+          "exclude_availability_zones": [],
+          "required_availability_zone": null,
+          "allocated_waiting_strand_id": null,
+          "use_separate_management_nic": false
+        }
+      ]
+    }
+  },
+  {
+    "size": "n2d-highmem-2",
+    "arch": "x64",
+    "location": "gcp-us-central1",
+    "vm": {
+      "ephemeral_net6": null,
+      "vm_host_id": null,
+      "unix_user": "ubi",
+      "public_key": "ssh-ed25519 AAAAgolden",
+      "display_state": "creating",
+      "name": "golden-n2d-highmem-x64",
+      "boot_image": "ubuntu-noble",
+      "local_vetho_ip": null,
+      "ip4_enabled": false,
+      "family": "n2d-highmem",
+      "cores": 0,
+      "pool_id": null,
+      "arch": "x64",
+      "allocated_at": null,
+      "provisioned_at": null,
+      "vcpus": 2,
+      "memory_gib": 16,
+      "vm_host_slice_id": null,
+      "cpu_percent_limit": 200,
+      "cpu_burst_percent_limit": 0,
+      "hypervisor_id": null,
+      "maintenance_window_start_at": null,
+      "ip4_exposure": "internet"
+    },
+    "nics": [
+      {
+        "name": "golden-n2d-highmem-x64-nic",
+        "state": "active",
+        "vm_id": "<uuid>"
+      }
+    ],
+    "storage_volumes": [
+      {
+        "boot": true,
+        "size_gib": 750,
+        "disk_index": 0,
+        "spdk_installation_id": null,
+        "use_bdev_ubi": false,
+        "storage_device_id": null,
+        "boot_image_id": null,
+        "max_read_mbytes_per_sec": null,
+        "max_write_mbytes_per_sec": null,
+        "vhost_block_backend_id": null,
+        "vring_workers": null,
+        "machine_image_version_id": null,
+        "track_written": false,
+        "remote_storage_server_id": null,
+        "network_volume_id": null,
+        "encrypted": false
+      }
+    ],
+    "strand": {
+      "prog": "Vm::Gcp::Nexus",
+      "label": "start",
+      "stack": [
+        {
+          "use_eip": true,
+          "gpu_count": 0,
+          "hugepages": true,
+          "ch_version": null,
+          "gpu_device": null,
+          "hypervisor": null,
+          "force_host_id": null,
+          "storage_volumes": [
+            {
+              "boot": true,
+              "size_gib": 750,
+              "encrypted": true,
+              "track_written": true,
+              "vring_workers": null,
+              "max_read_mbytes_per_sec": null,
+              "max_write_mbytes_per_sec": null
+            }
+          ],
+          "swap_size_bytes": null,
+          "unsupported_azs": [],
+          "exclude_host_ids": [],
+          "firmware_version": null,
+          "private_subnet_id": "<uuid>",
+          "waiting_strand_id": null,
+          "alternative_families": [],
+          "exclude_data_centers": [],
+          "nested_virtualization": false,
+          "create_network_interface": true,
+          "distinct_storage_devices": false,
+          "exclude_availability_zones": [],
+          "required_availability_zone": null,
+          "allocated_waiting_strand_id": null,
+          "use_separate_management_nic": false
+        }
+      ]
+    }
+  },
+  {
+    "size": "n4d-standard-8",
+    "arch": "x64",
+    "location": "gcp-europe-west3",
+    "vm": {
+      "ephemeral_net6": null,
+      "vm_host_id": null,
+      "unix_user": "ubi",
+      "public_key": "ssh-ed25519 AAAAgolden",
+      "display_state": "creating",
+      "name": "golden-n4d-standard-x64",
+      "boot_image": "ubuntu-noble",
+      "local_vetho_ip": null,
+      "ip4_enabled": false,
+      "family": "n4d-standard",
+      "cores": 0,
+      "pool_id": null,
+      "arch": "x64",
+      "allocated_at": null,
+      "provisioned_at": null,
+      "vcpus": 8,
+      "memory_gib": 32,
+      "vm_host_slice_id": null,
+      "cpu_percent_limit": 800,
+      "cpu_burst_percent_limit": 0,
+      "hypervisor_id": null,
+      "maintenance_window_start_at": null,
+      "ip4_exposure": "internet"
+    },
+    "nics": [
+      {
+        "name": "golden-n4d-standard-x64-nic",
+        "state": "active",
+        "vm_id": "<uuid>"
+      }
+    ],
+    "storage_volumes": [
+      {
+        "boot": true,
+        "size_gib": 0,
+        "disk_index": 0,
+        "spdk_installation_id": null,
+        "use_bdev_ubi": false,
+        "storage_device_id": null,
+        "boot_image_id": null,
+        "max_read_mbytes_per_sec": null,
+        "max_write_mbytes_per_sec": null,
+        "vhost_block_backend_id": null,
+        "vring_workers": null,
+        "machine_image_version_id": null,
+        "track_written": false,
+        "remote_storage_server_id": null,
+        "network_volume_id": null,
+        "encrypted": false
+      }
+    ],
+    "strand": {
+      "prog": "Vm::Gcp::Nexus",
+      "label": "start",
+      "stack": [
+        {
+          "use_eip": true,
+          "gpu_count": 0,
+          "hugepages": true,
+          "ch_version": null,
+          "gpu_device": null,
+          "hypervisor": null,
+          "force_host_id": null,
+          "storage_volumes": [
+            {
+              "boot": true,
+              "size_gib": 0,
+              "encrypted": true,
+              "track_written": true,
+              "vring_workers": null,
+              "max_read_mbytes_per_sec": null,
+              "max_write_mbytes_per_sec": null
+            }
+          ],
+          "swap_size_bytes": null,
+          "unsupported_azs": [],
+          "exclude_host_ids": [],
+          "firmware_version": null,
+          "private_subnet_id": "<uuid>",
+          "waiting_strand_id": null,
+          "alternative_families": [],
+          "exclude_data_centers": [],
+          "nested_virtualization": false,
           "create_network_interface": true,
           "distinct_storage_devices": false,
           "exclude_availability_zones": [],

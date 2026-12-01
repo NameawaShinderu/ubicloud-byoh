@@ -29,7 +29,7 @@ ExecStart=qemu-system-x86_64 \
 -device vhost-user-blk-pci,chardev=vhostblk0,num-queues=2,queue-size=64,romfile= \
 -drive if=none,file=/vm/vmtcg001/cloudinit.img,format=raw,readonly=on,id=cidrive \
 -device virtio-blk-pci,drive=cidrive,romfile= \
--netdev tap,id=net0,ifname=nc5bn8tz4r0,script=no,downscript=no,queues=9,vhost=off \
+-netdev tap,id=net0,ifname=nc5bn8tz4r0,script=no,downscript=no,queues=4,vhost=off \
 -device virtio-net-pci,mac=52:54:00:12:34:56,netdev=net0,mq=on,romfile= \
 -device virtio-rng-pci \
 -serial file:/vm/vmtcg001/serial.log \

@@ -63,10 +63,10 @@ RSpec.describe VmSetup do
     expect(writes[service]).to eq fixture("tcg_unit_hugepages.service", writes[service])
   end
 
-  it "writes the TCG unit for 4 vCPUs with 9 network queues" do
+  it "writes the TCG unit for 4 vCPUs with 4 network queue pairs" do
     writes = install(new_setup(hugepages: false), 4, "1:4:1:1", 4, [ubiblk_volume], nics, [], "standard.slice", 400, "ubuntu-noble")
     expect(writes[service]).to eq fixture("tcg_unit_4vcpu.service", writes[service])
-    expect(writes[service]).to include("queues=9,vhost=off")
+    expect(writes[service]).to include("queues=4,vhost=off")
   end
 
   it "never asks KVM for anything" do

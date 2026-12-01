@@ -5,7 +5,7 @@ require_relative "../golden_fixture"
 
 # Freezes what the allocator does for VMs on KVM hosts: the candidate
 # hosts and their scores, the query it logs, the host it picks and what it
-# books there. Host ids are random, so they are replaced by labels; the
+# books there. Host and project ids are random, so they are replaced by labels; the
 # VM's random IPv6 network and veth address are left out.
 RSpec.describe Scheduling::Allocator do
   let(:project) {
@@ -28,7 +28,8 @@ RSpec.describe Scheduling::Allocator do
   end
 
   before do
-    @labels = {}
+    # The owner filter names the project, whose id is random.
+    @labels = {project.id => "project"}
     golden_host("a")
     golden_host("b", accepts_slices: false, used_cores: 5)
     golden_host("c", allocation_state: "draining")
@@ -53,7 +54,7 @@ RSpec.describe Scheduling::Allocator do
     allow(Clog).to receive(:emit) { |msg, data| logs << [msg, data] }
     vm.create_storage_volumes(vol.map { it.transform_keys(&:to_sym) })
     request_candidates = nil
-    expect(Scheduling::Allocator::Allocation).to receive(:best_allocation).and_wrap_original { |m, request|
+    expect(Scheduling::Allocator::Allocation).to receive(:ranked_allocations).and_wrap_original { |m, request|
       request_candidates = Scheduling::Allocator::Allocation.candidate_hosts(request).sort_by { @labels.fetch(it[:vm_host_id]) }.map { |c|
         al = Scheduling::Allocator::Allocation.new(c, request)
         {"candidate" => c, "valid" => al.is_valid, "score" => al.score}

@@ -22,6 +22,7 @@ RSpec.describe Prog::Vm::Nexus do
       Location.create(name: "eu-central-1", provider: "aws", display_name: "aws-eu-central-1", ui_name: "AWS EU Central 1", visible: true).tap {
         LocationAz.create(location_id: it.id, zone_id: "euc1-az1", az: "a")
       },
+      Location.create(name: "gcp-europe-west3", provider: "gcp", display_name: "gcp-europe-west3", ui_name: "GCP Europe West 3", visible: true),
     ]
   }
 
