@@ -168,7 +168,7 @@ module ByohVirtLadder
   # output is not a report this version understands.
   def self.parse(output)
     report = begin
-      JSON.parse(output.to_s.lines.reverse.find { it.start_with?("{") } || "")
+      JSON.parse(output.to_s.lines.rfind { it.start_with?("{") } || "")
     rescue JSON::ParserError
       raise ParseError, "virt-probe output is not JSON"
     end
