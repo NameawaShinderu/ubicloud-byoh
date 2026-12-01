@@ -145,6 +145,8 @@ RSpec.describe KubernetesBuildNodeImage do
         ["uname -r"],
         ["tee /etc/sysctl.d/72-clover-forward-packets.conf > /dev/null", described_class::SYSCTL_CONF],
         ["sysctl --system"],
+        ["mkdir -p /etc/systemd/networkd.conf.d"],
+        ["tee /etc/systemd/networkd.conf.d/90-clover-keep-foreign.conf > /dev/null", described_class::NETWORKD_CONF],
         ["dpkg-query -W -f ${db:Status-Abbrev} ${Package}\n"],
         ["apt-mark hold linux-image-6.8.0-59-generic linux-virtual"],
         ["apt-get update"],

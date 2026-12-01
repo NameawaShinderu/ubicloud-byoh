@@ -52,12 +52,12 @@ RSpec.describe "bin/stop-vm" do
     }.to output("stop-vm: QMP child did not finish within 15s; leaving the stop to the hard-stop fallback\n").to_stderr
   end
 
-  it "keeps the old message and exit 1 for a QEMU VM under KVM" do
+  it "leaves a QEMU VM under KVM to upstream's QMP stop" do
     prep({"hypervisor" => "qemu", "accel" => "kvm"})
     expect(EmulatedStop).not_to receive(:run)
     expect {
-      expect(stop_vm(vm_name)).to eq(1)
-    }.to output("stop-vm is only supported for VMs using cloud-hypervisor\n").to_stderr
+      expect(stop_vm(vm_name)).to eq(0)
+    }.to output("QMP socket not found, VM has to be stopped by stopping its service\n").to_stderr
   end
 
   it "keeps the old message and exit 1 for a cloud-hypervisor VM with an unknown version" do

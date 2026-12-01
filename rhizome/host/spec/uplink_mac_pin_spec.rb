@@ -166,13 +166,6 @@ RSpec.describe UplinkMacPin do
       expect { pin.run }.to raise_error RuntimeError, "no default route to identify the uplink interface"
     end
 
-    it "leaves the default route alone when it is multipath" do
-      allow(pin).to receive(:_run_command).with("ip", "-j", "route", "show", "default")
-        .and_return(JSON.generate([{dst: "default", nexthops: [{gateway: "192.0.2.1", dev: "enp1s0"}, {gateway: "198.51.100.1", dev: "enp2s0"}]}]))
-
-      expect(pin.run).to eq "the default route is multipath, nothing to pin"
-    end
-
     it "leaves an entry that a vlan links to alone" do
       File.write(File.join(netplan_dir, "02-vswitch.yaml"), <<~YAML)
         network:

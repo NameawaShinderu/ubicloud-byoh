@@ -891,12 +891,14 @@ RSpec.describe Prog::Vm::HostNexus do
     # its wait runs: the nap of that run keeps the wake.
     it "keeps a wake that arrives while the wait runs" do
       st.update(schedule: Time.now + 6 * 60 * 60)
-      prog = described_class.new(st)
-      expect(st).to receive(:load).and_return(prog)
-      expect(prog).to receive(:wait).and_wrap_original do |original|
-        described_class.wake_wait(vm_host.id)
-        original.call
+      host_id = vm_host.id
+      waking = Class.new(described_class) do
+        define_method(:wait) do
+          Prog::Vm::HostNexus.wake_wait(host_id)
+          super()
+        end
       end
+      expect(st).to receive(:prog_class).and_return(waking)
       st.take_lease_and_reload do
         expect(st.unsynchronized_run).to be_a(Prog::Base::Nap)
       end
@@ -976,7 +978,7 @@ RSpec.describe Prog::Vm::HostNexus do
 
     it "installs the PVM host kernel after patch and boots it once before the host accepts VMs" do
       vm_host.update(allocation_state: "unprepared", virt_probe: Sequel.pg_jsonb(record(stock_probe)), last_boot_id: "b0")
-      refresh_frame(nx, new_values: {"default_boot_images" => ["ubuntu-noble"], "vhost_block_backend_version" => "v0.4.1", "install_os" => false})
+      refresh_frame(nx, new_values: {"default_boot_images" => ["ubuntu-noble"], "vhost_block_backend_version" => Config.vhost_block_backend_version, "install_os" => false})
       st.update(label: "verify_virt_tier")
 
       queue("#{tool} preflight", JSON.generate("result" => "ok"), stdin: "{}")
@@ -1006,7 +1008,7 @@ RSpec.describe Prog::Vm::HostNexus do
         allow(prog.sshable).to receive(:_cmd) { |cmd, **kw| respond(cmd, **kw) }
         allow(prog.vm_host).to receive(:sshable).and_return(prog.sshable)
         allow(prog.sshable).to receive(:available?).and_return(true)
-        st.update(retval: Sequel.pg_jsonb({"msg" => "VhostBlockBackend was setup"})) if label == "setup_storage_backend"
+        Strand.where(parent_id: st.id).update(exitval: Sequel.pg_jsonb({"msg" => "done"})) if label == "wait_storage_backend"
         if label == "wait_download_boot_images"
           Strand.where(parent_id: st.id).update(exitval: Sequel.pg_jsonb({"msg" => "done"}))
           ByohPvmGuestKernel.create(vm_host_id: vm_host.id, sha256: "b" * 64, state: "ready", console: "hvc0")
@@ -1018,7 +1020,7 @@ RSpec.describe Prog::Vm::HostNexus do
         label = result.new_label if result.is_a?(Prog::Base::Hop)
       end
 
-      expect(labels).to eq %w[verify_virt_tier setup_storage_backend download_boot_images wait_download_boot_images patch patch
+      expect(labels).to eq %w[verify_virt_tier setup_storage_backend wait_storage_backend download_boot_images wait_download_boot_images patch patch
         install_pvm_host_kernel install_pvm_host_kernel prep_reboot reboot verify_pvm_boot verify_tier_capacity start_slices start_vms]
       expect(commands).to be_empty
       expect(row.reload.state).to eq "committed"

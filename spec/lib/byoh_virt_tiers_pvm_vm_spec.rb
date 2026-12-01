@@ -48,10 +48,12 @@ RSpec.describe ByohVirtTiers do
   it "keeps rhizome's oldest cloud-hypervisor for PVM VMs" do
     expect(File.read("rhizome/host/lib/vm_setup.rb")[/^  PVM_MIN_CH = "([^"]+)"$/, 1]).to eq described_class::PVM_MIN_CH
     # pvm_os_ok? stands for the host's cloud-hypervisor: rhizome adds
-    # 46.0 (PVM_MIN_CH) only from this Ubuntu major on.
+    # 46.0 (PVM_MIN_CH) on every host but Ubuntu 22.04, so on every
+    # Ubuntu from PVM_MIN_UBUNTU on.
     ch = File.read("rhizome/host/lib/cloud_hypervisor.rb")
-    gate = Regexp.new("^    if ubuntu_version >= (\\d+)$\\n      SUPPORTED\\[\"#{Regexp.escape(described_class::PVM_MIN_CH)}\"\\]")
-    expect(ch[gate, 1]).to eq described_class::PVM_MIN_UBUNTU.split(".").first
+    gate = Regexp.new("^    unless ubuntu_22_04\\?$\\n      SUPPORTED\\[\"#{Regexp.escape(described_class::PVM_MIN_CH)}\"\\]")
+    expect(ch).to match(gate)
+    expect(Gem::Version.new(described_class::PVM_MIN_UBUNTU)).to be > Gem::Version.new("22.04")
   end
 
   describe "a PVM VM" do
@@ -125,9 +127,9 @@ RSpec.describe ByohVirtTiers do
 
       it "records the host's guest kernel for the VM before writing its prep.json" do
         guest_kernel(pin_sha, console: "ttyS0")
-        expect(sshable).to receive(:_cmd).with("common/bin/daemonizer --check prep_#{vm.inhost_name}").and_return("NotStarted")
+        expect(sshable).to receive(:_cmd).with("common/bin/daemonizer2 check prep_#{vm.inhost_name}").and_return("NotStarted")
         expect_params_written
-        expect(sshable).to receive(:_cmd).with("common/bin/daemonizer sudo\\ host/bin/setup-vm\\ prep\\ #{vm.inhost_name} prep_#{vm.inhost_name}", hash_including(log: :on_error))
+        expect(sshable).to receive(:_cmd).with("common/bin/daemonizer2 run prep_#{vm.inhost_name} sudo timeout --kill-after\\=60 300 host/bin/setup-vm prep #{vm.inhost_name}", hash_including(log: :on_error))
         expect { nx.prep }.to nap(1)
         expect(vm_kernel.values).to eq(vm_id: vm.id, sha256: pin_sha, release: "6.12.33-pvm", console: "ttyS0")
       end

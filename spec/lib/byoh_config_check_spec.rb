@@ -59,7 +59,7 @@ RSpec.describe ByohConfigCheck do
       stub_good_config
       out = StringIO.new
       expect(new_checker(out:).run([])).to eq 0
-      expect(out.string).to include "ok   preflight: no BYOH warnings\n", "ok   #{isolated_ok}\n", "ok   audit_log partitions end 2027-01-01 (365 days)\n"
+      expect(out.string).to include "ok   preflight: no BYOH warnings\n", "ok   #{isolated_ok}\n", "ok   audit_log partitions end 2028-01-01 (730 days)\n"
       expect(out.string.lines.map { it[0, 5] }.uniq).to eq ["ok   "]
     end
 
@@ -381,14 +381,14 @@ RSpec.describe ByohConfigCheck do
     end
 
     it "warns 90 days before the audit partitions end" do
-      expect(runway(Time.utc(2026, 10, 14))).to eq described_class::PARTITIONED_TABLES.map {
-        ["warn", "#{it} partitions end 2027-01-01 (79 days); inserts fail after that, so add partitions (an upstream merge brings them) before then"]
+      expect(runway(Time.utc(2027, 10, 14))).to eq described_class::PARTITIONED_TABLES.map {
+        ["warn", "#{it} partitions end 2028-01-01 (79 days); inserts fail after that, so add partitions (an upstream merge brings them) before then"]
       }
     end
 
     it "fails 30 days before the audit partitions end" do
-      expect(runway(Time.utc(2026, 12, 15)).map(&:first)).to eq ["fail"] * 3
-      expect(runway(Time.utc(2026, 12, 15))[0][1]).to start_with "audit_log partitions end 2027-01-01 (17 days)"
+      expect(runway(Time.utc(2027, 12, 15)).map(&:first)).to eq ["fail"] * 3
+      expect(runway(Time.utc(2027, 12, 15))[0][1]).to start_with "audit_log partitions end 2028-01-01 (17 days)"
     end
 
     it "accepts a DEFAULT or unbounded partition and fails without partitions" do

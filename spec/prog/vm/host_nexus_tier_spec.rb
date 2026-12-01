@@ -71,7 +71,7 @@ RSpec.describe Prog::Vm::HostNexus do
 
         it "takes no slices, keeps a core for the host and checks the tier next" do
           Strand.create(parent_id: st.id, prog: "LearnOs", label: "start", exitval: {"os_version" => "ubuntu-24.04"})
-          Strand.create(parent_id: st.id, prog: "LearnCpu", label: "start", exitval: {"arch" => "x64", "total_sockets" => 1, "total_dies" => 1, "total_cores" => 4, "total_cpus" => 8, "cpu_numa_nodes" => [0] * 8})
+          Strand.create(parent_id: st.id, prog: "LearnCpu", label: "start", exitval: {"arch" => "x64", "total_sockets" => 1, "total_dies" => 1, "total_cores" => 4, "total_cpus" => 8, "cpu_numa_nodes" => [0] * 8, "cpu_cores" => [0, 1, 2, 3, 0, 1, 2, 3]})
           expect { nx.wait_prep }.to hop("verify_virt_tier")
           vm_host.reload
           expect(vm_host.accepts_slices).to be false

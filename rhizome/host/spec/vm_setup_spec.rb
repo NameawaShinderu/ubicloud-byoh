@@ -1551,6 +1551,7 @@ NFTABLES_CONF
       expect(vm_setup).to receive(:rm_if_exists).exactly(3).times
       expect(vm_setup).to receive(:_run_command).with("systemctl daemon-reload")
       expect(vm_setup).to receive(:purge_storage)
+      expect(vm_setup).to receive(:purge_prep_stdin)
       expect(vm_setup).to receive(:unmount_hugepages)
       expect(vm_setup).to receive(:_run_command).with("deluser", "--remove-home", "test")
       expect { vm_setup.purge }.not_to raise_error

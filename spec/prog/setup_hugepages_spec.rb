@@ -94,7 +94,7 @@ RSpec.describe Prog::SetupHugepages do
     end
 
     it "does not check for pdpe1gb on arm64" do
-      vm_host.update(arch: "arm64")
+      vm_host.update(arch: "arm64", total_cpus: 64, total_cores: 64)
       expect(sh.sshable).not_to receive(:_cmd).with("grep -cw pdpe1gb /proc/cpuinfo || true")
       expect(sh.sshable).to receive(:_cmd).with(described_class::GRUB_CHECK).and_return("ok\n")
       expect(sh.sshable).to receive(:_cmd).with("cat /proc/meminfo").and_return("MemAvailable: 65011712 kB\n")
@@ -133,9 +133,13 @@ RSpec.describe Prog::SetupHugepages do
       vm_host = Prog::Vm::HostNexus.assemble("::1").subject
       vm_host.update(total_mem_gib: 512, arch: "arm64", total_cpus: 128, total_cores: 128)
       sh = described_class.new(Strand.new(stack: [{"subject_id" => vm_host.id}], prog: "SetupHugepages"))
+      expect(sh.sshable).to receive(:_cmd).with(described_class::GRUB_CHECK).and_return("ok\n")
       expect(sh.sshable).to receive(:_cmd).with("cat /proc/meminfo").and_return("MemAvailable: 520000000 kB\n")
-      expect(sh.sshable).to receive(:_cmd).with("sudo sed -i '/^GRUB_CMDLINE_LINUX=\"/ s/\"$/ hugetlb_free_vmemmap=on default_hugepagesz='1G' hugepagesz='1G' hugepages='397'&/' /etc/default/grub")
-      expect(sh.sshable).to receive(:_cmd).with("sudo update-grub")
+      expect(sh.sshable).to receive(:_cmd).with(described_class::STRIP_GRUB_TOKENS).ordered
+      expect(sh.sshable).to receive(:_cmd).with("sudo mkdir -p /etc/default/grub.d").ordered
+      expect(sh.sshable).to receive(:_cmd).with("sudo tee /etc/default/grub.d/99-ubicloud-hugepages.cfg > /dev/null",
+        stdin: "GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX hugetlb_free_vmemmap=on default_hugepagesz=1G hugepagesz=1G hugepages=397\"\n").ordered
+      expect(sh.sshable).to receive(:_cmd).with("sudo update-grub").ordered
       expect { sh.start }.to exit({"msg" => "hugepages installed"})
     end
 
@@ -143,10 +147,14 @@ RSpec.describe Prog::SetupHugepages do
       vm_host = Prog::Vm::HostNexus.assemble("::1").subject
       vm_host.update(total_mem_gib: 128, arch: "arm64", total_cpus: 64, total_cores: 64)
       sh = described_class.new(Strand.new(stack: [{"subject_id" => vm_host.id}], prog: "SetupHugepages"))
+      expect(sh.sshable).to receive(:_cmd).with(described_class::GRUB_CHECK).and_return("ok\n")
       expect(sh.sshable).to receive(:_cmd).with("cat /proc/meminfo").and_return("MemAvailable: 124780544 kB\n")
       expect(Clog).to receive(:emit).with("hugepage count clamped to available memory", {hugepage_clamp: {formula_count: 120, clamped_count: 115}}).and_call_original
-      expect(sh.sshable).to receive(:_cmd).with("sudo sed -i '/^GRUB_CMDLINE_LINUX=\"/ s/\"$/ hugetlb_free_vmemmap=on default_hugepagesz='1G' hugepagesz='1G' hugepages='115'&/' /etc/default/grub")
-      expect(sh.sshable).to receive(:_cmd).with("sudo update-grub")
+      expect(sh.sshable).to receive(:_cmd).with(described_class::STRIP_GRUB_TOKENS).ordered
+      expect(sh.sshable).to receive(:_cmd).with("sudo mkdir -p /etc/default/grub.d").ordered
+      expect(sh.sshable).to receive(:_cmd).with("sudo tee /etc/default/grub.d/99-ubicloud-hugepages.cfg > /dev/null",
+        stdin: "GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX hugetlb_free_vmemmap=on default_hugepagesz=1G hugepagesz=1G hugepages=115\"\n").ordered
+      expect(sh.sshable).to receive(:_cmd).with("sudo update-grub").ordered
       expect { sh.start }.to exit({"msg" => "hugepages installed"})
     end
 

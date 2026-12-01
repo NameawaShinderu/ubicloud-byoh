@@ -58,10 +58,11 @@ RSpec.describe "bin/prep_host.rb" do
         net.ipv4.conf.all.proxy_arp=1
         net.ipv4.ip_forward=1
       CONF
+      [:write, "/etc/sysctl.d/73-clover-disable-mptcp.conf", "net.mptcp.enabled=0\n"],
       run("sysctl --system"),
       [:write, "/etc/modprobe.d/blacklist-irdma.conf", "blacklist irdma\n"],
       run("update-initramfs -u"),
-      run("modprobe -r irdma"),
+      run("rmmod irdma"),
       run("apt-get -y install qemu-utils mtools acl"),
       run("apt-get -y install nvme-cli systemd-coredump"),
       run("apt-get -y install smartmontools nvme-cli jq ethtool"),
@@ -128,7 +129,7 @@ RSpec.describe "bin/prep_host.rb" do
 
   it "skips the production packages and the irdma unload on a development kvm host" do
     expect { expect(prep_host("vhtest", "development")).to be_nil }.to output("uplink mac pinned\n").to_stdout
-    expected = kvm_trace - [run("modprobe -r irdma"), run("apt-get -y install nvme-cli systemd-coredump")]
+    expected = kvm_trace - [run("rmmod irdma"), run("apt-get -y install nvme-cli systemd-coredump")]
     expected = expected.map { |event|
       (event[0] == :safe_write) ? [event[0], event[1], event[2].gsub("\e[31m", "\e[32m")] : event
     }
@@ -146,7 +147,7 @@ RSpec.describe "bin/prep_host.rb" do
     expect(HostTier).to receive(:check_emulator!) { events << [:check_emulator] }
     expect(HostTier).to receive(:kvm_hint).and_return(nil)
     expect { expect(prep_host("vhtest", "production", "emulated")).to be_nil }.to output("uplink mac pinned\n").to_stdout
-    expect(events).to eq([[:check_arch], [:check_emulator]] + kvm_trace - [[:kvm_check], [:download_ch], [:download_firmware], run("modprobe -r irdma")])
+    expect(events).to eq([[:check_arch], [:check_emulator]] + kvm_trace - [[:kvm_check], [:download_ch], [:download_firmware], run("rmmod irdma")])
     expect(events.flatten.grep(/qemu-system|ovmf/)).to eq([])
   end
 
@@ -156,7 +157,7 @@ RSpec.describe "bin/prep_host.rb" do
     expect(KvmCheck).to receive(:problem).once { events << [:kvm_hint_probe] && nil }
     expect { expect(prep_host("vhtest", "production", "emulated")).to be_nil }
       .to output("#{HostTier::KVM_AVAILABLE_HINT}\nuplink mac pinned\n").to_stdout
-    expect(events).to eq([[:kvm_hint_probe]] + kvm_trace - [[:kvm_check], [:download_ch], [:download_firmware], run("modprobe -r irdma")])
+    expect(events).to eq([[:kvm_hint_probe]] + kvm_trace - [[:kvm_check], [:download_ch], [:download_firmware], run("rmmod irdma")])
   end
 
   it "aborts an emulated host without the emulator before changing anything" do
@@ -198,7 +199,7 @@ RSpec.describe "bin/prep_host.rb" do
     expect { expect(prep_host("vhtest", "production", "pvm")).to be_nil }.to output("uplink mac pinned\n").to_stdout
     common = kvm_trace[1, 6]
     expect(events).to eq([[:check_arch], [:check_pvm_host]] + common + [run("groupadd", "-f", "-r", "kvm"), [:download_ch]] +
-      (kvm_trace - [[:kvm_check], [:download_ch], [:download_firmware], run("modprobe -r irdma")] - common))
+      (kvm_trace - [[:kvm_check], [:download_ch], [:download_firmware], run("rmmod irdma")] - common))
   end
 
   it "aborts a pvm host that cannot take the PVM kernel before changing anything" do
@@ -226,7 +227,7 @@ RSpec.describe "bin/prep_host.rb" do
     expect { expect(prep_host("vhtest", "production", "container")).to be_nil }.to output("uplink mac pinned\n").to_stdout
     common = kvm_trace[1, 6]
     expect(events).to eq([[:check_arch], [:check_runtime], [:check_sysctls], [:check_idmap]] + common + [[:container_host_setup]] +
-      (kvm_trace - [[:kvm_check], [:download_ch], [:download_firmware], run("modprobe -r irdma")] - common))
+      (kvm_trace - [[:kvm_check], [:download_ch], [:download_firmware], run("rmmod irdma")] - common))
   end
 
   it "aborts a container host that fails a check before changing anything" do

@@ -716,6 +716,14 @@ RSpec.describe Prog::Kubernetes::ProvisionKubernetesNode do
               ip6 daddr #{kubernetes_cluster.private_subnet.net6} ct state established,related,new counter accept
             }
           }
+
+          # pod netns keep net.mptcp.enabled=1, so strip MPTCP from incoming SYNs (CVE-2026-98432)
+          table inet strip_mptcp {
+            chain prerouting {
+              type filter hook prerouting priority raw; policy accept;
+              tcp flags syn tcp option mptcp exists reset tcp option mptcp
+            }
+          }
         NFT
       }
 
@@ -835,6 +843,8 @@ RSpec.describe Prog::Kubernetes::ProvisionKubernetesNode do
       it "enables the firewall and kubelet, then writes the endpoint entry" do
         expect(sshable).to receive(:_cmd).with("sudo tee /etc/nftables.conf > /dev/null", stdin: nft_rules).ordered
         expect(sshable).to receive(:_cmd).with("sudo systemctl enable --now nftables").ordered
+        expect(sshable).to receive(:_cmd).with("sudo tee /etc/sysctl.d/99-disable-mptcp.conf > /dev/null", stdin: "net.mptcp.enabled=0\n").ordered
+        expect(sshable).to receive(:_cmd).with("sudo sysctl --system").ordered
         expect(sshable).to receive(:_cmd).with("sudo systemctl enable --now kubelet").ordered
         expect { prog.enable_node_services }.to hop("write_endpoint_hosts")
       end

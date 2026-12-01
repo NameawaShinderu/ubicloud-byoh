@@ -968,6 +968,11 @@ RSpec.describe VmHost do
       expect(ssh_session).to receive(:_exec!).with("journalctl -kS -1min --no-pager").and_return(ok)
     end
 
+    def expect_systemd_responds
+      expect(ssh_session).to receive(:_exec!).with("timeout 10 sudo systemctl show --property=SystemState --value").and_return(ok("running
+"))
+    end
+
     describe "#disk_device_names" do
       it "uses kernel names as they are and resolves by-id links" do
         add_device("DEFAULT", ["vda", "virtio-ubi-root-0001"])
@@ -995,6 +1000,7 @@ RSpec.describe VmHost do
         expect_read_write("/")
         expect_read_write("/var/storage")
         expect_kernel_logs_clean
+        expect_systemd_responds
         expect(vm_host.perform_health_checks(ssh_session)).to be true
       end
 
@@ -1010,6 +1016,7 @@ RSpec.describe VmHost do
         expect_read_write("/var/storage/devices/extra")
         expect_read_write("/var/storage")
         expect_kernel_logs_clean
+        expect_systemd_responds
         expect(vm_host.perform_health_checks(ssh_session)).to be true
       end
 
@@ -1026,6 +1033,7 @@ RSpec.describe VmHost do
         expect_read_write("/")
         expect_read_write("/var/storage")
         expect_kernel_logs_clean
+        expect_systemd_responds
         expect(vm_host.perform_health_checks(ssh_session)).to be true
       end
 
@@ -1035,6 +1043,7 @@ RSpec.describe VmHost do
         expect(ssh_session).to receive(:_exec!).with("lsblk --json").and_return(lsblk_json([{"name" => "vda", "mountpoints" => [nil], "children" => [{"name" => "vda1", "mountpoints" => ["/"]}]}]))
         expect_read_write("/var/storage")
         expect_kernel_logs_clean
+        expect_systemd_responds
         expect(vm_host.perform_health_checks(ssh_session)).to be true
       end
 

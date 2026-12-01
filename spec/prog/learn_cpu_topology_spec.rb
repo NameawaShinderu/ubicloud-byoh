@@ -60,6 +60,7 @@ RSpec.describe Prog::LearnCpuTopology do
 
       expect(vm_host.cpus_dataset.select_order_map([:cpu_number, :numa_node, :core_number])).to eq [[0, nil, 0], [1, nil, 0]]
     end
+
     it "maps the online cpu numbers of a BYOH host, which can have gaps" do
       [0, 1, 4, 5].each { |cpu_number| VmHostCpu.create(vm_host_id: vm_host.id, cpu_number:, io: false) }
       nx.strand.retval = {"cpu_numa_nodes" => [0, 0, 1, 1], "cpu_cores" => [0, 0, 1, 1], "cpu_numbers" => [0, 1, 4, 5]}

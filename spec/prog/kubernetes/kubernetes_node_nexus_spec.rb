@@ -567,6 +567,7 @@ RSpec.describe Prog::Kubernetes::KubernetesNodeNexus do
         byoh_network: {}, byoh_kubernetes: Sequel.pg_jsonb({"enabled" => true}))
       cluster.update(location_id: location.id)
       cluster.api_server_lb.add_vm(nx.kubernetes_node.vm)
+      expect(node_sshable).to receive(:_cmd).with("sudo kubeadm reset --force")
 
       expect { nx.remove_node_from_cluster }.to hop("destroy")
     end

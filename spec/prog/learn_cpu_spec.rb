@@ -193,59 +193,59 @@ JSON
 
     it "counts every cpu as a core on a hybrid cpu" do
       expect(topology_of("i7-12700-hybrid")).to eq(
-        {total_cpus: 20, total_cores: 20, total_sockets: 1, cpu_numa_nodes: [0] * 20, cpu_numbers: (0..19).to_a},
+        {total_cpus: 20, total_cores: 20, total_sockets: 1, cpu_numa_nodes: [0] * 20, cpu_numbers: (0..19).to_a, cpu_cores: (0..19).to_a},
       )
     end
 
     it "keeps the SMT core count when every core has the same number of threads" do
       expect(topology_of("epyc-uniform-smt")).to eq(
-        {total_cpus: 16, total_cores: 8, total_sockets: 1, cpu_numa_nodes: [0, 0, 0, 0, 1, 1, 1, 1] * 2, cpu_numbers: (0..15).to_a},
+        {total_cpus: 16, total_cores: 8, total_sockets: 1, cpu_numa_nodes: [0, 0, 0, 0, 1, 1, 1, 1] * 2, cpu_numbers: (0..15).to_a, cpu_cores: (0..7).to_a * 2},
       )
       expect(topology_of("captured-x64-16cpu")).to eq(
-        {total_cpus: 16, total_cores: 8, total_sockets: 1, cpu_numa_nodes: [0] * 16, cpu_numbers: (0..15).to_a},
+        {total_cpus: 16, total_cores: 8, total_sockets: 1, cpu_numa_nodes: [0] * 16, cpu_numbers: (0..15).to_a, cpu_cores: (0..7).to_a * 2},
       )
     end
 
     it "counts every online cpu as a core when only some cores lost their second thread" do
       expect(topology_of("partial-nosmt")).to eq(
-        {total_cpus: 6, total_cores: 6, total_sockets: 1, cpu_numa_nodes: [0] * 6, cpu_numbers: (0..5).to_a},
+        {total_cpus: 6, total_cores: 6, total_sockets: 1, cpu_numa_nodes: [0] * 6, cpu_numbers: (0..5).to_a, cpu_cores: (0..5).to_a},
       )
     end
 
     it "skips offline cpus and keeps the gap in the cpu numbers" do
       expect(topology_of("two-of-sixteen-offline")).to eq(
-        {total_cpus: 14, total_cores: 7, total_sockets: 1, cpu_numa_nodes: [0] * 14, cpu_numbers: [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15]},
+        {total_cpus: 14, total_cores: 7, total_sockets: 1, cpu_numa_nodes: [0] * 14, cpu_numbers: [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15], cpu_cores: [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6]},
       )
       expect(topology_of("captured-sysroot-two-offline")).to eq(
-        {total_cpus: 2, total_cores: 2, total_sockets: 1, cpu_numa_nodes: [nil, nil], cpu_numbers: [0, 1]},
+        {total_cpus: 2, total_cores: 2, total_sockets: 1, cpu_numa_nodes: [nil, nil], cpu_numbers: [0, 1], cpu_cores: [0, 1]},
       )
     end
 
     it "reads uniform arm64 hosts, including big.LITTLE ones whose core ids restart per cluster" do
       expect(topology_of("arm64-uniform")).to eq(
-        {total_cpus: 8, total_cores: 8, total_sockets: 1, cpu_numa_nodes: [0] * 8, cpu_numbers: (0..7).to_a},
+        {total_cpus: 8, total_cores: 8, total_sockets: 1, cpu_numa_nodes: [0] * 8, cpu_numbers: (0..7).to_a, cpu_cores: (0..7).to_a},
       )
       expect(topology_of("arm-big-little")).to eq(
-        {total_cpus: 8, total_cores: 8, total_sockets: 1, cpu_numa_nodes: [nil] * 8, cpu_numbers: (0..7).to_a},
+        {total_cpus: 8, total_cores: 8, total_sockets: 1, cpu_numa_nodes: [nil] * 8, cpu_numbers: (0..7).to_a, cpu_cores: (0..7).to_a},
       )
     end
 
     it "reads a small virtual machine without NUMA data" do
       expect(topology_of("vm-4-vcpu")).to eq(
-        {total_cpus: 4, total_cores: 2, total_sockets: 1, cpu_numa_nodes: [nil] * 4, cpu_numbers: (0..3).to_a},
+        {total_cpus: 4, total_cores: 2, total_sockets: 1, cpu_numa_nodes: [nil] * 4, cpu_numbers: (0..3).to_a, cpu_cores: [0, 0, 1, 1]},
       )
     end
 
     it "sorts cpus numerically and counts sockets" do
       expect(lc.sshable).to receive(:_cmd).and_return("10,1,1,3,Y\n2,0,0,1,Y\n3,0,0,1,Y\n11,1,1,3,Y\n")
       expect(lc.get_byoh_topology).to eq(
-        {total_cpus: 4, total_cores: 2, total_sockets: 2, cpu_numa_nodes: [0, 0, 1, 1], cpu_numbers: [2, 3, 10, 11]},
+        {total_cpus: 4, total_cores: 2, total_sockets: 2, cpu_numa_nodes: [0, 0, 1, 1], cpu_numbers: [2, 3, 10, 11], cpu_cores: [0, 0, 1, 1]},
       )
     end
 
     it "counts one socket on an arm64 host in cluster mode, where lscpu leaves every socket empty" do
       expect(topology_of("arm64-cluster-mode")).to eq(
-        {total_cpus: 8, total_cores: 8, total_sockets: 1, cpu_numa_nodes: [0] * 8, cpu_numbers: (0..7).to_a},
+        {total_cpus: 8, total_cores: 8, total_sockets: 1, cpu_numa_nodes: [0] * 8, cpu_numbers: (0..7).to_a, cpu_cores: (0..7).to_a},
       )
     end
 
@@ -299,13 +299,13 @@ JSON
       expect(lc.sshable).to receive(:_cmd).with("common/bin/arch").and_return("x64")
       expect(lc.sshable).to receive(:_cmd).with("/usr/bin/lscpu -a -p=CPU,NODE,SOCKET,CORE,ONLINE").and_return("0,0,0,0,Y\n1,0,0,0,N\n2,0,0,1,Y\n")
       expect(lc.sshable).to receive(:_cmd).with("cat /sys/devices/system/cpu/cpu0/topology/die_id /sys/devices/system/cpu/cpu2/topology/die_id").and_return("0\n0\n")
-      expect { lc.start }.to exit(arch: "x64", total_cpus: 2, total_cores: 2, total_sockets: 1, cpu_numa_nodes: [0, 0], cpu_numbers: [0, 2], total_dies: 1)
+      expect { lc.start }.to exit({"arch" => "x64", "total_cpus" => 2, "total_cores" => 2, "total_sockets" => 1, "cpu_numa_nodes" => [0, 0], "cpu_numbers" => [0, 2], "cpu_cores" => [0, 1], "total_dies" => 1})
     end
 
     it "pops one socket for an arm64 host whose lscpu leaves every socket empty" do
       expect(lc.sshable).to receive(:_cmd).with("common/bin/arch").and_return("arm64")
       expect(lc.sshable).to receive(:_cmd).with("/usr/bin/lscpu -a -p=CPU,NODE,SOCKET,CORE,ONLINE").and_return("0,0,,0,Y\n1,0,,1,Y\n")
-      expect { lc.start }.to exit(arch: "arm64", total_cpus: 2, total_cores: 2, total_sockets: 1, cpu_numa_nodes: [0, 0], cpu_numbers: [0, 1], total_dies: 1)
+      expect { lc.start }.to exit({"arch" => "arm64", "total_cpus" => 2, "total_cores" => 2, "total_sockets" => 1, "cpu_numa_nodes" => [0, 0], "cpu_numbers" => [0, 1], "cpu_cores" => [0, 1], "total_dies" => 1})
     end
 
     it "takes the upstream path for a generic host outside a BYOH location" do
@@ -313,7 +313,7 @@ JSON
       expect(lc.sshable).to receive(:_cmd).with("common/bin/arch").and_return("x64")
       expect(lc.sshable).to receive(:_cmd).with("/usr/bin/lscpu -Jye").and_return(four_thread_two_core_no_numa)
       expect(lc.sshable).to receive(:_cmd).with("cat /sys/devices/system/cpu/cpu*/topology/die_id").and_return("0\n0\n0\n0\n")
-      expect { lc.start }.to exit(arch: "x64", total_cpus: 4, total_cores: 2, total_sockets: 1, cpu_numa_nodes: [nil] * 4, total_dies: 1)
+      expect { lc.start }.to exit({"arch" => "x64", "total_cpus" => 4, "total_cores" => 2, "total_sockets" => 1, "cpu_numa_nodes" => [nil] * 4, "cpu_cores" => [0, 0, 1, 1], "total_dies" => 1})
     end
   end
 

@@ -1319,7 +1319,7 @@ RSpec.describe Prog::Vm::Metal::Nexus do
 
     it "connects to the external IP of a nat VM" do
       assign("nat", external_ip: "8.8.8.10")
-      expect(Socket).to receive(:tcp).with("8.8.8.10", 22, connect_timeout: 1)
+      expect(Socket).to receive(:tcp).with("8.8.8.10", 22, connect_timeout: 0.5)
       expect { nx.wait_sshable }.to hop("wait")
     end
 
@@ -1372,7 +1372,7 @@ RSpec.describe Prog::Vm::Metal::Nexus do
     it "connects to the pool address on a generic host outside a BYOH location, as upstream" do
       vm_host.update(location_id: Location::HETZNER_FSN1_ID)
       assign("internal")
-      expect(Socket).to receive(:tcp).with("10.98.5.1", 22, connect_timeout: 1)
+      expect(Socket).to receive(:tcp).with("10.98.5.1", 22, connect_timeout: 0.5)
       expect { nx.wait_sshable }.to hop("wait")
     end
 

@@ -49,8 +49,8 @@ RSpec.describe Prog::Vm::HostNexus do
       st = described_class.assemble("127.0.0.1")
       expect(st).to be_a Strand
       expect(st.label).to eq("start")
-      expect(st.subject.assigned_subnets.count).to eq(1)
-      expect(st.subject.assigned_subnets.first.cidr.to_s).to eq("127.0.0.1/32")
+      expect(st.subject.reload.assigned_subnets.count).to eq(1)
+      expect(st.subject.reload.assigned_subnets.first.cidr.to_s).to eq("127.0.0.1/32")
 
       expect(st.subject.assigned_host_addresses.count).to eq(1)
       expect(st.subject.assigned_host_addresses.first.ip.to_s).to eq("127.0.0.1/32")
@@ -59,14 +59,14 @@ RSpec.describe Prog::Vm::HostNexus do
 
     it "creates the given ipv4 subnets and populates their addresses" do
       st = described_class.assemble("127.0.0.1", ipv4_subnets: ["89.117.242.160/28", "89.117.243.8/30"])
-      expect(st.subject.assigned_subnets.map { it.cidr.to_s }).to contain_exactly("127.0.0.1/32", "89.117.242.160/28", "89.117.243.8/30")
+      expect(st.subject.reload.assigned_subnets.map { it.cidr.to_s }).to contain_exactly("127.0.0.1/32", "89.117.242.160/28", "89.117.243.8/30")
       expect(st.subject.assigned_host_addresses.map { it.ip.to_s }).to eq(["127.0.0.1/32"])
       expect(DB[:ipv4_address].select_order_map(:ip).map(&:to_s)).to eq((160..175).map { "89.117.242.#{it}" } + (8..11).map { "89.117.243.#{it}" })
     end
 
     it "keeps the host ip, network and broadcast address out of the pool of a subnet holding the host ip" do
       st = described_class.assemble("146.94.217.2", ipv4_subnets: ["146.94.217.2/28"])
-      expect(st.subject.assigned_subnets.map { it.cidr.to_s }).to contain_exactly("146.94.217.2/32", "146.94.217.0/28")
+      expect(st.subject.reload.assigned_subnets.map { it.cidr.to_s }).to contain_exactly("146.94.217.2/32", "146.94.217.0/28")
       expect(DB[:ipv4_address].select_order_map(:ip).map(&:to_s)).to eq(["146.94.217.1"] + (3..14).map { "146.94.217.#{it}" })
     end
 
@@ -74,7 +74,7 @@ RSpec.describe Prog::Vm::HostNexus do
       st = described_class.assemble("127.0.0.1", provider_name: "other", server_identifier: "1")
       expect(st.subject.provider_name).to eq("other")
       expect(st.subject.provider.server_identifier).to eq("1")
-      expect(st.subject.assigned_subnets.map { it.cidr.to_s }).to eq(["127.0.0.1/32"])
+      expect(st.subject.reload.assigned_subnets.map { it.cidr.to_s }).to eq(["127.0.0.1/32"])
       expect(st.subject.assigned_host_addresses.map { it.ip.to_s }).to eq(["127.0.0.1/32"])
     end
 
@@ -84,7 +84,7 @@ RSpec.describe Prog::Vm::HostNexus do
       expect(rename.with(body: {server_name: st.subject.ubid})).to have_been_requested.once
       expect(st.label).to eq("start")
       expect(st.subject.provider_name).to eq(HostProvider::HETZNER_PROVIDER_NAME)
-      expect(st.subject.assigned_subnets).to eq []
+      expect(st.subject.reload.assigned_subnets).to eq []
       expect(st.subject.data_center).to be_nil
       expect(st.subject.inventory).to be_nil
     end
@@ -252,7 +252,7 @@ RSpec.describe Prog::Vm::HostNexus do
           provider_name: HostProvider::GENERIC_PROVIDER_NAME,
           provider_config:)
 
-        cidrs = st.subject.assigned_subnets.map { it.cidr.to_s }.sort
+        cidrs = st.subject.reload.assigned_subnets.map { it.cidr.to_s }.sort
         expect(cidrs).to eq(["10.99.0.0/29", "203.0.113.42/32"].sort)
       end
 
@@ -265,7 +265,7 @@ RSpec.describe Prog::Vm::HostNexus do
           provider_name: HostProvider::GENERIC_PROVIDER_NAME,
           provider_config: cfg)
 
-        cidrs = st.subject.assigned_subnets.map { it.cidr.to_s }.sort
+        cidrs = st.subject.reload.assigned_subnets.map { it.cidr.to_s }.sort
         expect(cidrs).to eq(["203.0.113.40/29"])
       end
 
@@ -1611,6 +1611,7 @@ RSpec.describe Prog::Vm::HostNexus do
         expect(session).to receive(:_exec!).with("sudo rm #{file_name}").and_return(ok.call)
       end
       expect(session).to receive(:_exec!).with("journalctl -kS -1min --no-pager").and_return(ok.call)
+      expect(session).to receive(:_exec!).with("timeout 10 sudo systemctl show --property=SystemState --value").and_return(ok.call("running\n"))
       expect(byoh_nx.sshable).to receive(:_cmd).with("cat /proc/sys/kernel/random/boot_id").and_return("boot-id\n")
 
       expect { byoh_nx.unavailable }.to hop("wait")
