@@ -289,7 +289,7 @@ module ByohVirtTiers
     refuse "#{tier} VMs are not available yet" unless shipped?(tier)
     refuse "#{tier} VMs are only available in BYOH locations" unless location.byoh?
     refuse "location #{location.display_name} does not offer #{tier} VMs" unless allows?(location, tier) && acked?(location, tier)
-    unless location.visible_or_for_project?(project.id, project.get_ff_visible_locations)
+    unless location.visible_or_for_project?(project.id, project.visible_location_names)
       refuse "location #{location.display_name} is not available to this project"
     end
     # Billing records charge the VM's family (Prog::Vm::Metal::Nexus).

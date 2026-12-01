@@ -19,7 +19,7 @@ module Option
     locations = Location.where(Config.kubernetes_byoh_only ? byoh : Sequel.|({name: ["hetzner-fsn1", "leaseweb-wdc02"]}, byoh)).all
     return locations unless project
 
-    visible = project.get_ff_visible_locations
+    visible = project.visible_location_names
     locations.select { !it.byoh? || it.visible_or_for_project?(project.id, visible) }
   end
 

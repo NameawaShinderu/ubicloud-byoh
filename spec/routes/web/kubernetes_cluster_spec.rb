@@ -187,25 +187,25 @@ RSpec.describe Clover, "Kubernetes" do
         page.refresh
         expect(page).to have_content "BYOH One"
         expect(page).to have_no_content "BYOH Two"
-        versions = page.all("label.form_location_#{byoh.ubid} input[name=version]", visible: false).map(&:value)
+        versions = page.all("label.form_location_#{byoh.ubid} input[name=version]", visible: :all).map(&:value)
         expect(versions).to eq [older]
-        expect(page.all("label.form_location_#{Location::HETZNER_FSN1_UBID} input[name=version]", visible: false).map(&:value)).to eq Option.selectable_kubernetes_versions
+        expect(page.all("label.form_location_#{Location::HETZNER_FSN1_UBID} input[name=version]", visible: :all).map(&:value)).to eq Option.selectable_kubernetes_versions
 
         # A location that keeps each cluster on one host offers one
         # control-plane node.
-        cp_nodes = -> { page.all("label.form_location_#{byoh.ubid} input[name=cp_nodes]", visible: false).map(&:value) }
+        cp_nodes = -> { page.all("label.form_location_#{byoh.ubid} input[name=cp_nodes]", visible: :all).map(&:value) }
         expect(cp_nodes.call).to eq ["1", "3"]
         host = create_byoh_vm_host(byoh, net6: "fd00:7::/64", total_cpus: 16, total_cores: 8, used_cores: 0, total_hugepages_1g: 60, used_hugepages_1g: 0)
         Address.create(cidr: "198.51.100.0/29", routed_to_host_id: host.id, exposure: "nat").populate_ipv4_addresses
         page.refresh
         expect(cp_nodes.call).to eq ["1"]
-        expect(page.all("label.form_location_#{Location::HETZNER_FSN1_UBID} input[name=cp_nodes]", visible: false).map(&:value)).to eq ["1", "3"]
+        expect(page.all("label.form_location_#{Location::HETZNER_FSN1_UBID} input[name=cp_nodes]", visible: :all).map(&:value)).to eq ["1", "3"]
 
         # Without JavaScript only the first location's versions can be
         # picked, so offer the BYOH location alone.
         allow(Config).to receive(:kubernetes_byoh_only).and_return(true)
         page.refresh
-        expect(page.all("input[name=location]", visible: false).map(&:value)).to eq [byoh.ubid]
+        expect(page.all("input[name=location]", visible: :all).map(&:value)).to eq [byoh.ubid]
         fill_in "Cluster Name", with: "byohk8s"
         choose option: 1
         find('select#worker_nodes option[value="1"]:not([disabled])').select_option

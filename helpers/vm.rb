@@ -271,7 +271,7 @@ class Clover
     # every other location offers internet only, as the form's script
     # needs at least one choice per location to redraw the options
     # that follow.
-    byoh_locations = Option.locations(feature_flags: @project.feature_flags).select(&:byoh?)
+    byoh_locations = Option.locations(visible_location_names:).select(&:byoh?)
     @byoh_shared_nat4 = byoh_locations.any? { it.byoh_profile.vm_egress_nat4 }
     unless byoh_locations.empty?
       exposures = Location.byoh_ip4_exposures(byoh_locations.map(&:id))
