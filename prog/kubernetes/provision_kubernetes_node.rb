@@ -96,7 +96,7 @@ class Prog::Kubernetes::ProvisionKubernetesNode < Prog::Base
         self.first_boot_install = true
         # Package upgrades, the pinned install, kubeadm's image pull and
         # a restart come before upstream's init or join.
-        register_deadline(nil, 45 * 60, allow_extension: true)
+        register_deadline(nil, 45 * 60, allow_extension: true, message: "finish the first-boot node install")
       end
     end
 

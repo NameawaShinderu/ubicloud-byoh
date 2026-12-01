@@ -37,9 +37,9 @@ RSpec.describe "BYOH Kubernetes storage guide" do
 
   it "states the retire and unavailable deadlines the node prog sets" do
     node_nexus = File.read(File.join(Config.root, "prog/kubernetes/kubernetes_node_nexus.rb"))
-    expect(node_nexus).to include('register_deadline("destroy", 6 * 60 * 60)')
+    expect(node_nexus).to include('register_deadline("destroy", 6 * 60 * 60,')
     expect(doc).to include("within the 6-hour retire deadline").and include("the retire deadline pages after 6 hours")
-    expect(node_nexus).to include('register_deadline("wait", 15 * 60)')
+    expect(node_nexus).to include('register_deadline("wait", 15 * 60,')
     expect(doc).to include("moves to `unavailable` and pages after 15 minutes")
     expect(node_nexus[/label def retain_volumes\n(.*?)\n  end\n/m, 1]).to include("retain_pv")
   end

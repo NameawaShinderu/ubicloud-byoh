@@ -60,7 +60,7 @@ RSpec.describe Prog::Vm::Metal::Nexus do
         st.stack = [{"storage_volumes" => [{"use_bdev_ubi" => false, "size_gib" => 11, "boot" => true}]}]
         allow(Config).to receive(:machine_images_service_project_id).and_return(Project.create(name: "machine-images").id)
         expect(Scheduling::Allocator).to receive(:allocate)
-        expect(nx).to receive(:register_deadline).with("wait", 600, page: true)
+        expect(nx).to receive(:register_deadline).with("wait", 600, page: true, message: "finish setup")
         expect { nx.start }.to hop("create_unix_user")
       end
 

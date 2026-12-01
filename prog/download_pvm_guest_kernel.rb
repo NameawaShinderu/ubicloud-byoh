@@ -40,7 +40,7 @@ class Prog::DownloadPvmGuestKernel < Prog::Base
   def kernel = ByohPvmGuestKernel[vm_host_id: vm_host.id, sha256:]
 
   label def start
-    register_deadline(nil, 2 * 60 * 60)
+    register_deadline(nil, 2 * 60 * 60, message: "finish downloading the PVM guest kernel")
 
     if (row = kernel)
       # A ready kernel stays ready: the host keeps the verified directory.

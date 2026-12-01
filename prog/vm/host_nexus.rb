@@ -660,7 +660,7 @@ TIMER
   # after it. It runs as a daemon: fetching and installing the package
   # takes minutes, far over a strand run's limit.
   label def install_pvm_host_kernel
-    register_deadline("prep_reboot", 45 * 60)
+    register_deadline("prep_reboot", 45 * 60, message: "finish installing the PVM host kernel")
     row = pvm_row
     case sshable.d_check(PVM_INSTALL_UNIT)
     when "Succeeded"
@@ -744,7 +744,7 @@ TIMER
     row = pvm_row
     hop_wait unless row&.state == "upgrade_pending"
 
-    register_deadline("prep_reboot", 45 * 60)
+    register_deadline("prep_reboot", 45 * 60, message: "finish upgrading the PVM host kernel")
     drain_pvm_host
     unless vm_host.vms_dataset.empty?
       Clog.emit("pvm upgrade waits for the host's VMs to be deleted", {pvm_upgrade_waits: {vm_host_ubid: vm_host.ubid, vms: vm_host.vms_dataset.count}})
@@ -845,7 +845,7 @@ TIMER
   # host on its PVM kernel is disarmed and rebooted first; the
   # pvm_uninstall semaphore stays set across that reboot.
   label def pvm_uninstall
-    register_deadline("pvm_uninstalled", 45 * 60) unless pvm_reinstall
+    register_deadline("pvm_uninstalled", 45 * 60, message: "finish uninstalling the PVM host kernel") unless pvm_reinstall
     vm_host.update(allocation_state: "draining") if vm_host.allocation_state == "accepting"
     unless vm_host.vms_dataset.empty?
       Clog.emit("pvm uninstall waits for the host's VMs to be deleted", {pvm_uninstall_waits: {vm_host_ubid: vm_host.ubid, vms: vm_host.vms_dataset.count}})

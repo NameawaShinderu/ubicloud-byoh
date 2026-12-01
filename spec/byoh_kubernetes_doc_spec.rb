@@ -186,7 +186,7 @@ RSpec.describe "BYOH Kubernetes docs" do
 
   it "states the node install's deadline and the apiserver ports" do
     provision = read("prog/kubernetes/provision_kubernetes_node.rb")
-    expect(provision).to include("register_deadline(nil, 45 * 60, allow_extension: true)")
+    expect(provision).to include("register_deadline(nil, 45 * 60, allow_extension: true,")
     expect(doc).to include("The node prog allows 45 minutes")
     expect(KubernetesCluster::BYOH_APISERVER_PORT).to eq 6443
     expect(doc).to include("forwards to 6443")
