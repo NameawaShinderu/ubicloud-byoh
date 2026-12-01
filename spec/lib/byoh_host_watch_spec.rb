@@ -104,7 +104,7 @@ RSpec.describe ByohHostWatch do
   # reaches only once it accepts VMs or leaves the bring-up; a new label
   # must be put in one or the other.
   it "has a phase for every HostNexus label of a bring-up" do
-    outside = %w[configure_metrics wait unavailable prep_graceful_reboot destroy pvm_uninstall pvm_uninstalled]
+    outside = %w[configure_metrics wait unavailable prep_graceful_reboot destroy pvm_uninstall pvm_uninstalled configure_storage_trim enable_csum_guard disable_csum_guard upgrade_ubiblk wait_upgrade_ubiblk]
     labels = Prog::Vm::HostNexus.labels.map(&:to_s)
     expect(labels - outside - described_class::PHASE_OF.keys).to eq []
     expect(described_class::PHASE_OF.keys - labels).to eq []
