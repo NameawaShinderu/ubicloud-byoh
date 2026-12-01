@@ -74,6 +74,10 @@ class Hosting::GenericApis < Hosting::ProviderApis
     "redfish: #{redfish_client("power status").power_state}"
   end
 
+  def redfish?
+    !bmc["endpoint"].nil? && bmc.fetch("protocol", "redfish") == "redfish"
+  end
+
   private
 
   def config
@@ -82,10 +86,6 @@ class Hosting::GenericApis < Hosting::ProviderApis
 
   def bmc
     config["bmc"] || {}
-  end
-
-  def redfish?
-    !bmc["endpoint"].nil? && bmc.fetch("protocol", "redfish") == "redfish"
   end
 
   def redfish_client(operation)

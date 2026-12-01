@@ -258,7 +258,7 @@ bundle exec bin/register-byoh-host \
 | `--bmc-password` | Stored in plain text in `host_provider.config`. Prefer `--bmc-pass-env` |
 | TLS verification off unless `--bmc-verify-ssl` | BMC certificates are usually self-signed |
 | A BMC with several systems | Discovery fails with "returned multiple systems; set bmc.system_id explicitly". Pass `--bmc-system-id` |
-| No BMC | **Never** click admin "Hardware Reset": it raises `CapabilityMissing` forever and wedges the host strand. Admin "Power On" returns an error (both OPEN; [TROUBLESHOOTING.md](../TROUBLESHOOTING.md) §8). Use the provider panel's reset (Robot, OVH control panel) instead; Ubicloud does not call provider reset APIs for generic hosts |
+| No BMC | The admin page offers no "Hardware Reset", "Power On" or "Power Status" ([TROUBLESHOOTING.md](../TROUBLESHOOTING.md) §8); a reset started anyway (an older release, or `incr_hardware_reset`) wedges the host strand. Use the provider panel's reset (Robot, OVH control panel) instead; Ubicloud does not call provider reset APIs for generic hosts |
 | Automated reimage | Never supported for generic hosts. Reinstall through the rescue system, then destroy and re-register the VmHost (host keys are pinned on first connect) |
 
 Bring-up takes about 15–25 minutes on bare metal and **reboots the server once**. Everything the host needs (netplan, policy routing, mounts) must survive that reboot. Watch it:
@@ -351,7 +351,7 @@ Known gaps:
 - IPv6 must be exactly one /64.
 - VM public IPs cannot move between hosts without recreating the VMs.
 - No provider API is used: there is no automatic failover-IP switching, no reimage, and no Robot/OVH reset.
-- Hardware Reset without a BMC wedges the host strand; Power On without one returns an error.
+- Without a BMC the admin page offers no Hardware Reset, Power On or Power Status; a reset started anyway wedges the host strand.
 - `bin/monitor` health checks on hardware RAID or LVM devices are OPEN (F5).
 - Hybrid CPUs, SMT off, NVIDIA with IOMMU, btrfs/ZFS, and Docker/ufw rules being flushed are OPEN (PLATFORMS §4).
 - A single-IP host cannot offer internet IPv4 to VMs until the tunnel recipe (NETWORKING §9.4) or the access tunnel (M6) lands.

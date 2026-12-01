@@ -58,6 +58,10 @@ class VmHost < Sequel::Model
 
   def provider_api? = HostProvider::API_PROVIDER_NAMES.include?(provider_name)
 
+  # Hardware Reset, Power On and Power Status reach a host through its
+  # provider's API, and a generic host only through a Redfish BMC.
+  def power_api? = provider_api? || (provider_name == HostProvider::GENERIC_PROVIDER_NAME && provider.api.redfish?)
+
   def sshable_host
     sshable.host
   end

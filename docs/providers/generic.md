@@ -100,7 +100,7 @@ Prefer `--bmc-pass-env VAR`. The config then stores only the variable's name, an
 | Capability | Generic driver | Notes |
 |---|---|---|
 | Pool addresses | always | The declared pools, plus the management /32 as the host's own address |
-| Hardware reset, power on, power status | with a BMC | Redfish `ComputerSystem.Reset`. Without a BMC, admin "Hardware Reset" wedges the host strand (CapabilityMissing is retried); do not use it. |
+| Hardware reset, power on, power status | with a BMC | Redfish `ComputerSystem.Reset`. Without a BMC the admin page does not offer these actions; `incr_hardware_reset` from `bin/pry` would wedge the host strand (CapabilityMissing is retried). |
 | Reimage | never | Reinstall the OS out of band, destroy the old VmHost, and register again. Host keys are pinned on first connect. |
 | Server name, rDNS, data center | not set | Operator-owned |
 

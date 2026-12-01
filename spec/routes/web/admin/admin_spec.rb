@@ -1683,6 +1683,22 @@ RSpec.describe CloverAdmin do
     end
   end
 
+  it "offers provider-backed actions for a generic VmHost only when it has a Redfish BMC" do
+    vmh = Prog::Vm::HostNexus.assemble("127.0.0.2", provider_name: "other", server_identifier: "byoh-1").subject
+    HostProvider.where(id: vmh.id).update(provider_name: HostProvider::GENERIC_PROVIDER_NAME, config: Sequel.pg_jsonb({"main_ip4" => "127.0.0.2"}))
+    fill_in "UBID, UUID, or prefix:term", with: vmh.ubid
+    click_button "Show Object"
+    expect(find_by_id("action-list").all("a").map(&:text)).not_to include("Hardware Reset", "Power On", "Power Status")
+
+    HostProvider.where(id: vmh.id).update(config: Sequel.pg_jsonb({"main_ip4" => "127.0.0.2", "bmc" => {"protocol" => "redfish", "endpoint" => "https://10.0.0.9", "username" => "admin", "password_env" => "BYOH_TEST_BMC_PASS"}}))
+    visit "/model/VmHost/#{vmh.ubid}"
+    expect(find_by_id("action-list").all("a").map(&:text)).to include("Hardware Reset", "Power On", "Power Status")
+    click_link "Hardware Reset"
+    click_button "Hardware Reset"
+    expect(page).to have_flash_notice("Hardware reset scheduled for VmHost")
+    expect(vmh.semaphores_dataset.select_map(:name)).to eq ["hardware_reset"]
+  end
+
   it "supports powering on VmHosts" do
     vmh = Prog::Vm::HostNexus.assemble("127.0.0.2").subject
     HostProvider.create do

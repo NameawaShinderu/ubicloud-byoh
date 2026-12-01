@@ -349,6 +349,37 @@ RSpec.describe VmHost do
     end
   end
 
+  describe "#power_api?" do
+    def make_provider(name, config = nil)
+      HostProvider.create do
+        it.id = vm_host.id
+        it.server_identifier = "123"
+        it.provider_name = name
+        it.config = config
+      end
+    end
+
+    it "is true for a provider with an api" do
+      make_provider(HostProvider::HETZNER_PROVIDER_NAME)
+      expect(vm_host.power_api?).to be true
+    end
+
+    it "is false for a provider without an api" do
+      make_provider("other")
+      expect(vm_host.power_api?).to be false
+    end
+
+    it "is false for a generic host without a BMC" do
+      make_provider(HostProvider::GENERIC_PROVIDER_NAME, Sequel.pg_jsonb({"main_ip4" => "203.0.113.5"}))
+      expect(vm_host.power_api?).to be false
+    end
+
+    it "is true for a generic host with a Redfish BMC" do
+      make_provider(HostProvider::GENERIC_PROVIDER_NAME, Sequel.pg_jsonb({"bmc" => {"protocol" => "redfish", "endpoint" => "https://10.0.0.9"}}))
+      expect(vm_host.power_api?).to be true
+    end
+  end
+
   describe "#power_on" do
     it "powers on the server" do
       expect(provider_api).to receive(:power_on).with(no_args)

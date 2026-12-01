@@ -350,7 +350,7 @@ The web form offers only the standard sizes, so lower-tier VMs (`container-*`, `
 | Remove a host | Destroy its VMs, then `VmHost["vh..."].incr_destroy`. Never delete `location` rows by hand. |
 | Re-register the same machine | Destroy the old VmHost first (`sshable.host`, `address.cidr` and `vm_host.net6` are unique). A reinstalled OS also needs this, as host keys are pinned on first connect. |
 | Upgrade the control plane | Packaged: the release switch, [OPERATIONS.md](OPERATIONS.md) §7. Development: CLAUDE.md §8 and VERIFY.md §3.2 L1. A host registered before M1 needs the vhost-block-backend upgrade, or every new VM fails with "No capacity left". |
-| Hardware reset | Only with a BMC. Without one, admin "Hardware Reset" wedges the host strand. |
+| Hardware reset | Only with a BMC. Without one, the admin page does not offer Hardware Reset, Power On or Power Status. |
 
 Troubleshooting for all platforms is in [TROUBLESHOOTING.md](TROUBLESHOOTING.md); the most common causes:
 

@@ -456,7 +456,7 @@ ssh -o "ProxyCommand=ssh -i ~/.ssh/byoh_data root@<main IP> ip netns exec <inhos
 | Password | Prefer `--bmc-pass-env VAR`. `--bmc-password` is stored in plain text in `host_provider.config`. The variable is read when the BMC is used, by respirate (Hardware Reset) and by puma (admin Power On and Power Status). Set it in `.env.rb` (`ENV["BYOH_BMC_PASS_HOST1"] ||= "..."`, mode 600), which every process loads. |
 | Timeouts | 5 s connect, 20 s read/write |
 | What it is used for | Admin **Hardware Reset** (`ForceRestart` by default; refused while the host has VMs and is not draining), **Power On** (skipped when already on) and **Power Status** |
-| Without a BMC | **Never click Hardware Reset**: it raises `CapabilityMissing` and the host strand retries forever. Power On returns an error. (OPEN; [TROUBLESHOOTING.md](../TROUBLESHOOTING.md) §8.) Use admin **Reboot**, which works over SSH. If Hardware Reset was clicked, see §4. |
+| Without a BMC | The admin page offers no Hardware Reset, Power On or Power Status ([TROUBLESHOOTING.md](../TROUBLESHOOTING.md) §8). Use admin **Reboot**, which works over SSH. If a hardware reset was started anyway (an older release, or `incr_hardware_reset`), see §4. |
 | Reimage | Not supported for BYOH hosts (no PXE). Reinstall by hand, then destroy and re-register the VmHost (host keys are pinned on first connect). |
 
 ---
@@ -503,7 +503,7 @@ Known gaps that matter on owned hardware:
 
 - Hybrid Intel CPUs, SMT off, NVIDIA GPUs not on `vfio-pci` (skipped since M4), btrfs/ZFS and Docker/ufw/Tailscale on the host are OPEN (PLATFORMS §4).
 - `bin/monitor` health checks fail on LVM roots and some disks (F5), so outage recovery is manual (§3.10).
-- Only Redfish BMCs; no IPMI. Hardware Reset without a BMC wedges the host strand, and no command adds a BMC to a registered host (recover with the `bin/pry` strand reset in §4, UNVERIFIED, or re-register).
+- Only Redfish BMCs; no IPMI. Without a BMC the admin page offers no Hardware Reset (a reset started anyway wedges the host strand), and no command adds a BMC to a registered host (recover with the `bin/pry` strand reset in §4, UNVERIFIED, or re-register).
 - The pools file `uplink` is never used; pools on a second interface (`wg0`, a VLAN) need your own policy routing.
 - The tunnel recipe (T1) is PLANNED and has no scripts.
 - `guest_mtu`, `dns_servers` and `egress_allow` are stored but not applied.
