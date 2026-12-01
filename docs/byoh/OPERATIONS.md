@@ -20,7 +20,7 @@ containers); nothing here has run on a real machine yet (UNVERIFIED).
 | 5 | Mail, sign-up and onboarding |
 | 6 | Backups and restore |
 | 7 | Release switch |
-| 8 | The 2027-01-01 audit-partition deadline |
+| 8 | The audit-partition deadline (2028-01-01 since the second upstream merge) |
 | 9 | Monitor |
 | 10 | Disk layout |
 | 11 | Managed Kubernetes (`k8s`) |
@@ -105,7 +105,7 @@ timer never races a restore, an install or a release switch.
 | `fail backup: no recipient ...` | Secrets are not backed up; run install.sh with `--backup-recipient age1... --update-env BACKUP_RECIPIENTS` |
 | `warn backup: the last backup ... is N h old` (36 h), `fail` (72 h) | The timer failed or was paused (`ubicloud-admin logs backup`) |
 | `warn ... CONTROL_PLANE_OUTBOUND_CIDRS includes 0.0.0.0/0` | Open default; narrow it with `env set`, or wait for M8 |
-| `warn audit_log partitions end 2027-01-01 (N days)` | §8. Becomes a fail 30 days before |
+| `warn audit_log partitions end 2028-01-01 (N days)` | §8. Becomes a fail 30 days before; `2027-01-01` means the release predates the second upstream merge |
 | `warn postgres: database(s) ubicloud_prev_... are left from restores` | Drop each once checked: `sudo -u postgres dropdb NAME` |
 | `ok api: caddy serves the API at https://api.<host> (HTTP 401 JSON)` | The `ubi` CLI and API clients can use `UBI_URL=https://api.<host>/cli` ([INSTALL.md](INSTALL.md) §3.1) |
 | `warn api: caddy does not serve api.<host> ...` | `--tls provided` with a certificate that does not cover `api.<host>`: reissue it for both names and rerun install.sh |
@@ -702,33 +702,38 @@ live control plane (UNVERIFIED).
 
 ---
 
-## 8. The 2027-01-01 audit-partition deadline
+## 8. The audit-partition deadline (now 2028-01-01)
 
 `audit_log`, `account_authentication_audit_log` and
 `admin_account_authentication_audit_log` are range-partitioned by month,
-and upstream's migrations create partitions only up to **2027-01-01**
-(`migrate/20260331_2026_partitions.rb`,
-`migrate/20260325_authentication_audit_logs.rb`), with no DEFAULT
-partition. From 2027-01-01 every insert into them fails: logins and
-every audited action would fail.
+with no DEFAULT partition, so every insert after the last partition ends
+fails: logins and every audited action would fail.
+
+Until the second upstream merge (origin/main 7be41cc7b, CLAUDE.md §8),
+the partitions ended **2027-01-01** (`migrate/20260331_2026_partitions.rb`,
+`migrate/20260325_authentication_audit_logs.rb`). That merge brings
+upstream's `migrate/20261021_2027_partitions.rb`, which adds the twelve
+2027 months of each table, so the partitions now end **2028-01-01**. A
+control plane gets them by deploying a release with that merge and
+migrating (the release switch, §7). A control plane still on an older
+release keeps the 2027-01-01 deadline and must switch before 2026-12-02,
+when the check below starts failing.
 
 `bin/byoh-config-check`, and so `ubicloud-admin status` and `smoke`,
 report the runway of each table:
 
 | Days left | Line |
 |---|---|
-| 90 or more | `ok ... partitions end 2027-01-01 (N days)` |
-| 30-89 (from 2026-10-03) | `warn ... inserts fail after that, so add partitions (an upstream merge brings them) before then` |
-| under 30 (from 2026-12-02) | `fail`, so `status` and the install smoke exit 1 |
+| 90 or more | `ok ... partitions end 2028-01-01 (N days)` |
+| 30-89 (from 2027-10-03) | `warn ... inserts fail after that, so add partitions (an upstream merge brings them) before then` |
+| under 30 (from 2027-12-02) | `fail`, so `status` and the install smoke exit 1 |
 
-The partitions come from upstream, whose comment in
-`20260331_2026_partitions.rb` already plans them. The fork does not add
-its own migration, because creating the same tables would make the next
-upstream merge fail. The fix is the per-milestone upstream merge
-(CLAUDE.md §8), deployed with the release switch (§7) **before
-2026-12-02**. The development layout (the live control plane today) has
-the same deadline and no check: check it with `bin/byoh-config-check`
-from the repository there.
+The fork does not add its own partition migrations, because creating
+the same tables would make the next upstream merge fail; upstream adds
+each year's partitions, and the per-milestone upstream merge brings the
+2028 ones before 2027-12-02. The development layout has the same
+deadline and no check: check it with `bin/byoh-config-check` from the
+repository there.
 
 ---
 
