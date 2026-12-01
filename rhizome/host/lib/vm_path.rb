@@ -45,12 +45,12 @@ class VmPath
   end
 
   # A directory only the VM user can enter. QEMU VMs on emulated hosts keep
-  # their QMP socket here.
+  # their QMP socket here, not at upstream's #qmp_sock.
   def run_dir
     home("run")
   end
 
-  def qmp_sock
+  def emulated_qmp_sock
     File.join(run_dir, "qmp.sock")
   end
 

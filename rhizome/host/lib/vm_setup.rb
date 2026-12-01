@@ -1462,7 +1462,7 @@ DNSMASQ_SERVICE
         "-no-user-config",
         "-bios #{QemuTcg::FIRMWARE}",
       ] + mem_parts + cpu_parts + disk_parts + net_parts + ["-device virtio-rng-pci"] + serial_parts + [
-      ] + monitor_parts + [
+        "-qmp unix:#{vp.emulated_qmp_sock},server=on,wait=off",
         "-sandbox #{QemuTcg::SANDBOX}",
       ]
 
@@ -1471,7 +1471,7 @@ DNSMASQ_SERVICE
   [Service]
   Slice=#{slice_name}
   NetworkNamespacePath=/var/run/netns/#{@vm_name}
-  ExecStartPre=/usr/bin/rm -f #{vp.qmp_sock}
+  ExecStartPre=/usr/bin/rm -f #{vp.emulated_qmp_sock}
 
   ExecStart=qemu-system-x86_64 \\
   #{parts.join(" \\\n")}

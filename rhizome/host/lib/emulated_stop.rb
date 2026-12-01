@@ -66,7 +66,7 @@ module EmulatedStop
     fail "VM user #{vm_name} must not be root" if pw.uid == 0 || pw.gid == 0
     return :already_stopped unless socket_present?(vp, pw.uid)
 
-    status = in_child(timeout + CHILD_GRACE) { child(pw.uid, pw.gid, vp.qmp_sock, timeout) }
+    status = in_child(timeout + CHILD_GRACE) { child(pw.uid, pw.gid, vp.emulated_qmp_sock, timeout) }
     case status.exitstatus
     when REQUESTED then :requested
     when ALREADY_STOPPED then :already_stopped
@@ -81,10 +81,10 @@ module EmulatedStop
     return false unless run
     fail "#{vp.run_dir} is not a directory owned by uid #{uid}" unless run.directory? && run.uid == uid
 
-    sock = lstat_or_nil(vp.qmp_sock)
+    sock = lstat_or_nil(vp.emulated_qmp_sock)
     return false unless sock
-    fail "#{vp.qmp_sock} is not a socket" unless sock.socket?
-    fail "#{vp.qmp_sock} is owned by uid #{sock.uid}, not #{uid}" unless sock.uid == uid
+    fail "#{vp.emulated_qmp_sock} is not a socket" unless sock.socket?
+    fail "#{vp.emulated_qmp_sock} is owned by uid #{sock.uid}, not #{uid}" unless sock.uid == uid
     true
   end
 

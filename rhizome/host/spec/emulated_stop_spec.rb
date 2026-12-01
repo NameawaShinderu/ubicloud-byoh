@@ -27,14 +27,14 @@ RSpec.describe EmulatedStop do
     Dir.mkdir(vp.run_dir, 0o700)
   end
 
-  # A QMP server on vp.qmp_sock that records the commands it got. It
+  # A QMP server on vp.emulated_qmp_sock that records the commands it got. It
   # answers every command with an empty return, except that fail_command
   # gets an error reply with the request's id, and reply, when given, is
   # sent as is to every command.
   def serve_qmp(reply: nil, fail_command: nil)
     make_run_dir
     commands = Queue.new
-    server = UNIXServer.new(vp.qmp_sock)
+    server = UNIXServer.new(vp.emulated_qmp_sock)
     thread = Thread.new do
       conn = server.accept
       conn.write(%({"QMP": {"version": {}, "capabilities": []}}\n))
@@ -96,10 +96,10 @@ RSpec.describe EmulatedStop do
     # A nonzero exit would roll back the strand's `stopping` semaphore, so
     # the stop window could never end in hard_stop.
     it "exits 0 with a warning when the soft stop fails, leaving the stop to hard_stop" do
-      expect(described_class).to receive(:powerdown).with(vm_name).and_raise(RuntimeError, "#{vp.qmp_sock} is not a socket")
+      expect(described_class).to receive(:powerdown).with(vm_name).and_raise(RuntimeError, "#{vp.emulated_qmp_sock} is not a socket")
       expect {
         expect(described_class.run(vm_name)).to eq(0)
-      }.to output("stop-vm: #{vp.qmp_sock} is not a socket; leaving the stop to the hard-stop fallback\n").to_stderr
+      }.to output("stop-vm: #{vp.emulated_qmp_sock} is not a socket; leaving the stop to the hard-stop fallback\n").to_stderr
     end
 
     it "exits 0 with a warning when QMP times out" do
@@ -108,7 +108,7 @@ RSpec.describe EmulatedStop do
       allow(described_class).to receive(:socket_present?).with(vp, vm_uid).and_return(true)
       make_run_dir
       # A listener that never sends the QMP greeting.
-      server = UNIXServer.new(vp.qmp_sock)
+      server = UNIXServer.new(vp.emulated_qmp_sock)
       expect(described_class).to receive(:powerdown).with(vm_name).and_wrap_original { |m, name| m.call(name, timeout: 0.3) }
       expect {
         expect(described_class.run(vm_name)).to eq(0)
@@ -140,7 +140,7 @@ RSpec.describe EmulatedStop do
       stub_privilege_drop
       allow(described_class).to receive(:socket_present?).with(vp, vm_uid).and_return(true)
       make_run_dir
-      UNIXServer.new(vp.qmp_sock).close
+      UNIXServer.new(vp.emulated_qmp_sock).close
       expect(described_class.powerdown(vm_name)).to eq(:already_stopped)
     end
 
@@ -189,7 +189,7 @@ RSpec.describe EmulatedStop do
 
     it "is true for a socket the VM user owns" do
       make_run_dir
-      UNIXServer.new(vp.qmp_sock).close
+      UNIXServer.new(vp.emulated_qmp_sock).close
       expect(described_class.socket_present?(vp, uid)).to be true
     end
 
@@ -209,22 +209,22 @@ RSpec.describe EmulatedStop do
       make_run_dir
       other = File.join(@dir, "other.sock")
       UNIXServer.new(other).close
-      File.symlink(other, vp.qmp_sock)
-      expect { described_class.socket_present?(vp, uid) }.to raise_error(RuntimeError, "#{vp.qmp_sock} is not a socket")
+      File.symlink(other, vp.emulated_qmp_sock)
+      expect { described_class.socket_present?(vp, uid) }.to raise_error(RuntimeError, "#{vp.emulated_qmp_sock} is not a socket")
     end
 
     it "refuses a regular file" do
       make_run_dir
-      File.write(vp.qmp_sock, "")
-      expect { described_class.socket_present?(vp, uid) }.to raise_error(RuntimeError, "#{vp.qmp_sock} is not a socket")
+      File.write(vp.emulated_qmp_sock, "")
+      expect { described_class.socket_present?(vp, uid) }.to raise_error(RuntimeError, "#{vp.emulated_qmp_sock} is not a socket")
     end
 
     it "refuses a socket owned by another user" do
       make_run_dir
-      UNIXServer.new(vp.qmp_sock).close
+      UNIXServer.new(vp.emulated_qmp_sock).close
       allow(File).to receive(:lstat).and_call_original
-      allow(File).to receive(:lstat).with(vp.qmp_sock).and_return(instance_double(File::Stat, socket?: true, uid: uid + 1))
-      expect { described_class.socket_present?(vp, uid) }.to raise_error(RuntimeError, "#{vp.qmp_sock} is owned by uid #{uid + 1}, not #{uid}")
+      allow(File).to receive(:lstat).with(vp.emulated_qmp_sock).and_return(instance_double(File::Stat, socket?: true, uid: uid + 1))
+      expect { described_class.socket_present?(vp, uid) }.to raise_error(RuntimeError, "#{vp.emulated_qmp_sock} is owned by uid #{uid + 1}, not #{uid}")
     end
   end
 
@@ -245,21 +245,21 @@ RSpec.describe EmulatedStop do
     it "returns REQUESTED after QEMU accepted the power button" do
       stub_privilege_drop
       thread, commands = serve_qmp
-      expect(described_class.child(vm_uid, vm_gid, vp.qmp_sock, 5)).to eq(EmulatedStop::REQUESTED)
+      expect(described_class.child(vm_uid, vm_gid, vp.emulated_qmp_sock, 5)).to eq(EmulatedStop::REQUESTED)
       thread.join(5)
       expect(commands.size).to eq(2)
     end
 
     it "returns ALREADY_STOPPED when the socket is gone" do
       stub_privilege_drop
-      expect(described_class.child(vm_uid, vm_gid, vp.qmp_sock, 5)).to eq(EmulatedStop::ALREADY_STOPPED)
+      expect(described_class.child(vm_uid, vm_gid, vp.emulated_qmp_sock, 5)).to eq(EmulatedStop::ALREADY_STOPPED)
     end
 
     it "returns FAILED when QEMU refuses system_powerdown" do
       stub_privilege_drop
       thread, _ = serve_qmp(fail_command: "system_powerdown")
       expect {
-        expect(described_class.child(vm_uid, vm_gid, vp.qmp_sock, 5)).to eq(EmulatedStop::FAILED)
+        expect(described_class.child(vm_uid, vm_gid, vp.emulated_qmp_sock, 5)).to eq(EmulatedStop::FAILED)
       }.to output("stop-vm: QmpClient::CommandError: QMP system_powerdown failed: {\"class\":\"GenericError\",\"desc\":\"no\"}\n").to_stderr
       thread.join(5)
     end
@@ -268,7 +268,7 @@ RSpec.describe EmulatedStop do
       stub_privilege_drop
       thread, _ = serve_qmp(reply: {"error" => {}})
       expect {
-        expect(described_class.child(vm_uid, vm_gid, vp.qmp_sock, 5)).to eq(EmulatedStop::FAILED)
+        expect(described_class.child(vm_uid, vm_gid, vp.emulated_qmp_sock, 5)).to eq(EmulatedStop::FAILED)
       }.to output("stop-vm: QmpClient::Error: unexpected QMP reply to qmp_capabilities: {\"error\":{}}\n").to_stderr
       thread.join(5)
     end
@@ -277,7 +277,7 @@ RSpec.describe EmulatedStop do
       stub_privilege_drop([vm_uid, 0, vm_gid, vm_gid])
       expect(QmpClient).not_to receive(:new)
       expect {
-        expect(described_class.child(vm_uid, vm_gid, vp.qmp_sock, 5)).to eq(EmulatedStop::FAILED)
+        expect(described_class.child(vm_uid, vm_gid, vp.emulated_qmp_sock, 5)).to eq(EmulatedStop::FAILED)
       }.to output("stop-vm: RuntimeError: could not drop privileges to 4242:4343\n").to_stderr
     end
 

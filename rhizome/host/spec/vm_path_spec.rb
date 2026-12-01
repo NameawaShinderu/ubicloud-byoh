@@ -60,11 +60,11 @@ RSpec.describe VmPath do
     end
   end
 
-  describe "#home_dir, #run_dir and #qmp_sock" do
+  describe "#home_dir, #run_dir and #emulated_qmp_sock" do
     it "places the QMP socket in run/ under the VM home" do
       expect(vp.home_dir).to eq("/vm/vm123456")
       expect(vp.run_dir).to eq("/vm/vm123456/run")
-      expect(vp.qmp_sock).to eq("/vm/vm123456/run/qmp.sock")
+      expect(vp.emulated_qmp_sock).to eq("/vm/vm123456/run/qmp.sock")
     end
   end
 
