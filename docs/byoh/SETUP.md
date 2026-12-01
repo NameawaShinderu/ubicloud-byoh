@@ -105,12 +105,12 @@ As a sudo user (not root):
 ```bash
 git clone -b byoh-driver https://github.com/NameawaShinderu/ubicloud-byoh.git ~/ubicloud
 bash ~/ubicloud/scripts/byoh/bootstrap-dev-ctrl-plane.sh
-export PATH=$HOME/.local/bin:$HOME/.local/share/mise/installs/ruby/4.0.7/bin:$PATH
+export PATH=$HOME/.local/bin:$HOME/.local/share/mise/installs/ruby/4.0.10/bin:$PATH
 cd ~/ubicloud
 ```
 
 - The script does not clone; clone first. Its old name, `bootstrap-ctrl-plane.sh`, is a shim that runs it.
-- It installs Postgres 16, Ruby 4.0.7 and Node 24 via mise, runs `bundle install`, builds assets, writes `.env.rb` with random secrets, `BILLING_RATES_EXTRA_DIR=~/ubicloud-billing-rates.d` and `BASE_URL=http://<first address of hostname -I>:3000` (override with `UBI_BASE_URL`), migrates, and starts `puma` and `respirate` in tmux. Logs go to `/tmp/{puma,respirate}.{log,err}`.
+- It installs Postgres 16, Ruby 4.0.10 and Node 24 via mise, runs `bundle install`, builds assets, writes `.env.rb` with random secrets, `BILLING_RATES_EXTRA_DIR=~/ubicloud-billing-rates.d` and `BASE_URL=http://<first address of hostname -I>:3000` (override with `UBI_BASE_URL`), migrates, and starts `puma` and `respirate` in tmux. Logs go to `/tmp/{puma,respirate}.{log,err}`.
 - `~/.local/bin` (mise) must be on PATH for any later `bundle install`. Without it bundler fails with "No such file or directory - mise" (live AWS window, 2026-10-13).
 - Set `UBI_START_MONITOR=1` only when PLATFORMS.md says the monitor suits your hosts' disks.
 - Keep `RACK_ENV=development`. In `production`, this layout takes boot images from R2/MinIO, which BYOH does not have (the packaged layout sets `BOOT_IMAGE_SOURCE=public` instead). **Never run `RACK_ENV=test` on a control plane**: it disables SSH.

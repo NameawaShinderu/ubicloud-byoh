@@ -251,7 +251,7 @@ ssh -i .generated/<ws>/byoh_ssh_key ubuntu@<ctrl_public_ip>
 git clone -b byoh-driver https://github.com/NameawaShinderu/ubicloud-byoh.git ~/ubicloud
 export UBI_BASE_URL=http://<ctrl_public_ip>:3000     # before the bootstrap: it writes BASE_URL only into a new .env.rb
 bash ~/ubicloud/scripts/byoh/bootstrap-dev-ctrl-plane.sh
-export PATH=$HOME/.local/bin:$HOME/.local/share/mise/installs/ruby/4.0.7/bin:$PATH
+export PATH=$HOME/.local/bin:$HOME/.local/share/mise/installs/ruby/4.0.10/bin:$PATH
 cd ~/ubicloud
 ```
 

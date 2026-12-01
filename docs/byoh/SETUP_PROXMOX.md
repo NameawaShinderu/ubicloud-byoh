@@ -178,7 +178,7 @@ On a fresh Ubuntu 24.04 machine, as a sudo user (not root):
 ```bash
 git clone -b byoh-driver https://github.com/NameawaShinderu/ubicloud-byoh.git ~/ubicloud
 bash ~/ubicloud/scripts/byoh/bootstrap-dev-ctrl-plane.sh
-export PATH=$HOME/.local/bin:$HOME/.local/share/mise/installs/ruby/4.0.7/bin:$PATH
+export PATH=$HOME/.local/bin:$HOME/.local/share/mise/installs/ruby/4.0.10/bin:$PATH
 ```
 
 - The script writes `.env.rb` with `BILLING_RATES_EXTRA_DIR` pointing at `~/ubicloud-billing-rates.d`, and `BASE_URL` set to `http://<first address of hostname -I>:3000`. Account emails link to `BASE_URL`; the upstream default `http://localhost:9292` is unusable from a browser. If users open another URL (a DNS name, a reverse proxy), run the script with `UBI_BASE_URL=<that URL>`, or edit `.env.rb` afterwards. An older `.env.rb` is kept; add the lines by hand if the script warns.

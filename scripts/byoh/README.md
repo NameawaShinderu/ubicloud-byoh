@@ -138,7 +138,7 @@ that are already done. Every step has a marker file under
 
 Environment variables you can override:
 - `UBI_REPO_DIR` — path to the ubicloud repo (default: `$HOME/ubicloud`)
-- `UBI_RUBY_VERSION` — Ruby version (default: `4.0.7`)
+- `UBI_RUBY_VERSION` — Ruby version (default: `4.0.10`)
 - `UBI_NODE_VERSION` — Node version (default: `24.12.0`)
 - `UBI_DB_NAME` — Postgres DB name (default: `clover_test`)
 - `UBI_RACK_ENV` — Rack env (default: `development`; use `test` only when running specs)

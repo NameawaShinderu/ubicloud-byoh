@@ -39,7 +39,7 @@
 #
 # Env overrides:
 #   UBI_REPO_DIR        default: $HOME/ubicloud
-#   UBI_RUBY_VERSION    default: 4.0.7
+#   UBI_RUBY_VERSION    default: 4.0.10
 #   UBI_NODE_VERSION    default: 24.12.0
 #   UBI_DB_NAME         default: clover_test
 #   UBI_RACK_ENV        default: development
@@ -70,7 +70,7 @@ set -euo pipefail
 
 # --- config ---------------------------------------------------------
 UBI_REPO_DIR="${UBI_REPO_DIR:-$HOME/ubicloud}"
-UBI_RUBY_VERSION="${UBI_RUBY_VERSION:-4.0.7}"
+UBI_RUBY_VERSION="${UBI_RUBY_VERSION:-4.0.10}"
 UBI_NODE_VERSION="${UBI_NODE_VERSION:-24.12.0}"
 UBI_DB_NAME="${UBI_DB_NAME:-clover_test}"
 UBI_RACK_ENV="${UBI_RACK_ENV:-development}"
