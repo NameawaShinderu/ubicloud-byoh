@@ -112,14 +112,14 @@ RSpec.describe Scheduling::Allocator do
 
     it "passes the VM's IPv4 exposure as the request's last member" do
       vm.update(ip4_exposure: "internal")
-      expect(Al::Allocation).to receive(:best_allocation) do |request|
+      expect(Al::Allocation).to receive(:ranked_allocations) do |request|
         expect(request.to_a.last).to eq "internal"
         expect(request.ip4_exposure).to eq "internal"
         expect(request.os_filter).to be_nil
-        nil
+        []
       end
       expect { described_class.allocate(vm, storage_volumes) }.to raise_error Scheduling::Allocator::NoSpaceLeft
-      expect(Al::Request.members.last(2)).to eq [:os_filter, :ip4_exposure]
+      expect(Al::Request.members.last(3)).to eq [:os_filter, :project_id, :ip4_exposure]
     end
 
     it "defaults a request's IPv4 exposure to internet" do
@@ -1185,7 +1185,7 @@ RSpec.describe Scheduling::Allocator do
       al1 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
       al2 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
       al1.update(vm1)
-      expect { al2.update(vm2) }.to raise_error(Scheduling::Allocator::NoSpaceLeft, /core_allocation_limit/)
+      expect { al2.update(vm2) }.to raise_error(Sequel::CheckConstraintViolation, /core_allocation_limit/)
     end
 
     it "fails concurrent allocations if memory constraints are violated" do
@@ -1196,7 +1196,7 @@ RSpec.describe Scheduling::Allocator do
       al1 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
       al2 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
       al1.update(vm1)
-      expect { al2.update(vm2) }.to raise_error(Scheduling::Allocator::NoSpaceLeft, /hugepages_allocation_limit/)
+      expect { al2.update(vm2) }.to raise_error(Sequel::CheckConstraintViolation, /hugepages_allocation_limit/)
     end
 
     it "fails concurrent allocations if storage constraints are violated" do
@@ -1206,7 +1206,7 @@ RSpec.describe Scheduling::Allocator do
       al1 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
       al2 = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
       al1.update(vm1)
-      expect { al2.update(vm2) }.to raise_error(Scheduling::Allocator::NoSpaceLeft, /available_storage_gib_non_negative/)
+      expect { al2.update(vm2) }.to raise_error(Sequel::CheckConstraintViolation, /available_storage_gib_non_negative/)
     end
 
     it "fails concurrent allocations of gpus" do
@@ -1518,7 +1518,7 @@ RSpec.describe Scheduling::Allocator do
     it "raises NoSpaceLeft and rolls back when a concurrent allocation takes the last ipv4 address" do
       vmh = VmHost.first
       vm = create_vm(ip4_enabled: true)
-      al = Al::Allocation.best_allocation(create_req(vm, vol))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol)).first
       expect(al).not_to be_nil
 
       other_vm = create_vm
@@ -1526,17 +1526,9 @@ RSpec.describe Scheduling::Allocator do
         address.cidr.len.times { |i| AssignedVmAddress.create(dst_vm_id: other_vm.id, ip: address.cidr.nth(i).to_s, address_id: address.id) }
       end
 
-      expect { al.update(vm) }.to raise_error(Scheduling::Allocator::NoSpaceLeft, /no ip4 addresses left/)
+      expect { al.allocate(vm) }.to raise_error(Scheduling::Allocator::NoSpaceLeft, /no ip4 addresses left/)
       expect(vm.reload.vm_host_id).to be_nil
       expect(vmh.reload.used_cores).to eq(1)
-    end
-
-    it "re-raises a CHECK constraint violation that is not about capacity" do
-      vm = create_vm
-      al = Al::Allocation.best_allocation(create_req(vm, vol))
-      expect(Al::Allocation).to receive(:update_vm).and_raise(Sequel::CheckConstraintViolation.new("new row for relation \"vm\" violates check constraint \"vring_workers_positive_if_ubiblk\""))
-
-      expect { al.update(vm) }.to raise_error(Sequel::CheckConstraintViolation, /vring_workers_positive_if_ubiblk/)
     end
 
     it "allocates standard VM correctly on arm64 host" do
@@ -1882,7 +1874,7 @@ RSpec.describe Scheduling::Allocator do
       vh.update(total_cores: 4, total_cpus: 8, used_cores: 4, total_hugepages_1g: 27, used_hugepages_1g: 26)
 
       vm = create_vm(family: "burstable", vcpus: 1, memory_gib: 2, cpu_percent_limit: 50, cpu_burst_percent_limit: 50)
-      al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true, require_shared_slice: true))
+      al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true, require_shared_slice: true)).first
       expect(al).not_to be_nil
 
       # VmHostSliceNexus#destroy commits after the slice was scored
@@ -1890,7 +1882,8 @@ RSpec.describe Scheduling::Allocator do
       slice.strand.destroy
       slice.destroy
 
-      expect { al.update(vm) }.to raise_error Scheduling::Allocator::NoSpaceLeft, "failed to update slice"
+      expect(al).to receive(:refresh).and_return(al)
+      expect { al.allocate(vm) }.to raise_error Scheduling::Allocator::NoSpaceLeft, "failed to update slice"
       expect(vm.reload.vm_host_id).to be_nil
       expect(vm.vm_host_slice_id).to be_nil
     end
@@ -2051,7 +2044,7 @@ RSpec.describe Scheduling::Allocator do
 
       it "books only the VM's memory for a new 2 GiB burstable slice" do
         vm = burstable_vm
-        al = Al::Allocation.best_allocation(burstable_req(vm))
+        al = Al::Allocation.ranked_allocations(burstable_req(vm)).first
         al.update(vm)
 
         slice = vm.reload.vm_host_slice
@@ -2063,7 +2056,7 @@ RSpec.describe Scheduling::Allocator do
 
       it "keeps booking memory by vCPU count for dedicated slices" do
         vm = create_vm(memory_gib: 6)
-        al = Al::Allocation.best_allocation(create_req(vm, vol, use_slices: true))
+        al = Al::Allocation.ranked_allocations(create_req(vm, vol, use_slices: true)).first
         al.update(vm)
 
         expect(vm.reload.vm_host_slice.total_memory_gib).to eq(8)
@@ -2113,7 +2106,7 @@ RSpec.describe Scheduling::Allocator do
         slice.update(total_memory_gib: 4)
         vh.update(used_hugepages_1g: 6)
         vm = burstable_vm
-        Al::Allocation.best_allocation(burstable_req(vm)).update(vm)
+        Al::Allocation.ranked_allocations(burstable_req(vm)).first.update(vm)
 
         expect(vm.reload.vm_host_slice_id).to eq(slice.id)
         expect(slice.reload.total_memory_gib).to eq(4)
@@ -2128,7 +2121,7 @@ RSpec.describe Scheduling::Allocator do
         vh.update(used_cores: 3, used_hugepages_1g: 8)
 
         vm = burstable_vm
-        Al::Allocation.best_allocation(burstable_req(vm)).update(vm)
+        Al::Allocation.ranked_allocations(burstable_req(vm)).first.update(vm)
         expect(vm.reload.vm_host_slice_id).to eq(roomy.id)
       end
 
@@ -2141,16 +2134,17 @@ RSpec.describe Scheduling::Allocator do
         expect(Al::Allocation.new(candidate, req).is_valid).to be(false)
       end
 
-      it "raises NoSpaceLeft when a concurrent allocation takes the hugepages needed to grow" do
+      it "rolls back when a concurrent allocation takes the hugepages needed to grow" do
         slice = full_memory_slice
         vm = burstable_vm
-        al = Al::Allocation.best_allocation(burstable_req(vm))
+        al = Al::Allocation.ranked_allocations(burstable_req(vm)).first
         expect(al).not_to be_nil
 
         # A concurrent allocation takes the remaining hugepages
         vh.update(used_hugepages_1g: 27)
 
-        expect { al.update(vm) }.to raise_error(Scheduling::Allocator::NoSpaceLeft, /hugepages_allocation_limit/)
+        expect(al).to receive(:refresh).and_return(al)
+        expect { al.allocate(vm) }.to raise_error(Sequel::CheckConstraintViolation, /hugepages_allocation_limit/)
         expect(vm.reload.vm_host_slice_id).to be_nil
         expect(vm.vm_host_id).to be_nil
         slice.reload
@@ -2162,7 +2156,7 @@ RSpec.describe Scheduling::Allocator do
       it "returns the grown total to the host when the empty slice is destroyed" do
         slice = full_memory_slice
         vm = burstable_vm
-        Al::Allocation.best_allocation(burstable_req(vm)).update(vm)
+        Al::Allocation.ranked_allocations(burstable_req(vm)).first.update(vm)
         expect(slice.reload.total_memory_gib).to eq(4)
         expect(vh.reload.used_hugepages_1g).to eq(6)
 

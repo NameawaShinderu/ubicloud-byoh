@@ -710,11 +710,12 @@ module Scheduling::Allocator
       selected = pick_cpuset(free_cpus, whole_core_cpus, n, numa_node) || pick_cpuset(free_cpus, cpus, n, numa_node)
       # Allocation#allocate locked and re-checked the host, so too few free
       # CPU rows means its counters drifted, not that a race was lost.
-      unless selected
+      if cpus.size < n
         vm_host_ubid = UBID.to_ubid(vm_host_id)
         Clog.emit("allocator counter drift", {allocator_counter_drift: {vm_host_id: vm_host_ubid, free_cpus: cpus.size, requested_cpus: n}})
         raise CounterDrift.new("failed to allocate cpus on #{vm_host_ubid}: counters admit the slice but only #{cpus.size} of #{n} CPUs are free", vm_host_id)
       end
+      fail "failed to allocate cpus" unless selected
 
       selected
     end
